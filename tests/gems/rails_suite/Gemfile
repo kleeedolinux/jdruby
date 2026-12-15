@@ -1,0 +1,37 @@
+# Reduced Gemfile for running Rails' own component test suites under jdruby
+# (the upstream Gemfile pulls dozens of native/service gems). Used by tools/gem_rails_suite.sh:
+#   BUNDLE_GEMFILE=<this> RAILS_SRC=~/jdruby/ext/rails
+source "https://rubygems.org"
+src = ENV.fetch("RAILS_SRC") { File.expand_path("~/jdruby/ext/rails") }
+gem "activesupport", path: "#{src}/activesupport"
+gem "activemodel", path: "#{src}/activemodel"
+# active_support/testing/autorun does Minitest.load :rails (minitest/rails_plugin lives in railties)
+%w[railties actionpack actionview activejob activerecord actionmailer actioncable activestorage].each { |c| gem c, path: "#{src}/#{c}" }
+# railties app generator tests run `bin/rails app:update` in generated apps that require
+# action_mailbox/engine and action_text/engine (LoadError without them: 5 E)
+%w[actionmailbox actiontext].each { |c| gem c, path: "#{src}/#{c}" }
+# test dependencies the upstream Gemfile has (std12): actionview test_case_test and
+# actionpack system_testing (capybara, selenium-webdriver), actionpack integration_test
+# (launchy), rack_cache_test (rack-cache), actioncable client_test (websocket-client-simple)
+gem "capybara", ">= 3.39", require: false
+gem "selenium-webdriver", ">= 4.20.0", require: false
+gem "launchy", require: false
+gem "rack-cache", "~> 1.2", require: false
+gem "websocket-client-simple", require: false
+gem "sqlite3", require: false
+gem "listen", require: false
+# activestorage's test/dummy app has config/initializers/assets.rb (config.assets)
+gem "propshaft"
+gem "image_processing", "~> 1.2" # activestorage test_helper requires image_processing/mini_magick
+gem "webmock", require: false # activestorage test_helper requires webmock/minitest
+# CRuby ships prism as a default gem with its C extension; jdruby's stdlib copy has no
+# prism.so, so take the installed gem (actionview's RenderParser and lib/ripper.rb use it)
+gem "prism", require: false
+gem "minitest", "~> 6.0"
+gem "minitest-mock"
+gem "rake", ">= 13"
+gem "rexml", require: false
+gem "connection_pool", "< 3", require: false
+gem "msgpack", ">= 1.7.0", require: false
+gem "bcrypt", "~> 3.1.11", require: false
+gem "json", ">= 2.0.0", "!=2.7.0"

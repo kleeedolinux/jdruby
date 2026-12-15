@@ -1,0 +1,49 @@
+ArgumentError: wrong number of arguments (given 0, expected 1)
+ArgumentError: wrong number of arguments (given 2, expected 1)
+TypeError: no implicit conversion of Integer into String
+ArgumentError: string contains null byte
+TypeError: no implicit conversion of String into Integer
+TypeError: no implicit conversion from nil to integer
+RangeError: integer 2147483648 too big to convert to 'int'
+RangeError: integer -2147483649 too small to convert to 'int'
+RangeError: integer 18446744073709551616 too big to convert to 'int'
+ok 3
+RangeError: integer 128 too big to convert to 'int8_t'
+RangeError: integer -129 too small to convert to 'int8_t'
+RangeError: integer 4294967296 too big to convert to 'unsigned int'
+TypeError: no implicit conversion to float from string
+TypeError: can't convert nil into Float
+ok 3.0
+ok 1.1805916207174113e+21
+Native::SymbolNotFound: Function 'no_such_function_xyz' not found in libc
+Native::LoadError: Could not open library 'no_such_library_xyz': libno_such_library_xyz.so: cannot open shared object file: No such file or directory
+TypeError: unknown native type :no_such_type
+ArgumentError: void is not a valid argument type
+ok true
+Native::NullPointerError: null pointer dereference
+Native::NullPointerError: null pointer dereference
+Native::NullPointerError: null pointer dereference
+ok 1
+Native::BoundsError: access of 8 bytes at offset 1 is out of bounds of a 8-byte buffer
+Native::BoundsError: access of 4 bytes at offset -1 is out of bounds of a 8-byte buffer
+Native::BoundsError: access of 4 bytes at offset 6 is out of bounds of a 8-byte buffer
+Native::BoundsError: access of 8 bytes at offset 0 is out of bounds of a 4-byte buffer
+Native::BoundsError: offset 9 is out of bounds of a 8-byte buffer
+Native::BoundsError: slice 4...12 is out of bounds of a 8-byte buffer
+Native::BoundsError: access of 9 bytes at offset 0 is out of bounds of a 8-byte buffer
+Native::BoundsError: access of 9 bytes at offset 0 is out of bounds of a 8-byte buffer
+ok "abc"
+Native::BoundsError: unterminated string: no NUL inside the buffer
+ok 7
+ok nil
+Native::UseAfterFreeError: use of freed memory at 0xADDR
+Native::UseAfterFreeError: double free of 0xADDR
+Native::UseAfterFreeError: use of freed memory at 0xADDR
+ok 22
+ArgumentError: boom 5
+TypeError: no implicit conversion of String into Integer
+ok 11
+TypeError: wrong argument type Integer (expected a Proc or Native::Callback for a callback parameter)
+TypeError: wrong argument type Integer (expected P2)
+NoMethodError: undefined method 'zzz' for an instance of P2
+ArgumentError: no field :zzz in P2

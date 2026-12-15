@@ -1,0 +1,181 @@
+//! Static metadata the compiler emits next to each function, and the flag
+//! words passed to runtime entry points.
+
+/// Byte string emitted as a constant by the compiler.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StrRef {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FuncKind {
+    Top = 0,
+    Method = 1,
+    Block = 2,
+    Lambda = 3,
+    ClassBody = 4,
+    Eval = 5,
+}
+
+/// Parameter list of a method/block. Parameters occupy the first local slots
+/// in this order: required, optional, rest, post-required, keywords, kwrest,
+/// block. `-1` means "absent" for the `i32` slot fields.
+#[repr(C)]
+pub struct ParamSpec {
+    pub req: u32,
+    pub opt: u32,
+    pub post: u32,
+    pub rest_slot: i32,
+    /// Keyword names as symbol values (interned by module init).
+    pub kw_names: *const u64,
+    pub kw_count: u32,
+    /// The first `kw_required` keywords have no default.
+    pub kw_required: u32,
+    pub kwrest_slot: i32,
+    pub block_slot: i32,
+    pub flags: u32,
+}
+/// `**nil`
+pub const PARAM_NO_KWARGS: u32 = 1;
+/// `...` forwarding
+pub const PARAM_FORWARD_ALL: u32 = 2;
+/// Block with more than one declared parameter: a single Array argument is
+/// spread across the parameters.
+pub const PARAM_BLOCK_AUTOSPLAT: u32 = 4;
+/// Only required positionals: the callee prologue copies argv itself.
+pub const PARAM_SIMPLE: u32 = 8;
+
+#[repr(C)]
+pub struct FuncMeta {
+    pub name: StrRef,
+    pub file: StrRef,
+    pub line: u32,
+    pub kind: FuncKind,
+    pub params: ParamSpec,
+    /// Number of heap-environment slots this function allocates (0 = no env).
+    pub env_slots: u32,
+    /// Names of env slots (symbol values), for `binding`/`local_variables`.
+    pub env_names: *const u64,
+    pub flags: u32,
+    /// Parameter names as symbol values, one per parameter slot in
+    /// `ParamSpec` order (req, opt, rest, post, kw, kwrest, block); anonymous
+    /// parameters use `*`, `**`, `&`. Null when the compiler did not record
+    /// them. Used by `Method#parameters` / `Proc#parameters`.
+    pub param_names: *const u64,
+    /// Meta of the nearest lexically enclosing function that owns a heap
+    /// environment, i.e. the function whose env is this activation's
+    /// `env.parent` (null for top-level/method/class bodies and for eval
+    /// roots, whose outer env comes from the binding).
+    pub parent: *const FuncMeta,
+}
+/// Function calls `binding`/`eval`-like methods: all locals live in the env.
+pub const FUNC_FULL_ENV: u32 = 1;
+
+// Statics holding raw pointers to other immutable statics.
+unsafe impl Sync for FuncMeta {}
+unsafe impl Sync for StrRef {}
+unsafe impl Sync for ParamSpec {}
+
+/// Per call-site inline cache. Zero-initialised by the compiler, filled by the
+/// runtime's dispatch:
+/// `words = [class_of(recv) bits, method serial at fill, method entry, func]`.
+/// `func` is always a valid `JdFn` for a filled entry (compiled code, or the
+/// builtin trampoline which checks arity and pushes a frame); protected
+/// methods are never cached. Compiled code may call `func(th, recv, argc,
+/// argv, blk, me)` directly when: the site has no SPLAT/KWARGS/BLOCK_PASS,
+/// recv is a heap object whose header class equals `words[0]`, `words[1]`
+/// equals `*jd_rt_method_serial()`, and the native stack pointer is at or
+/// above the thread's stack limit (`THREAD_STACK_LIMIT_OFFSET`). Before the
+/// call it must clear the thread's kwargs byte (`THREAD_KW_OFFSET`).
+#[repr(C)]
+pub struct CallCache {
+    pub words: [u64; 4],
+}
+/// Per-site cache for constants and instance variables. For ivars:
+/// `words = [key, index + 1]` where key = header class for `Kind::Object`
+/// receivers (other kinds use `class | 1`, so inline checks miss). A plain
+/// object has `flags >> 32` inline slots at `OBJ_SLOTS_OFFSET`; a slot
+/// holding `UNDEF` reads as nil.
+#[repr(C)]
+pub struct SlotCache {
+    pub words: [u64; 2],
+}
+
+/// Byte offsets into the runtime `Thread` (which starts with `ThreadHead`)
+/// that compiled code may touch on the direct-call path (runtime-defined).
+pub const THREAD_KW_OFFSET: usize = 24;
+/// `usize` stack limit: when `sp < limit`, take the slow path (it raises
+/// SystemStackError).
+pub const THREAD_STACK_LIMIT_OFFSET: usize = 32;
+/// `*mut u64`: the calling OS thread's JDGC TLAB (null = always take the slow
+/// path). Inline allocation in compiled code (jdruby-gc `alloc` fast path):
+/// `cur = tlab[0]; end = cur + size; if end > tlab[1] -> slow path`; else
+/// `tlab[0] = end; tlab[2] += 1`, set the object's start bit (block =
+/// `cur & !(GC_BLOCK_SIZE - 1)`, granule `g = (cur - block) >> 3`, bit `g` of
+/// the bitmap at `block + GC_OFF_START_BM`), store `flags` (kind | sub-kind
+/// bits, no GC bits) at +0 and the class at +8. The memory is already zero.
+/// Only for kinds without a kind finalizer and `16 <= size < GC_INLINE_MAX`,
+/// size a multiple of 8. Kind-specific fields are initialised by the caller
+/// as the runtime constructor would (plain objects: `UNDEF` slots, cap in
+/// `flags >> 32`).
+pub const THREAD_TLAB_OFFSET: usize = 40;
+pub const TLAB_CURSOR_OFFSET: usize = 0;
+pub const TLAB_LIMIT_OFFSET: usize = 8;
+pub const TLAB_COUNT_OFFSET: usize = 16;
+pub const GC_BLOCK_SIZE: usize = 32 * 1024;
+pub const GC_OFF_START_BM: usize = 256;
+pub const GC_INLINE_MAX: usize = 8 * 1024;
+/// First inline instance-variable slot of a `Kind::Object`.
+pub const OBJ_SLOTS_OFFSET: usize = 24;
+/// Method entry (runtime `RMe`, `repr(C)`) fields compiled code reads to
+/// inline attribute accessors found in a CallCache: `kind` byte and the
+/// accessor's ivar SlotCache (`ic = [key, index + 1]`, same rules as
+/// `SlotCache`). Runtime owns the layout; keep in sync with `obj.rs::RMe`.
+pub const ME_KIND_OFFSET: usize = 49;
+pub const ME_IC_OFFSET: usize = 96;
+pub const ME_OWNER_OFFSET: usize = 24;
+pub const ME_ORIG_NAME_OFFSET: usize = 40;
+/// `RMe.meta` (`*const FuncMeta` of a compiled method; inlining guards compare
+/// it, see jdruby-opt inline.rs). Runtime test `rme_meta_offset` checks it.
+pub const ME_META_OFFSET: usize = 72;
+/// `RMe.func` (current code of the entry; tier promotion swaps it).
+pub const ME_FUNC_OFFSET: usize = 56;
+pub const ME_KIND_ATTR_READER: u8 = 2;
+pub const ME_KIND_ATTR_WRITER: u8 = 3;
+
+// ---- call flags (`jd_rt_send` and friends) --------------------------------
+/// Receiver is implicit self: private methods are callable.
+pub const CALL_FCALL: u64 = 1;
+/// Bare identifier that could be a local variable (`foo`): NameError wording.
+pub const CALL_VCALL: u64 = 2;
+/// Arguments were packed: `argc == 1` and `argv[0]` is an Array to spread.
+pub const CALL_SPLAT: u64 = 4;
+/// Last argument is a Hash carrying keyword arguments.
+pub const CALL_KWARGS: u64 = 8;
+/// `blk` came from `&expr` and still needs `to_proc`.
+pub const CALL_BLOCK_PASS: u64 = 16;
+/// `super` with no argument list (runtime re-reads the params of the caller).
+pub const CALL_ZSUPER: u64 = 32;
+/// Attribute/index assignment (`a.b = v`, `a[i] = v`): result is discarded.
+pub const CALL_ASSIGN: u64 = 64;
+
+// ---- non-local exits (`jd_rt_throw`) --------------------------------------
+pub const THROW_BREAK: u64 = 1;
+pub const THROW_RETURN: u64 = 2;
+pub const THROW_NEXT: u64 = 3;
+pub const THROW_RETRY: u64 = 4;
+pub const THROW_REDO: u64 = 5;
+
+// ---- `defined?` kinds (`jd_rt_defined`) -----------------------------------
+pub const DEFINED_IVAR: u64 = 1;
+pub const DEFINED_GVAR: u64 = 2;
+pub const DEFINED_CVAR: u64 = 3;
+pub const DEFINED_CONST: u64 = 4;
+pub const DEFINED_METHOD: u64 = 5;
+pub const DEFINED_YIELD: u64 = 6;
+pub const DEFINED_ZSUPER: u64 = 7;
+pub const DEFINED_CONST_FROM: u64 = 8;
+pub const DEFINED_FUNC: u64 = 9;

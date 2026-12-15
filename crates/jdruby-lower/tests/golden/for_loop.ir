@@ -1,0 +1,18 @@
+fn0 Top "<main>" line=1 env=[a] nregs=3
+bb0:
+  line 1
+  %0 = 1
+  %1 = [%0]
+  %2 = send %1.each() &fn1
+  ret %2
+
+fn1 Block "block in <main>" line=1 parent=fn0 (req=1) nregs=4
+bb0:
+  env[1][0] = %0
+  jump bb1
+bb1:
+  line 2
+  %1 = self
+  %2 = env[1][0]
+  %3 = send %1.p(%2) [fcall]
+  ret %3

@@ -1,0 +1,1222 @@
+//! Tests with a fake object model: kind `TK` = header, slot 0 = id (fixnum),
+//! slots 1..=n = references; n is stored in flags bits 32..64.
+
+use crate::*;
+use std::collections::HashSet;
+use std::hint::black_box;
+use std::sync::atomic::{AtomicI64, AtomicU64};
+use std::sync::Once;
+
+const TK: u8 = 250;
+static SERIAL: Mutex<()> = Mutex::new(());
+static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+static FINALIZED: Mutex<Option<HashSet<i64>>> = Mutex::new(None);
+static DOUBLE: AtomicU64 = AtomicU64::new(0);
+static TROOTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static SETUP: Once = Once::new();
+
+unsafe fn nslots(o: *mut Header) -> usize {
+    ((*o).flags >> 32) as usize
+}
+unsafe fn slot(o: *mut Header, i: usize) -> *mut Value {
+    (o as *mut Value).add(2 + i)
+}
+unsafe fn t_trace(o: *mut Header, v: &mut Visitor) {
+    v.visit_slice(slot(o, 1), nslots(o));
+}
+unsafe fn t_fin(o: *mut Header) {
+    let id = (*slot(o, 0)).as_fixnum();
+    let mut g = lock(&FINALIZED);
+    if !g.get_or_insert_with(HashSet::new).insert(id) {
+        DOUBLE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+unsafe fn t_roots(v: &mut Visitor) {
+    for r in TROOTS.iter() {
+        // root slots are updated in place when their object is evacuated
+        v.visit_slot(&mut *(r.as_ptr() as *mut Value));
+    }
+}
+/// Movable test kind: same layout as `TK`, no finalizer.
+const TM: u8 = 251;
+unsafe fn t_can_move(_o: *mut Header) -> bool {
+    true
+}
+
+fn finalized(id: i64) -> bool {
+    lock(&FINALIZED).as_ref().map_or(false, |s| s.contains(&id))
+}
+fn count_finalized(ids: &[i64]) -> usize {
+    ids.iter().filter(|&&i| finalized(i)).count()
+}
+
+unsafe fn new_obj(n: usize) -> *mut Header {
+    let o = alloc(16 + 8 * (n + 1), TK as u64 | ((n as u64) << 32), Value::NIL);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    *slot(o, 0) = Value::fixnum(id);
+    o
+}
+unsafe fn id(o: *mut Header) -> i64 {
+    let k = (*o).kind_bits();
+    assert!(k == TK || k == TM, "object header clobbered (kind {k}, flags {:#x})", (*o).flags);
+    (*slot(o, 0)).as_fixnum()
+}
+unsafe fn set(o: *mut Header, i: usize, v: Value) {
+    assert!(i >= 1 && i <= nslots(o));
+    *slot(o, i) = v;
+    // JDGC_TEST_DROP_BARRIER=1 drops barriers on purpose: the verifier must abort
+    if std::env::var_os("JDGC_TEST_DROP_BARRIER").is_none() {
+        write_barrier(o, v);
+    }
+}
+unsafe fn get(o: *mut Header, i: usize) -> *mut Header {
+    (*slot(o, i)).as_ptr()
+}
+fn root(i: usize, o: *mut Header) {
+    TROOTS[i].store(o as u64, Ordering::Relaxed);
+}
+fn clear_roots() {
+    for r in TROOTS.iter() {
+        r.store(Value::NIL.0, Ordering::Relaxed);
+    }
+}
+
+#[inline(never)]
+fn clobber_stack() {
+    let a = [0u64; 8192];
+    black_box(&a);
+}
+
+#[inline(never)]
+fn run_inner<R>(f: &mut dyn FnMut() -> R) -> R {
+    f()
+}
+
+fn with_thread<R>(mut f: impl FnMut() -> R) -> R {
+    let _g = lock(&SERIAL);
+    SETUP.call_once(|| {
+        set_kind_hooks(TK, Some(t_trace), Some(t_fin));
+        set_kind_hooks(TM, Some(t_trace), None);
+        set_move_hooks(TM, Some(t_can_move), None);
+        add_root_provider(t_roots);
+    });
+    clear_roots();
+    init(Config::default());
+    let anchor = 0u64;
+    let base = black_box(&anchor) as *const u64 as *const u8;
+    unsafe { register_thread(core::ptr::null_mut(), base) };
+    let r = run_inner(&mut f);
+    clear_roots();
+    collect(true);
+    unsafe { unregister_thread(core::ptr::null_mut()) };
+    init(Config::default());
+    r
+}
+
+/// Build a list of `n` nodes; returns the head.
+unsafe fn make_list(n: usize) -> *mut Header {
+    let mut head = new_obj(1);
+    for _ in 1..n {
+        let x = new_obj(1);
+        set(x, 1, Value::from_ptr(head));
+        head = x;
+    }
+    head
+}
+unsafe fn list_ids(mut o: *mut Header) -> Vec<i64> {
+    let mut v = Vec::new();
+    loop {
+        v.push(id(o));
+        let n = *slot(o, 1);
+        if !n.is_heap() {
+            return v;
+        }
+        o = n.as_ptr();
+    }
+}
+
+#[inline(never)]
+unsafe fn make_garbage(n: usize, size: usize) -> Vec<i64> {
+    (0..n).map(|_| id(new_obj(size))).collect()
+}
+
+/// New objects read as zero past their header, whether their block is
+/// fresh (known-zero mapping, not cleared again: block.rs RF_*), released
+/// or reused after a collection (cleared by `prepare_hole`).
+#[test]
+fn new_objects_are_zeroed() {
+    with_thread(|| unsafe {
+        for round in 0..6 {
+            let mut objs = Vec::new();
+            for _ in 0..20_000 {
+                let o = alloc(16 + 8 * 6, TM as u64, Value::NIL);
+                let p = (o as *mut u8).add(16) as *mut u64;
+                for i in 0..6 {
+                    assert_eq!(*p.add(i), 0, "round {round}: dirty new object");
+                }
+                objs.push(p);
+            }
+            for &p in &objs {
+                for i in 0..6 {
+                    *p.add(i) = 0xabab_abab_abab_abab;
+                }
+            }
+            drop(objs);
+            clobber_stack();
+            collect(round % 2 == 1);
+        }
+    });
+}
+
+#[test]
+fn reachability() {
+    with_thread(|| unsafe {
+        let head = make_list(1000);
+        root(0, head);
+        let before = list_ids(head);
+        let garbage = make_garbage(10_000, 2);
+        clobber_stack();
+        collect(true);
+        assert_eq!(list_ids(get_root(0)), before);
+        assert!(count_finalized(&before) == 0);
+        let fin = count_finalized(&garbage);
+        assert!(fin >= 9_990, "only {fin} of 10000 garbage objects finalized");
+        assert_eq!(DOUBLE.load(Ordering::Relaxed), 0);
+        // Allocation reuses the freed lines and stays correct.
+        let _ = make_garbage(10_000, 2);
+        collect(false);
+        assert_eq!(list_ids(get_root(0)), before);
+    });
+}
+
+fn get_root(i: usize) -> *mut Header {
+    TROOTS[i].load(Ordering::Relaxed) as *mut Header
+}
+
+#[inline(never)]
+unsafe fn make_cycles(n: usize) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for _ in 0..n {
+        let a = new_obj(1);
+        let b = new_obj(1);
+        set(a, 1, Value::from_ptr(b));
+        set(b, 1, Value::from_ptr(a));
+        ids.push(id(a));
+        ids.push(id(b));
+    }
+    ids
+}
+
+#[test]
+fn cycles_are_collected() {
+    with_thread(|| unsafe {
+        let ids = make_cycles(500);
+        clobber_stack();
+        collect(true);
+        let fin = count_finalized(&ids);
+        assert!(fin >= 990, "only {fin} of 1000 cycle members finalized");
+    });
+}
+
+#[inline(never)]
+unsafe fn interior_only() -> (u64, i64) {
+    let o = new_obj(3);
+    let c = new_obj(0);
+    set(o, 2, Value::from_ptr(c));
+    ((o as u64) + 20, id(c))
+}
+
+#[test]
+fn conservative_stack_pins() {
+    with_thread(|| unsafe {
+        let o = black_box(new_obj(2));
+        let oid = id(o);
+        let (inner, cid) = interior_only();
+        let inner = black_box(inner);
+        clobber_stack();
+        collect(true);
+        collect(false);
+        assert!(!finalized(oid) && is_heap_object(o as u64));
+        assert!(!is_heap_object(o as u64 + 8));
+        assert!(!finalized(cid), "object referenced only by an interior stack word died");
+        let base = black_box(inner) - 20;
+        assert!(is_heap_object(base));
+        assert_eq!(id(get(base as *mut Header, 2)), cid);
+        black_box(o);
+    });
+}
+
+#[inline(never)]
+unsafe fn store_young(o: *mut Header) -> i64 {
+    let y = new_obj(1);
+    assert_eq!((*y).flags & GC_MARK, 0, "new object must be young");
+    let z = new_obj(0);
+    set(y, 1, Value::from_ptr(z));
+    set(o, 1, Value::from_ptr(y));
+    id(z)
+}
+
+#[test]
+fn remembered_set() {
+    with_thread(|| unsafe {
+        let o = new_obj(1);
+        root(0, o);
+        collect(false);
+        assert_eq!((*o).flags & (GC_MARK | GC_AGED), GC_AGED, "first survivor is aged, still young");
+        collect(false);
+        assert_ne!((*o).flags & GC_MARK, 0, "second survivor must be old");
+        let mut zids = Vec::new();
+        for _ in 0..50 {
+            zids.push(store_young(get_root(0)));
+            clobber_stack();
+            collect(false);
+            // the old->young edge survived a young collection
+            let y = get(get_root(0), 1);
+            assert_eq!(id(get(y, 1)), *zids.last().unwrap());
+        }
+        clobber_stack();
+        collect(true);
+        // all but the last stored pair are now garbage
+        let fin = count_finalized(&zids[..49]);
+        assert!(fin >= 45, "replaced young objects not reclaimed: {fin}");
+        assert!(!finalized(zids[49]));
+    });
+}
+
+#[inline(never)]
+unsafe fn make_large_garbage(n: usize) -> Vec<i64> {
+    (0..n).map(|_| id(new_obj(20_000))).collect()
+}
+
+#[test]
+fn large_objects() {
+    with_thread(|| unsafe {
+        let big = new_obj(20_000); // 160 KB
+        assert_ne!((*big).flags & GC_LARGE, 0);
+        root(0, big);
+        let child = new_obj(0);
+        let cid = id(child);
+        collect(false); // big is aged
+        collect(false); // big becomes old
+        assert_ne!((*big).flags & GC_MARK, 0);
+        let c2 = new_obj(0);
+        let c2id = id(c2);
+        set(big, 19_999, Value::from_ptr(c2));
+        set(big, 1, Value::from_ptr(child));
+        let garbage = make_large_garbage(20);
+        clobber_stack();
+        collect(false);
+        assert_eq!(id(get(big, 19_999)), c2id);
+        collect(true);
+        assert!(count_finalized(&garbage) >= 18);
+        assert!(!finalized(cid) && !finalized(c2id) && !finalized(id(big)));
+        let idx = heap::INDEX.read().unwrap();
+        assert_eq!(idx.find(big as usize + 80_000, true), Some(big));
+        assert_eq!(idx.find(big as usize + 8, false), None);
+    });
+}
+
+#[test]
+fn finalizers_exactly_once() {
+    with_thread(|| unsafe {
+        let mut all = Vec::new();
+        for round in 0..20 {
+            all.extend(make_garbage(2_000, round % 5));
+            let keep = make_list(100);
+            root(1, keep);
+            collect(round % 3 == 0);
+        }
+        clear_roots();
+        clobber_stack();
+        collect(true);
+        collect(true);
+        assert_eq!(DOUBLE.load(Ordering::Relaxed), 0, "an object was finalized twice");
+        let fin = count_finalized(&all);
+        assert!(fin >= all.len() - 10, "{fin} of {}", all.len());
+    });
+}
+
+static WEAK_CB_SEEN: AtomicU64 = AtomicU64::new(0);
+static WEAK_TARGET: AtomicU64 = AtomicU64::new(0);
+unsafe fn weak_cb(ctx: &WeakCtx) {
+    let t = Value(WEAK_TARGET.load(Ordering::Relaxed));
+    if t.is_heap() && !ctx.is_alive(t) {
+        WEAK_CB_SEEN.fetch_add(1, Ordering::Relaxed);
+        WEAK_TARGET.store(Value::NIL.0, Ordering::Relaxed);
+    }
+}
+
+#[inline(never)]
+unsafe fn weak_setup(s1: *mut Value) {
+    *s1 = Value::from_ptr(new_obj(0));
+    WEAK_TARGET.store(new_obj(0) as u64, Ordering::Relaxed);
+}
+
+#[test]
+fn weak_refs_cleared() {
+    with_thread(|| unsafe {
+        let s1: *mut Value = Box::into_raw(Box::new(Value::NIL));
+        let s2: *mut Value = Box::into_raw(Box::new(Value::NIL));
+        register_weak_slot(s1);
+        register_weak_slot(s2);
+        add_weak_callback(weak_cb);
+        weak_setup(s1);
+        let live = new_obj(0);
+        root(0, live);
+        *s2 = Value::from_ptr(live);
+        clobber_stack();
+        collect(false);
+        assert!((*s1).is_nil(), "weak slot to dead object not cleared");
+        assert_eq!(*s2, Value::from_ptr(live));
+        assert_eq!(WEAK_CB_SEEN.load(Ordering::Relaxed), 1);
+        unregister_weak_slot(s1);
+        unregister_weak_slot(s2);
+        drop(Box::from_raw(s1));
+        drop(Box::from_raw(s2));
+    });
+}
+
+#[inline(never)]
+fn mutator(t: usize, iters: usize) {
+    let anchor = 0u64;
+    unsafe { register_thread(core::ptr::null_mut(), black_box(&anchor) as *const u64 as *const u8) };
+    run_inner(&mut || unsafe {
+        let keep = make_list(50);
+        let keep_ids = list_ids(keep);
+        for i in 0..iters {
+            let head = make_list(200);
+            let ids = list_ids(head);
+            let _ = make_garbage(300, i % 4);
+            let mid = new_obj(40); // medium
+            set(mid, 40, Value::from_ptr(head));
+            safepoint(core::ptr::null_mut());
+            if i % 50 == 0 && t == 0 {
+                collect(i % 100 == 0);
+            }
+            if i % 97 == 0 {
+                let l = new_obj(1500); // large
+                set(l, 1500, Value::from_ptr(mid));
+                black_box(l);
+            }
+            assert_eq!(list_ids(get(mid, 40)), ids);
+            assert_eq!(list_ids(keep), keep_ids);
+        }
+        black_box(keep);
+    });
+    unsafe { unregister_thread(core::ptr::null_mut()) };
+}
+
+#[test]
+fn multi_thread_stress() {
+    with_thread(|| {
+        let before = stats();
+        // JDGC_STRESS_ITERS / JDGC_STRESS_THREADS scale this up for release runs.
+        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (iters, nt) = (env("JDGC_STRESS_ITERS", 400), env("JDGC_STRESS_THREADS", 4));
+        // JDGC_STRESS_MODE=1: collect on every slow path while threads race.
+        if env("JDGC_STRESS_MODE", 0) == 1 {
+            init(Config { stress: true, ..Config::default() });
+        }
+        let hs: Vec<_> = (0..nt).map(|t| std::thread::spawn(move || mutator(t, iters))).collect();
+        blocking_enter(core::ptr::null_mut());
+        for h in hs {
+            h.join().unwrap();
+        }
+        blocking_leave(core::ptr::null_mut());
+        let s = stats();
+        assert!(s.young_collections + s.full_collections > before.young_collections + before.full_collections + 4);
+        assert_eq!(DOUBLE.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn stress_mode() {
+    with_thread(|| unsafe {
+        init(Config { stress: true, ..Config::default() });
+        let before = pause_log().len();
+        let keep = make_list(300);
+        let ids = list_ids(keep);
+        for i in 0..300 {
+            let m = new_obj(30 + i % 20);
+            set(m, 1, Value::from_ptr(keep));
+            let _ = make_garbage(10, i % 3);
+            if i % 50 == 0 {
+                black_box(new_obj(2000));
+            }
+            assert_eq!(list_ids(get(m, 1)), ids);
+        }
+        // every slow path pauses (young collection or full-cycle slice)
+        assert!(pause_log().len() - before > 100);
+        assert!(stats().full_collections > 0);
+        assert_eq!(list_ids(keep), ids);
+        init(Config::default());
+    });
+}
+
+#[test]
+fn external_memory_drives_collection() {
+    with_thread(|| unsafe {
+        collect(false);
+        let before = stats().young_collections + stats().full_collections;
+        adjust_external(64 << 20);
+        let _ = make_garbage(10_000, 2);
+        let after = stats().young_collections + stats().full_collections;
+        adjust_external(-(64 << 20));
+        assert!(after > before, "external memory did not trigger a collection");
+    });
+}
+
+/// Aging: a young object surviving one young collection stays young (and
+/// dies in the next young one if dropped); a promoted object that refers to
+/// an aging one is remembered so the aging object survives.
+#[test]
+fn aging_and_promotion_edges() {
+    with_thread(|| unsafe {
+        let o = new_obj(1);
+        root(0, o);
+        collect(true); // o old
+        assert_ne!((*o).flags & GC_MARK, 0);
+        // p: aged in this collection, then promoted in the next one, while
+        // its child q is aged only in that next one (p -> q edge must be
+        // remembered after it)
+        let p = new_obj(1);
+        set(o, 1, Value::from_ptr(p));
+        collect(false);
+        assert_eq!((*p).flags & (GC_MARK | GC_AGED), GC_AGED);
+        let q = new_obj(0);
+        let qid = id(q);
+        set(p, 1, Value::from_ptr(q));
+        clobber_stack();
+        collect(false);
+        assert_ne!((*p).flags & GC_MARK, 0, "p promoted");
+        assert_eq!((*q).flags & (GC_MARK | GC_AGED), GC_AGED, "q aged");
+        clobber_stack();
+        collect(false);
+        collect(false);
+        assert!(!finalized(qid), "q reachable from promoted p died");
+        assert_eq!(id(get(get(get_root(0), 1), 1)), qid);
+        // garbage aged once is reclaimed by the next young collection
+        let g = make_garbage(200, 0);
+        clobber_stack();
+        collect(false);
+        clobber_stack();
+        collect(false);
+        assert!(count_finalized(&g) >= 150, "aged garbage not reclaimed by a young collection");
+    });
+}
+
+fn cycle_active() -> bool {
+    !matches!(heap::lock_heap(thread::current()).cycle, collect::Cycle::Idle)
+}
+
+/// Mutate an old graph while an incremental full cycle runs in tiny slices:
+/// references are moved from not-yet-traced objects into traced ones and
+/// the old path is cut (the incremental-update hazard). The verifier runs at
+/// termination; afterwards every expected payload must still be intact.
+#[inline(never)]
+unsafe fn incremental_round(seed: u64, nodes: usize, weak: bool) {
+    let mut rng = seed;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    // node: slot1 = next, slot2 = payload (payload: slot1 = child)
+    let mut ns: Vec<*mut Header> = Vec::new();
+    let mut head: *mut Header = core::ptr::null_mut();
+    for _ in 0..nodes {
+        let n = new_obj(2);
+        let p = new_obj(1);
+        set(p, 1, Value::from_ptr(new_obj(0)));
+        set(n, 2, Value::from_ptr(p));
+        if !head.is_null() {
+            set(n, 1, Value::from_ptr(head));
+        }
+        head = n;
+        ns.push(n);
+    }
+    root(0, head);
+    collect(true); // everything old
+    let mut wslot = Value::NIL;
+    if weak {
+        let w = new_obj(1);
+        set(w, 1, Value::from_ptr(new_obj(0)));
+        wslot = Value::from_ptr(w);
+        register_weak_slot(&mut wslot);
+        set(ns[0], 2, Value::from_ptr(w)); // reachable now
+    }
+    let mut want: Vec<i64> = ns.iter().map(|&n| id(get(n, 2))).collect();
+    init(Config { slice_ns: 1, slice_bytes: 0, ..Config::default() });
+    {
+        let mut h = heap::lock_heap(thread::current());
+        collect::start_cycle(&mut h);
+    }
+    let mut steps = 0;
+    while cycle_active() && steps < 200_000 {
+        steps += 1;
+        let (i, j) = (next() as usize % nodes, next() as usize % nodes);
+        // move payload of i into j, give i a fresh payload
+        let pi = get(ns[i], 2);
+        set(ns[j], 2, Value::from_ptr(pi));
+        let fresh = new_obj(1);
+        set(fresh, 1, Value::from_ptr(new_obj(0)));
+        set(ns[i], 2, Value::from_ptr(fresh));
+        want[j] = want[i];
+        want[i] = id(fresh);
+        let _ = make_garbage(4, (steps % 3) as usize);
+    }
+    assert!(steps > 10, "cycle ended too fast to test anything ({steps} steps)");
+    assert!(!cycle_active(), "cycle did not finish");
+    init(Config::default());
+    collect(true);
+    let got: Vec<i64> = ns.iter().map(|&n| id(get(n, 2))).collect();
+    assert_eq!(got, want);
+    for &n in ns.iter() {
+        assert_eq!(id(get(get(n, 2), 1)) > 0, true);
+    }
+    if weak {
+        unregister_weak_slot(&mut wslot);
+    }
+    black_box(&ns);
+}
+
+#[test]
+fn incremental_cycle_with_mutation() {
+    with_thread(|| unsafe {
+        for k in 0..20u64 {
+            incremental_round(0x9e3779b97f4a7c15 ^ k, 3000, k % 2 == 0);
+            clear_roots();
+        }
+        assert_eq!(DOUBLE.load(Ordering::Relaxed), 0);
+    });
+}
+
+fn young_active() -> bool {
+    matches!(heap::lock_heap(thread::current()).cycle, collect::Cycle::Young(_))
+}
+
+/// Incremental young collections (tiny pause budget, a pause on every slow
+/// path) while old holders get young lists moved between them and replaced.
+/// Old holders that refer to aging objects are remembered only when the
+/// collection ends (`Visitor::defer_rem`): if they carried `GC_REM` during
+/// it, the barrier would skip later stores into them and the verifier (run
+/// at the end of every young collection here) would abort, or a moved list
+/// would be freed.
+#[test]
+fn incremental_young_with_mutation() {
+    with_thread(|| unsafe {
+        const H: usize = 300;
+        // holders: slot k = a young list; one large holder (card path)
+        let big = new_obj(3000);
+        root(1, big);
+        let hs: Vec<*mut Header> = (0..H).map(|_| new_obj(4)).collect();
+        let hold = new_obj(H);
+        for (i, &x) in hs.iter().enumerate() {
+            set(hold, i + 1, Value::from_ptr(x));
+        }
+        root(0, hold);
+        collect(true); // holders old
+        let mut want: Vec<Vec<i64>> = Vec::new();
+        for (i, &x) in hs.iter().enumerate() {
+            for k in 1..=4 {
+                let l = make_list(3);
+                want.push(list_ids(l));
+                set(x, k, Value::from_ptr(l));
+            }
+            let l = make_list(2);
+            set(big, i + 1, Value::from_ptr(l));
+        }
+        let mut bwant: Vec<Vec<i64>> = (0..H).map(|i| list_ids(get(big, i + 1))).collect();
+        let before = stats();
+        init(Config { slice_ns: 1, slice_bytes: 0, young_size: 256 << 10, verify: true, ..Config::default() });
+        let mut rng = 0x2545f4914f6cdd1du64;
+        let mut seen_young = 0;
+        for step in 0..40_000usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let (a, b) = (rng as usize % (H * 4), (rng >> 20) as usize % (H * 4));
+            let (ha, ka, hb, kb) = (hs[a / 4], a % 4 + 1, hs[b / 4], b % 4 + 1);
+            // move list a into b's slot, give a a fresh list
+            let la = get(ha, ka);
+            set(hb, kb, Value::from_ptr(la));
+            want[b] = want[a].clone();
+            let fresh = make_list(3);
+            want[a] = list_ids(fresh);
+            set(ha, ka, Value::from_ptr(fresh));
+            let c = step % H;
+            let lb = make_list(2);
+            bwant[c] = list_ids(lb);
+            // slot barrier: the large holder is remembered by card
+            *slot(big, c + 1) = Value::from_ptr(lb);
+            write_barrier_slot(big, slot(big, c + 1), Value::from_ptr(lb));
+            let _ = make_garbage(8, step % 3);
+            if young_active() {
+                seen_young += 1;
+            }
+        }
+        assert!(stats().young_slices > before.young_slices + 10, "no incremental young collections ran");
+        assert!(seen_young > 100, "mutator never ran during a young collection ({seen_young})");
+        init(Config::default());
+        collect(false);
+        collect(true);
+        for (i, &x) in hs.iter().enumerate() {
+            for k in 1..=4 {
+                assert_eq!(list_ids(get(x, k)), want[i * 4 + k - 1]);
+            }
+        }
+        for i in 0..H {
+            assert_eq!(list_ids(get(big, i + 1)), bwant[i]);
+        }
+        black_box(&hs);
+        assert_eq!(DOUBLE.load(Ordering::Relaxed), 0);
+    });
+}
+
+/// Root 2 holds `P`, root 3 holds `O` (both old). If `P`'s list is being
+/// aged by the running young collection (marked, `GC_AGING`), move it into
+/// `O` and drop it from `P`. No pointer to it stays on this frame.
+#[inline(never)]
+unsafe fn move_if_aging() -> bool {
+    let p = get_root(2);
+    let l = get(p, 1);
+    if (*l).flags & (GC_MARK | GC_AGING) != (GC_MARK | GC_AGING) {
+        return false;
+    }
+    set(get_root(3), 1, Value::from_ptr(l));
+    set(p, 1, Value::NIL);
+    true
+}
+#[inline(never)]
+unsafe fn give_p_list() -> Vec<i64> {
+    // long enough that marking it does not fit one (1 ns budget) pause
+    let l = make_list(3000);
+    set(get_root(2), 1, Value::from_ptr(l));
+    list_ids(l)
+}
+
+/// A store of an object that the running (incremental) young collection is
+/// aging into an old object that holds nothing young: the aging object
+/// carries `GC_MARK` until the collection ends, so a barrier testing only
+/// `GC_MARK` of the stored value treats it as old and does not remember the
+/// holder; after the collection the object is young again and only the
+/// unremembered holder refers to it, so the next young collection frees it
+/// (rails-new `bundle install` crashed this way: a Hash entry). The barrier
+/// must also fire for aging values (`write_barrier`). The verifier runs at
+/// the end of every collection in tests and aborts on the lost object.
+#[test]
+fn aging_value_stored_into_old_holder() {
+    with_thread(|| unsafe {
+        root(2, new_obj(1));
+        root(3, new_obj(1));
+        collect(true); // P and O old
+        init(Config { slice_ns: 1, slice_bytes: 0, young_size: 256 << 10, verify: true, ..Config::default() });
+        let mut moved = None;
+        for trial in 0..50 {
+            if std::env::var_os("JDGC_TEST_DEBUG").is_some() {
+                let s = stats();
+                eprintln!("trial {trial}: young={} slices={} full={} heap_mb={}", s.young_collections, s.young_slices, s.full_collections, s.heap_bytes >> 20);
+            }
+            let want = give_p_list();
+            // run until a young collection is in progress (a pause ran)
+            let mut n = 0;
+            while !young_active() && n < 200_000 {
+                let _ = make_garbage(16, 2);
+                n += 1;
+            }
+            if young_active() && move_if_aging() {
+                moved = Some(want);
+                break;
+            }
+            set(get_root(2), 1, Value::NIL);
+            while young_active() {
+                let _ = make_garbage(16, 2);
+            }
+        }
+        let want = moved.expect("never caught P's list aging in a running young collection");
+        while young_active() {
+            let _ = make_garbage(16, 2);
+        }
+        init(Config::default());
+        clobber_stack();
+        collect(false);
+        let _ = make_garbage(20_000, 2);
+        collect(false);
+        assert_eq!(list_ids(get(get_root(3), 1)), want);
+    });
+}
+
+/// Background sweeping races the allocator: the mutator allocates (taking
+/// freshly swept blocks) while a helper sweeps pending ones; every live list
+/// must stay intact and garbage must be reclaimed. Without the heap lock in
+/// `sweep_batch_bg` a block can be swept while the allocator fills it (live
+/// lists corrupted) or listed twice.
+#[test]
+fn background_sweep_races_allocator() {
+    with_thread(|| unsafe {
+        collect::start_sweepers(1);
+        assert!(collect::SWEEPERS.load(Ordering::Relaxed) >= 1);
+        init(Config { young_size: 256 << 10, ..Config::default() });
+        let mut keep: Vec<(*mut Header, Vec<i64>)> = Vec::new();
+        for r in 0..400 {
+            let l = make_list(50);
+            if r % 4 == 0 {
+                root(r / 4 % 60, l);
+                keep.retain(|&(k, _)| (0..60).any(|i| get_root(i) == k));
+                keep.push((l, list_ids(l)));
+            }
+            let _ = make_garbage(200, r % 3);
+        }
+        let before = stats().phase_ns[collect::PH_BG_SWEEP];
+        for _ in 0..50 {
+            let _ = make_garbage(500, 1);
+        }
+        for (l, ids) in keep.iter() {
+            assert_eq!(&list_ids(*l), ids);
+        }
+        assert!(stats().phase_ns[collect::PH_BG_SWEEP] >= before);
+        init(Config::default());
+    });
+}
+
+/// Objects allocated during the cycle and kept only on the stack survive.
+#[test]
+fn incremental_new_objects_on_stack() {
+    with_thread(|| unsafe {
+        let keep = make_list(1000);
+        root(0, keep);
+        // a big (large-object) holder: its slots are scanned as queued ranges
+        const HOLD: usize = 3000;
+        root(1, new_obj(HOLD));
+        for i in 0..HOLD {
+            set(get_root(1), i + 1, Value::from_ptr(make_list(2)));
+        }
+        collect(true);
+        init(Config { slice_ns: 1, slice_bytes: 0, ..Config::default() });
+        {
+            let mut h = heap::lock_heap(thread::current());
+            collect::start_cycle(&mut h);
+        }
+        // holder is old (black once traced); new lists go into it
+        let holder = get_root(1);
+        let mut want: Vec<Vec<i64>> = (0..HOLD).map(|i| list_ids(get(holder, i + 1))).collect();
+        let mut k = 0;
+        while cycle_active() && k < 20_000 {
+            let l = make_list(20);
+            want[k * 7 % HOLD] = list_ids(l);
+            set(holder, k * 7 % HOLD + 1, Value::from_ptr(l));
+            let _ = make_garbage(50, 1);
+            k += 1;
+        }
+        assert!(!cycle_active());
+        init(Config::default());
+        collect(false);
+        collect(true);
+        for i in 0..HOLD {
+            assert_eq!(list_ids(get(holder, i + 1)), want[i]);
+        }
+        assert_eq!(list_ids(keep), list_ids(get_root(0)));
+    });
+}
+
+/// Card marking: a promoted large object receives young references through
+/// `write_barrier_slot`; young pauses and a full cycle keep them alive
+/// (the verifier runs after every marking in tests).
+#[test]
+fn card_marked_large_object() {
+    with_thread(|| unsafe {
+        let n = 20_000;
+        let big = new_obj(n);
+        root(0, big);
+        collect(false);
+        collect(false); // promoted
+        assert!((*big).flags & GC_MARK != 0 && (*big).flags & GC_LARGE != 0);
+        let mut ids = Vec::new();
+        for round in 0..6 {
+            for k in 0..50 {
+                let i = 1 + (k * 397 + round * 31) % n;
+                let x = new_obj(1);
+                ids.push((i, id(x)));
+                *slot(big, i) = Value::from_ptr(x);
+                write_barrier_slot(big, slot(big, i), Value::from_ptr(x));
+            }
+            make_garbage(2000, 2);
+            if round == 3 {
+                collect(true);
+            } else {
+                collect(false);
+            }
+        }
+        for &(i, xid) in ids.iter() {
+            let o = get(big, i);
+            if id(o) == xid {
+                assert!(!finalized(xid));
+            }
+        }
+    });
+}
+
+/// A young card scan over many dirty cards full of young references traces
+/// what it finds as it goes (`scan_cards_from` drains the mark stack past
+/// `card_drain()`), instead of pushing every reference first: the stack's
+/// doubling reallocations were a 0.3-0.45 ms step inside one pause. Fails
+/// when the drain is removed (the stack reaches ~20000). Everything stays
+/// reachable (the verifier runs after every marking in tests).
+#[test]
+fn card_scan_drains_mark_stack() {
+    with_thread(|| unsafe {
+        let n = 20_000;
+        let big = new_obj(n);
+        root(0, big);
+        collect(false);
+        collect(false); // promoted
+        assert!((*big).flags & GC_MARK != 0 && (*big).flags & GC_LARGE != 0);
+        for i in 1..=n {
+            let x = new_obj(1);
+            let y = new_obj(1);
+            set(x, 1, Value::from_ptr(y));
+            *slot(big, i) = Value::from_ptr(x);
+            write_barrier_slot(big, slot(big, i), Value::from_ptr(x));
+        }
+        collect::CARD_STACK_MAX.store(0, Ordering::Relaxed);
+        collect(false);
+        let depth = collect::CARD_STACK_MAX.load(Ordering::Relaxed);
+        assert!(depth > 0, "the young collection did not scan cards");
+        assert!(depth < 4096, "card scan pushed {depth} grey objects without tracing them");
+        collect(false);
+        collect(true);
+        for i in 1..=n {
+            let x = get(big, i);
+            assert!(!finalized(id(x)) && !finalized(id(get(x, 1))));
+        }
+    });
+}
+
+/// Runaway slices are bounded: they grow with the runaway factor but never
+/// past the cap (the old rule was one unbounded pause at 4x).
+#[test]
+fn runaway_slices_are_capped() {
+    let base = 225_000;
+    assert_eq!(collect::runaway_ns(base, 4), base);
+    assert!(collect::runaway_ns(base, 6) > base);
+    for k in [8, 16, 63, 1000] {
+        assert!(collect::runaway_ns(base, k) <= 380_000);
+    }
+}
+
+/// One OS-thread mutator for `incremental_cycle_multi_thread`: a card-marked
+/// large holder (kept only on this thread's stack) whose slots are shuffled
+/// and refilled with fresh objects through `write_barrier_slot` while other
+/// threads run incremental slices.
+#[inline(never)]
+fn cycle_mutator(t: usize, rounds: usize) {
+    let anchor = 0u64;
+    unsafe { register_thread(core::ptr::null_mut(), black_box(&anchor) as *const u64 as *const u8) };
+    run_inner(&mut || unsafe {
+        const N: usize = 1200;
+        let holder = new_obj(N);
+        assert!((*holder).flags & GC_LARGE != 0);
+        let mut want = vec![0i64; N];
+        let plain = std::env::var_os("JDGC_T_PLAIN").is_some();
+        let put = |i: usize, x: *mut Header| {
+            *slot(holder, i + 1) = Value::from_ptr(x);
+            if plain {
+                write_barrier(holder, Value::from_ptr(x));
+            } else {
+                write_barrier_slot(holder, slot(holder, i + 1), Value::from_ptr(x));
+            }
+        };
+        for (i, w) in want.iter_mut().enumerate() {
+            let x = new_obj(1);
+            *w = id(x);
+            put(i, x);
+        }
+        // run at least `rounds`, then until two full cycles have finished
+        let start = stats().full_collections;
+        let mut r = 0;
+        while r < rounds || (stats().full_collections < start + 2 && r < 50 * rounds) {
+            r += 1;
+            let (i, j) = ((r * 31 + t * 7) % N, (r * 17 + 3) % N);
+            put(j, get(holder, i + 1));
+            let fresh = new_obj(1);
+            set(fresh, 1, Value::from_ptr(new_obj(0)));
+            put(i, fresh);
+            want[j] = want[i];
+            want[i] = id(fresh);
+            let _ = make_garbage(4, r % 3);
+            safepoint(core::ptr::null_mut());
+        }
+        // count (do not assert here: a panicking registered thread would
+        // leave the world unstoppable and hang the test)
+        let bad = want.iter().enumerate().filter(|&(i, &w)| (*(*slot(holder, i + 1)).as_ptr()).kind_bits() != TK || id(get(holder, i + 1)) != w).count();
+        BAD.fetch_add(bad as u64, Ordering::Relaxed);
+        black_box(holder);
+    });
+    unsafe { unregister_thread(core::ptr::null_mut()) };
+}
+static BAD: AtomicU64 = AtomicU64::new(0);
+
+/// Several OS threads mutate (with card-marked stores) while incremental
+/// full cycles run in tiny slices taken by whichever thread allocates; the
+/// verifier checks every marking.
+#[test]
+fn incremental_cycle_multi_thread() {
+    with_thread(|| unsafe {
+        init(Config { slice_ns: 2000, slice_bytes: 8 << 10, ..Config::default() });
+        let before = stats().full_collections;
+        let nt = std::env::var("JDGC_T_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+        let no_cycles = std::env::var_os("JDGC_T_NOCYCLE").is_some();
+        let hs: Vec<_> = (0..nt).map(|t| std::thread::spawn(move || cycle_mutator(t, 20_000))).collect();
+        while hs.iter().any(|h| !h.is_finished()) {
+            if !no_cycles && !cycle_active() {
+                let mut h = heap::lock_heap(thread::current());
+                collect::start_cycle(&mut h);
+            }
+            blocking_enter(core::ptr::null_mut());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            blocking_leave(core::ptr::null_mut());
+        }
+        blocking_enter(core::ptr::null_mut());
+        for h in hs {
+            h.join().unwrap();
+        }
+        blocking_leave(core::ptr::null_mut());
+        init(Config::default());
+        assert_eq!(BAD.load(Ordering::Relaxed), 0, "slots lost their objects");
+        assert!(no_cycles || stats().full_collections >= before + 2, "too few cycles ran");
+        assert_eq!(DOUBLE.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[inline(never)]
+unsafe fn attach_large(o: *mut Header) -> i64 {
+    let b = new_obj(1500);
+    set(o, 1, Value::from_ptr(b));
+    id(b)
+}
+#[inline(never)]
+unsafe fn detach_and_retire(o: *mut Header) {
+    let b = get(o, 1);
+    set(o, 1, Value::NIL);
+    retire_buffer(b);
+}
+
+/// `retire_buffer`: an old large buffer dropped by its owner is freed by the
+/// next young collection (not left for a full cycle), but not while a
+/// conservative root still points into it.
+#[test]
+fn retired_buffer_freed_by_young_collection() {
+    with_thread(|| unsafe {
+        let o = new_obj(1);
+        root(0, o);
+        let bid = attach_large(o);
+        clobber_stack();
+        collect(false);
+        collect(false); // the large object is old now
+        assert!(!finalized(bid));
+        // pinned: a stack reference keeps it through the young collection
+        retire_while_held(o, bid);
+        // no more references: the next young collection frees it
+        clobber_stack();
+        let before = stats().full_collections;
+        for _ in 0..3 {
+            clobber_stack();
+            collect(false);
+            if finalized(bid) {
+                break;
+            }
+        }
+        assert_eq!(stats().full_collections, before);
+        assert!(finalized(bid), "retired buffer not freed by young collections");
+        assert_eq!(id(o), id(get_root(0)));
+    });
+}
+/// Replace `o`'s large buffer (retiring the old one); returns the old
+/// buffer's address scrambled (so no stack word points at it) and the new
+/// buffer's id.
+#[inline(never)]
+unsafe fn swap_buffer(o: *mut Header) -> (usize, i64) {
+    let hidden = get(o, 1) as usize ^ 0x5555_0000_0000_5555;
+    detach_and_retire(o);
+    let nid = attach_large(o);
+    clobber_stack();
+    (hidden, nid)
+}
+
+fn cycle_marking() -> bool {
+    matches!(heap::lock_heap(thread::current()).cycle, collect::Cycle::Marking { .. })
+}
+
+/// A buffer replaced while a full cycle marks (already marked by it) is
+/// freed by that cycle's sweep, not kept to the next cycle
+/// (`Heap::retired_cycle`); the owner and its new buffer stay intact.
+#[test]
+fn buffer_retired_during_cycle_freed_by_it() {
+    with_thread(|| unsafe {
+        let o = new_obj(1);
+        root(0, o);
+        let bid = attach_large(o);
+        // a long list behind the buffer keeps the cycle marking for many
+        // slices after the buffer itself was marked
+        set(get(o, 1), 1, Value::from_ptr(make_list(50_000)));
+        clobber_stack();
+        collect(true); // old
+        init(Config { slice_ns: 1, slice_bytes: 0, ..Config::default() });
+        clobber_stack();
+        collect::start_cycle(&mut heap::lock_heap(thread::current()));
+        let mut n = 0;
+        while !cycle_marking() && n < 1_000_000 {
+            let _ = make_garbage(16, 2);
+            n += 1;
+        }
+        assert!(cycle_marking(), "the cycle never reached marking");
+        // wait until the cycle has marked the buffer (the case under test)
+        let hb = get(o, 1) as usize ^ 0x5555_0000_0000_5555;
+        let mut n = 0;
+        while (*((hb ^ 0x5555_0000_0000_5555) as *mut Header)).flags & GC_MARK == 0 && n < 1_000_000 {
+            let _ = make_garbage(16, 2);
+            n += 1;
+        }
+        assert!(cycle_marking(), "the cycle ended before marking the buffer");
+        let before = stats().full_collections;
+        let (hidden, nid) = swap_buffer(o);
+        clobber_stack();
+        while cycle_active() {
+            let _ = make_garbage(16, 2);
+        }
+        init(Config::default());
+        assert_eq!(stats().full_collections, before + 1);
+        // the large sweep is lazy: finish it
+        clobber_stack();
+        collect(false);
+        if !finalized(bid) {
+            let p = (hidden ^ 0x5555_0000_0000_5555) as *mut Header;
+            panic!("buffer retired during marking survived its cycle (flags {:#x})", (*p).flags);
+        }
+        assert!(!finalized(nid));
+        assert_eq!(id(get(get_root(0), 1)), nid);
+    });
+}
+
+#[inline(never)]
+unsafe fn retire_while_held(o: *mut Header, bid: i64) {
+    let held = black_box(get(o, 1));
+    detach_and_retire(o);
+    collect(false);
+    assert!(!finalized(bid), "retired buffer freed while a stack slot pointed at it");
+    assert_eq!(id(black_box(held)), bid);
+}
+
+/// Regression (debug-build verifier aborts in `multi_thread_stress`): the
+/// collecting thread's stack window above its pause-time `sp` is reused by
+/// GC code during the pause (e.g. `Index::find` leaving the start of a dead
+/// large object in a local), so a later scan (the verifier) saw a "root"
+/// the collection never saw. Scans of the collecting thread must read the
+/// pause-start copy: a word written into the window after the snapshot is
+/// not a root, while without a snapshot the live word is.
+#[test]
+fn collector_stack_window_is_snapshotted() {
+    with_thread(|| unsafe {
+        let l = new_obj(1500); // large
+        let mut words = vec![0u64; 256].into_boxed_slice();
+        let lo = words.as_mut_ptr() as usize;
+        let mut rec = thread::ThreadRec {
+            tlab: thread::Tlab::default(),
+            th: core::ptr::null_mut(),
+            stack_base: lo + 256 * 8,
+            sp: lo,
+            regs: [0; thread::NREGS],
+            state: std::sync::atomic::AtomicU8::new(thread::RUNNING),
+            remset: Vec::new(),
+        };
+        let wp = words.as_mut_ptr();
+        let r: *mut thread::ThreadRec = &mut rec;
+        let seen = collect::test_scan_thread(r, Some(()), || core::ptr::write_volatile(wp.add(17), l as u64));
+        assert!(!seen.contains(&(l as usize)), "scan read the live window instead of the snapshot");
+        let seen = collect::test_scan_thread(r, None, || {});
+        assert!(seen.contains(&(l as usize)), "live scan must see the word");
+        black_box(&mut words);
+    });
+}
+
+unsafe fn new_mov(n: usize) -> *mut Header {
+    let o = alloc(16 + 8 * (n + 1), TM as u64 | ((n as u64) << 32), Value::NIL);
+    *slot(o, 0) = Value::fixnum(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    o
+}
+/// A rooted list of movable nodes interleaved with garbage, so that the
+/// blocks holding it end up sparse (evacuation candidates).
+#[inline(never)]
+unsafe fn sparse_movable_list(n: usize, garbage: usize) {
+    let head = new_mov(2);
+    root(1, head);
+    for i in 1..n {
+        for _ in 0..garbage {
+            black_box(new_mov(2));
+        }
+        let x = new_mov(2);
+        set(x, 1, Value(TROOTS[1].load(Ordering::Relaxed)));
+        if i % 7 == 0 {
+            // a second reference to an earlier node (slot updated too)
+            set(x, 2, Value(TROOTS[1].load(Ordering::Relaxed)));
+        }
+        root(1, x);
+    }
+}
+unsafe fn list_ids_checked(o: *mut Header) -> Vec<i64> {
+    let mut p = o;
+    let mut v = Vec::new();
+    loop {
+        v.push(id(p));
+        let b = *slot(p, 2);
+        let n = *slot(p, 1);
+        if b.is_heap() {
+            assert_eq!(b, n, "second reference not updated with the first");
+        }
+        if !n.is_heap() {
+            return v;
+        }
+        p = n.as_ptr();
+    }
+}
+
+/// Evacuation: a stop-the-world full collection moves the live objects of
+/// sparse blocks, updates every slot (heap and root) and the verifier finds
+/// no reference to a forwarded copy; incremental cycles (stress mode) keep
+/// moving them while the list is read and extended.
+#[test]
+fn evacuation_moves_and_updates_slots() {
+    with_thread(|| unsafe {
+        init(Config { evac_bytes: 1 << 20, evac_sync_bytes: 64 << 20, ..Config::default() });
+        sparse_movable_list(20_000, 6);
+        clobber_stack();
+        let before = list_ids_checked(get_root(1));
+        collect(true); // sweep records live bytes per block
+        let m0 = stats().moved_objects;
+        collect(true); // sparse blocks are candidates now
+        let s = stats();
+        assert!(s.moved_objects > m0 + 1000, "only {} objects moved ({} candidate blocks)", s.moved_objects - m0, s.evac_blocks);
+        assert_eq!(list_ids_checked(get_root(1)), before);
+        let mut cfg = Config::default();
+        cfg.stress = true;
+        cfg.evac_bytes = 1 << 20;
+        cfg.evac_sync_bytes = 64 << 20;
+        init(cfg);
+        let m1 = stats().moved_objects;
+        for r in 0..40 {
+            let _ = make_garbage(500, 3);
+            let x = new_mov(2);
+            set(x, 1, Value(TROOTS[1].load(Ordering::Relaxed)));
+            root(1, x);
+            if r % 10 == 0 {
+                assert_eq!(list_ids_checked(get_root(1)).len(), before.len() + r + 1);
+            }
+        }
+        init(Config::default());
+        collect(true);
+        let after = list_ids_checked(get_root(1));
+        assert_eq!(&after[40..], &before[..]);
+        let _ = m1;
+    });
+}

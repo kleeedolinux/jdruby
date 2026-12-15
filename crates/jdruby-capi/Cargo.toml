@@ -1,0 +1,11 @@
+[package]
+name = "jdruby-capi"
+description = "CRuby C API (ruby.h) for native gems"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jdruby-abi.workspace = true
+jdruby-gc.workspace = true
+jdruby-runtime.workspace = true

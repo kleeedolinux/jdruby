@@ -1,0 +1,39 @@
+fn0 Top "<main>" line=1 env=[r] nregs=4
+bb0:
+  line 1
+  %0 = 1
+  %1 = 2
+  %2 = [%0, %1]
+  jump bb2
+bb1:
+  %3 = catchbreak
+  jump bb3
+bb2: handler=bb1
+  %3 = send %2.each() &fn1
+  jump bb3
+bb3:
+  env[0][0] = %3
+  ret %3
+
+fn1 Block "block in <main>" line=1 parent=fn0 (req=1) nregs=8
+bb0:
+  jump bb1
+bb1:
+  line 1
+  %1 = %0
+  %2 = 1
+  %3 = send %1.>(%2)
+  br %3, bb2, bb3
+bb2:
+  %5 = %0
+  throw Break %5
+bb3:
+  %7 = nil
+  %4 = %7
+  jump bb4
+bb4:
+  ret %4
+bb5:
+  %6 = nil
+  %4 = %6
+  jump bb4

@@ -1,0 +1,132 @@
+/* JDRuby: platform configuration (LP64 Linux). */
+#ifndef INCLUDE_RUBY_CONFIG_H
+#define INCLUDE_RUBY_CONFIG_H 1
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#define STDC_HEADERS 1
+#define HAVE_SYS_TYPES_H 1
+#define HAVE_SYS_STAT_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define HAVE_MEMORY_H 1
+#define HAVE_STRINGS_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_STDINT_H 1
+#define HAVE_UNISTD_H 1
+#define HAVE_STDBOOL_H 1
+#define HAVE_FCNTL_H 1
+#define HAVE_SYS_TIME_H 1
+#define HAVE_TIME_H 1
+#define HAVE_SYS_SELECT_H 1
+#define HAVE_SYS_IOCTL_H 1
+#define HAVE_POLL_H 1
+#define HAVE_LOCALE_H 1
+#define HAVE_LANGINFO_H 1
+#define HAVE_ALLOCA_H 1
+#define HAVE_FLOAT_H 1
+#define HAVE_LIMITS_H 1
+#define HAVE_PTHREAD_H 1
+#define HAVE_LONG_LONG 1
+#define HAVE_OFF_T 1
+#define HAVE_INT8_T 1
+#define HAVE_UINT8_T 1
+#define HAVE_INT16_T 1
+#define HAVE_UINT16_T 1
+#define HAVE_INT32_T 1
+#define HAVE_UINT32_T 1
+#define HAVE_INT64_T 1
+#define HAVE_UINT64_T 1
+#define HAVE_INTPTR_T 1
+#define HAVE_UINTPTR_T 1
+#define HAVE_SSIZE_T 1
+#define HAVE_INT128_T 1
+#define HAVE_STRUCT_TIMESPEC 1
+#define HAVE_STRUCT_TIMEVAL 1
+#define HAVE_STRUCT_TM_TM_GMTOFF 1
+#define HAVE_TIMEGM 1
+#define HAVE_GMTIME_R 1
+#define HAVE_LOCALTIME_R 1
+#define HAVE_CLOCK_GETTIME 1
+#define HAVE_GETTIMEOFDAY 1
+#define HAVE_MEMMOVE 1
+#define HAVE_STRCHR 1
+#define HAVE_STRERROR 1
+#define HAVE_STRTOD 1
+#define HAVE_STRTOUL 1
+#define HAVE_SNPRINTF 1
+#define HAVE_VSNPRINTF 1
+#define HAVE_ISNAN 1
+#define HAVE_ISINF 1
+#define HAVE_ISFINITE 1
+#define HAVE_ROUND 1
+#define HAVE_SIGNBIT 1
+#define HAVE_PROTOTYPES 1
+#define HAVE_STDARG_PROTOTYPES 1
+#define HAVE_VA_ARGS_MACRO 1
+#define HAVE_BUILTIN___BUILTIN_EXPECT 1
+#define HAVE_BUILTIN___BUILTIN_CLZ 1
+#define HAVE_BUILTIN___BUILTIN_CLZL 1
+#define HAVE_BUILTIN___BUILTIN_CLZLL 1
+#define HAVE_BUILTIN___BUILTIN_CTZ 1
+#define HAVE_BUILTIN___BUILTIN_CTZLL 1
+#define HAVE_BUILTIN___BUILTIN_POPCOUNT 1
+#define HAVE_BUILTIN___BUILTIN_POPCOUNTLL 1
+#define HAVE_BUILTIN___BUILTIN_BSWAP16 1
+#define HAVE_BUILTIN___BUILTIN_BSWAP32 1
+#define HAVE_BUILTIN___BUILTIN_BSWAP64 1
+#define HAVE_BUILTIN___BUILTIN_MUL_OVERFLOW 1
+#define HAVE_BUILTIN___BUILTIN_ADD_OVERFLOW 1
+#define HAVE_BUILTIN___BUILTIN_SUB_OVERFLOW 1
+#define HAVE_BUILTIN___BUILTIN_UNREACHABLE 1
+#define HAVE_BUILTIN___BUILTIN_CONSTANT_P 1
+#define HAVE_GCC_ATOMIC_BUILTINS 1
+#define SIZEOF_INT 4
+#define SIZEOF_SHORT 2
+#define SIZEOF_LONG 8
+#define SIZEOF_LONG_LONG 8
+#define SIZEOF___INT128 16
+#define SIZEOF_OFF_T 8
+#define SIZEOF_VOIDP 8
+#define SIZEOF_FLOAT 4
+#define SIZEOF_DOUBLE 8
+#define SIZEOF_TIME_T 8
+#define SIZEOF_CLOCK_T 8
+#define SIZEOF_SIZE_T 8
+#define SIZEOF_PTRDIFF_T 8
+#define SIZEOF_INTPTR_T 8
+#define SIZEOF_UINTPTR_T 8
+#define SIZEOF_DEV_T 8
+#define SIZEOF_SSIZE_T 8
+#define SIZEOF_INT8_T 1
+#define SIZEOF_UINT8_T 1
+#define SIZEOF_UINT16_T 2
+#define SIZEOF_UINT32_T 4
+#define SIZEOF_UINT64_T 8
+#define SIZEOF_UINT128_T 16
+#define SIZEOF_INTMAX_T 8
+#define SIZEOF_UINTMAX_T 8
+#define SIZEOF_LONG_DOUBLE 16
+#define SIZEOF_WCHAR_T 4
+#define SIZEOF_PID_T 4
+#define SIZEOF_UID_T 4
+#define SIZEOF_GID_T 4
+#define SIZEOF_MODE_T 4
+#define SIZEOF_INT16_T 2
+#define SIZEOF_INT32_T 4
+#define SIZEOF_INT64_T 8
+#define SIZEOF_INT128_T 16
+#define PRI_LL_PREFIX "ll"
+#define PRI_64_PREFIX "l"
+#define RUBY_PLATFORM "x86_64-linux"
+#define RUBY_ALIGNOF __alignof__
+#define RUBY_FUNC_EXPORTED __attribute__((__visibility__("default"))) extern
+#define RUBY_SYMBOL_EXPORT_BEGIN
+#define RUBY_SYMBOL_EXPORT_END
+/* as CRuby's x86_64-linux config.h (bootsnap's load path cache scans for DLEXT) */
+#define DLEXT_MAXLEN 3
+#define DLEXT ".so"
+#ifdef RUBY_EXTCONF_H
+#include RUBY_EXTCONF_H
+#endif
+#endif

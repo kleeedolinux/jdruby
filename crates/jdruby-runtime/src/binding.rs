@@ -1,0 +1,201 @@
+//! Binding objects: receiver, environment chain, lexical scope and the
+//! FuncMeta of every env in the chain (for local names).
+//!
+//! `Bind.metas[i]` describes the i-th env of the chain starting at
+//! `Bind.env` (innermost first). It starts from the creating function's
+//! meta and its `FuncMeta.parent` links; `binding_adopt` pushes the env of
+//! an eval that defined new locals, so later evals on the same binding see
+//! them (`binding_info` then reports one more innermost scope).
+use crate::*;
+use jdruby_gc::Visitor;
+
+pub struct Bind {
+    pub self_: Value,
+    /// Innermost env (or nil).
+    pub env: Value,
+    /// Meta of the function owning `env` (null if unknown).
+    pub meta: *const FuncMeta,
+    /// Lexical scope for def/constants (nil = the eval caller's).
+    pub cref: Value,
+    /// Meta per env of the chain, innermost first (see module doc).
+    pub metas: Vec<*const FuncMeta>,
+}
+impl Payload for Bind {
+    fn trace(&mut self, v: &mut Visitor) {
+        v.visit_slot(&mut self.self_);
+        v.visit_slot(&mut self.env);
+        v.visit_slot(&mut self.cref);
+    }
+    fn clone_payload(&self) -> Option<Box<dyn Payload>> {
+        Some(Box::new(Bind { self_: self.self_, env: self.env, meta: self.meta, cref: self.cref, metas: self.metas.clone() }))
+    }
+}
+
+fn metas_for(env: Value, meta: *const FuncMeta) -> Vec<*const FuncMeta> {
+    let mut out = Vec::new();
+    let (mut e, mut m) = (env, meta);
+    while e.is_heap() && out.len() < 100_000 {
+        out.push(m);
+        e = unsafe { (*(e.as_ptr() as *const EnvHead)).parent };
+        m = if m.is_null() { m } else { unsafe { (*m).parent } };
+    }
+    out
+}
+
+/// New Binding for `self_`, innermost `env` owned by the function `meta`.
+pub fn binding_new(self_: Value, env: Value, meta: *const FuncMeta, cref: Value) -> Value {
+    let metas = metas_for(env, meta);
+    typed_new(vm().c.binding, Kind::Binding, Box::new(Bind { self_, env, meta, cref, metas }))
+}
+/// Binding of frame `fr` (null = top level of the main object).
+pub fn binding_of_frame(fr: *mut Frame) -> Value {
+    if fr.is_null() {
+        return binding_new(vm().main_obj, Value::NIL, std::ptr::null(), Value::NIL);
+    }
+    let (s, env, meta) = unsafe { ((*fr).self_, (*fr).env, (*fr).meta) };
+    binding_new(s, env, meta, cref_of(fr))
+}
+pub fn binding_payload(b: Value) -> Option<&'static mut Bind> {
+    if is_kind(b, Kind::Binding) { typed::<Bind>(b) } else { None }
+}
+
+fn env_len(e: Value) -> usize {
+    unsafe { (*(e.as_ptr() as *const EnvHead)).len as usize }
+}
+fn env_slot(e: Value, i: usize) -> *mut Value {
+    unsafe { (e.as_ptr() as *mut u8).add(ENV_SLOTS_OFFSET + 8 * i) as *mut Value }
+}
+/// Slot names (symbol Values) of an env described by `m` (len = env length).
+fn names_of(m: *const FuncMeta, len: usize) -> Vec<Value> {
+    let mut out = vec![Value::NIL; len];
+    if m.is_null() {
+        return out;
+    }
+    let m = unsafe { &*m };
+    if m.env_names.is_null() {
+        return out;
+    }
+    for (i, o) in out.iter_mut().enumerate().take(m.env_slots as usize) {
+        *o = Value(unsafe { *m.env_names.add(i) });
+    }
+    out
+}
+
+/// `(env, cref, scopes)` of a Binding: scopes has one entry per env of the
+/// chain, OUTERMOST first, innermost = the binding's env; each entry lists
+/// the slot names in slot order ("" for unnamed slots).
+pub fn binding_info(b: Value) -> Option<(Value, Value, Vec<Vec<String>>)> {
+    let p = binding_payload(b)?;
+    let mut scopes = Vec::new();
+    let mut e = p.env;
+    let mut i = 0;
+    while e.is_heap() {
+        let m = p.metas.get(i).copied().unwrap_or(std::ptr::null());
+        let names = names_of(m, env_len(e));
+        scopes.push(names.iter().map(|&n| if n.is_static_sym() { sym_str(n).to_string() } else { String::new() }).collect());
+        e = unsafe { (*(e.as_ptr() as *const EnvHead)).parent };
+        i += 1;
+    }
+    scopes.reverse();
+    Some((p.env, p.cref, scopes))
+}
+/// Scopes of a function's lexical chain (outermost first), from
+/// `FuncMeta.parent`; one entry per env-owning function.
+pub fn binding_scopes(meta: *const FuncMeta) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut m = meta;
+    while !m.is_null() {
+        let mm = unsafe { &*m };
+        out.push(names_of(m, mm.env_slots as usize).iter().map(|&n| if n.is_static_sym() { sym_str(n).to_string() } else { String::new() }).collect());
+        m = mm.parent;
+    }
+    out.reverse();
+    out
+}
+/// After an eval on `b` created `env` (parent = the binding's env) for the
+/// eval function `meta`: later evals and `local_variable_get` see its locals.
+pub fn binding_adopt(b: Value, env: Value, meta: *const FuncMeta) {
+    if let Some(p) = binding_payload(b) {
+        if env.is_heap() && env != p.env {
+            p.env = env;
+            p.meta = meta;
+            p.metas.insert(0, meta);
+            wb(b, env);
+        }
+    }
+}
+/// Address of local `name` (a Symbol) visible from the binding, innermost first.
+pub fn binding_local_slot(b: Value, name: Value) -> Option<*mut Value> {
+    let p = binding_payload(b)?;
+    let mut e = p.env;
+    let mut i = 0;
+    while e.is_heap() {
+        let m = p.metas.get(i).copied().unwrap_or(std::ptr::null());
+        if let Some(k) = names_of(m, env_len(e)).iter().position(|&n| n == name) {
+            return Some(env_slot(e, k));
+        }
+        e = unsafe { (*(e.as_ptr() as *const EnvHead)).parent };
+        i += 1;
+    }
+    None
+}
+pub fn binding_local_get(b: Value, name: Value) -> Option<Value> {
+    binding_local_slot(b, name).map(|p| {
+        let v = unsafe { *p };
+        if v.is_undef() { Value::NIL } else { v }
+    })
+}
+/// Sets a local; a name not visible yet gets a new 1-slot env adopted by the
+/// binding (visible to later `local_variable_get` and evals).
+pub fn binding_local_set(b: Value, name: Value, v: Value) {
+    if let Some(slot) = binding_local_slot(b, name) {
+        unsafe { *slot = v };
+        // the env holding the slot is reachable from b; remember conservatively
+        let mut e = binding_payload(b).unwrap().env;
+        while e.is_heap() {
+            remember_obj(e);
+            e = unsafe { (*(e.as_ptr() as *const EnvHead)).parent };
+        }
+        let _ = v;
+        return;
+    }
+    let p = binding_payload(b).unwrap();
+    let env = unsafe { jd_rt_env_new(std::ptr::null_mut(), p.env, 1) };
+    unsafe { *env_slot(env, 0) = v };
+    wb(env, v);
+    let names: &'static [u64] = Box::leak(vec![name.0].into_boxed_slice());
+    let m: &'static FuncMeta = Box::leak(Box::new(FuncMeta {
+        name: StrRef { ptr: std::ptr::null(), len: 0 },
+        file: StrRef { ptr: std::ptr::null(), len: 0 },
+        line: 0,
+        kind: FuncKind::Eval,
+        params: unsafe { std::mem::zeroed() },
+        env_slots: 1,
+        env_names: names.as_ptr(),
+        flags: FUNC_FULL_ENV,
+        param_names: std::ptr::null(),
+        parent: p.meta,
+    }));
+    binding_adopt(b, env, m);
+}
+/// Names of all locals visible from the binding (innermost first, unique).
+pub fn binding_local_names(b: Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(p) = binding_payload(b) else { return out };
+    let mut e = p.env;
+    let mut i = 0;
+    while e.is_heap() {
+        let m = p.metas.get(i).copied().unwrap_or(std::ptr::null());
+        for n in names_of(m, env_len(e)) {
+            if n.is_static_sym() && !out.contains(&n) {
+                let s = sym_str(n);
+                if !s.is_empty() && !s.starts_with('%') && !s.starts_with('*') && !s.starts_with('&') {
+                    out.push(n);
+                }
+            }
+        }
+        e = unsafe { (*(e.as_ptr() as *const EnvHead)).parent };
+        i += 1;
+    }
+    out
+}

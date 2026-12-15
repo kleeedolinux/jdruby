@@ -1,0 +1,13 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    ffi (1.17.2)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  ffi (= 1.17.2)
+
+BUNDLED WITH
+   4.1.2

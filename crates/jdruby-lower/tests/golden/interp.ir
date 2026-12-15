@@ -1,0 +1,24 @@
+fn0 Top "<main>" line=1 nregs=15
+bb0:
+  %2 = nil
+  %1 = nil
+  %0 = nil
+  line 1
+  %3 = str "a" frozen
+  %4 = 1
+  %5 = str "b" frozen
+  %6 = strcat(%3, %4, %5)
+  %0 = %6
+  line 2
+  %7 = str "s" frozen
+  %8 = %0
+  %9 = strcat(%7, %8)
+  %10 = tosym %9
+  %1 = %10
+  line 3
+  %11 = str "x" frozen
+  %12 = %1
+  %13 = strcat(%11, %12)
+  %14 = regexp %13 opts=1
+  %2 = %14
+  ret %14

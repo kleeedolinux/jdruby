@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Snapshot this checkout + binary, then run every Rails component suite detached (box).
+#   bash tools/gem_rails_all.sh <tag> [component...]
+# Snapshot: ~/jdruby/snap-<tag> (tree + bin/jdruby). Results: ~/jdruby/rails-suite-<tag>/<c>/
+# (summary.txt per component) and ~/jdruby/rails-suite-<tag>/totals.txt. Prints the PID.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TAG="${1:?usage: tools/gem_rails_all.sh <tag> [component...]}"; shift
+CS=("$@"); [ ${#CS[@]} -eq 0 ] && CS=(activesupport activemodel activejob actionview actionpack actionmailer actioncable activerecord railties activestorage)
+JD0="${JD:-${CARGO_TARGET_DIR:-$ROOT/target}/release/jdruby}"
+S="$HOME/jdruby/snap-$TAG"; R="$HOME/jdruby/rails-suite-$TAG"
+rm -rf "$S"; mkdir -p "$S/bin" "$R"
+cp -r "$ROOT/lib" "$ROOT/tools" "$ROOT/tests" "$S/"
+cp "$JD0" "$S/bin/jdruby"
+(
+  for c in "${CS[@]}"; do
+    g='test/**/*_test.rb'
+    ro="${RUBYOPT:-}"
+    case $c in
+      # no libvips on the box: tests/gems/rails_suite/novips.rb
+      activestorage) ro="$ro -r$S/tests/gems/rails_suite/novips.rb" ;;
+      # generator tests use Bundler.with_original_env & co (upstream runs under bundle exec)
+      railties) ro="$ro -rbundler/setup" ;;
+    esac
+    case $c in
+      railties) g='test/generators/*_test.rb' ;;
+      # sqlite3 only; arel is counted separately (its files only work loaded together)
+      activerecord) g='test/cases/*_test.rb test/cases/[!a]*/**/*_test.rb test/cases/a[!r]*/**/*_test.rb' ;;
+    esac
+    echo "$c $(RUBYOPT="$ro" ARCONN=sqlite3 JD=$S/bin/jdruby OUT=$R/$c TMO=${TMO:-300} bash $S/tools/gem_rails_suite.sh $c "$g" | tail -1)" >> "$R/totals.txt"
+  done
+  echo done >> "$R/totals.txt"
+) > "$R/run.log" 2>&1 < /dev/null &
+echo "pid $!"

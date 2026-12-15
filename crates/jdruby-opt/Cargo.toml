@@ -1,0 +1,9 @@
+[package]
+name = "jdruby-opt"
+description = "IR optimisation passes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jdruby-ir.workspace = true

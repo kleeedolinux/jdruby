@@ -1,0 +1,817 @@
+# frozen_string_literal: false
+# jdruby's "socket.so": the classes CRuby's ext/socket defines in C, written in
+# Ruby over the syscall primitives of module JDSock (crates/jdruby-core/src/socket.rs).
+# The reference's socket.rb is loaded on top of this (Addrinfo#connect, Socket.tcp, ...).
+
+class SocketError < StandardError; end
+
+class IO
+  class EINPROGRESSWaitWritable < Errno::EINPROGRESS
+    include IO::WaitWritable
+  end unless const_defined?(:EINPROGRESSWaitWritable)
+end
+
+class BasicSocket < IO
+  IO_READ_NONBLOCK = IO.instance_method(:read_nonblock)
+  IO_WRITE_NONBLOCK = IO.instance_method(:write_nonblock)
+  private_constant :IO_READ_NONBLOCK, :IO_WRITE_NONBLOCK
+
+  @do_not_reverse_lookup = true
+  class << self
+    attr_accessor :do_not_reverse_lookup
+    def for_fd(fd)
+      s = allocate
+      s.__send__(:__init_fd, fd)
+      s
+    end
+  end
+
+  def __init_fd(fd)
+    IO.instance_method(:initialize).bind_call(self, fd, "r+")
+    self.sync = true
+    binmode
+    @do_not_reverse_lookup = BasicSocket.do_not_reverse_lookup
+    self
+  end
+  private :__init_fd
+
+  attr_writer :do_not_reverse_lookup
+  def do_not_reverse_lookup = @do_not_reverse_lookup
+
+  def self.__level(l)
+    return l if l.is_a?(Integer)
+    n = l.to_s.upcase
+    case n
+    when "SOCKET", "SOL_SOCKET" then Socket::SOL_SOCKET
+    when "IP", "IPPROTO_IP" then Socket::IPPROTO_IP
+    when "IPV6", "IPPROTO_IPV6" then Socket::IPPROTO_IPV6
+    when "TCP", "IPPROTO_TCP" then Socket::IPPROTO_TCP
+    when "UDP", "IPPROTO_UDP" then Socket::IPPROTO_UDP
+    else raise SocketError, "unknown protocol level: #{l}"
+    end
+  end
+
+  def self.__optname(level, o)
+    return o if o.is_a?(Integer)
+    n = o.to_s.upcase
+    pre = case level
+          when Socket::SOL_SOCKET then "SO_"
+          when Socket::IPPROTO_TCP then "TCP_"
+          when Socket::IPPROTO_IPV6 then "IPV6_"
+          when Socket::IPPROTO_IP then "IP_"
+          else ""
+          end
+    n = pre + n unless n.start_with?(pre)
+    Socket.const_defined?(n) ? Socket.const_get(n) : raise(SocketError, "unknown socket level option name: #{o}")
+  end
+
+  def setsockopt(level, optname = nil, optval = nil)
+    if level.is_a?(Socket::Option)
+      opt = level
+      level, optname, optval = opt.level, opt.optname, opt.data
+    end
+    level = BasicSocket.__level(level)
+    optname = BasicSocket.__optname(level, optname)
+    data = case optval
+           when true then [1].pack("i")
+           when false, nil then [0].pack("i")
+           when Integer then [optval].pack("i")
+           else optval.to_str
+           end
+    JDSock.setsockopt(fileno, level, optname, data)
+    0
+  end
+
+  def getsockopt(level, optname)
+    level = BasicSocket.__level(level)
+    optname = BasicSocket.__optname(level, optname)
+    Socket::Option.new(local_address.afamily, level, optname, JDSock.getsockopt(fileno, level, optname))
+  end
+
+  def getsockname = JDSock.getsockname(fileno)
+  def getpeername = JDSock.getpeername(fileno)
+
+  def local_address
+    Addrinfo.new(getsockname, nil, __socktype, 0)
+  end
+
+  def remote_address
+    Addrinfo.new(getpeername, nil, __socktype, 0)
+  end
+
+  def __socktype
+    JDSock.getsockopt(fileno, Socket::SOL_SOCKET, Socket::SO_TYPE).unpack1("i")
+  end
+  private :__socktype
+
+  def getpeereid
+    d = JDSock.getsockopt(fileno, Socket::SOL_SOCKET, Socket::SO_PEERCRED)
+    _pid, uid, gid = d.unpack("iII")
+    [uid, gid]
+  end
+
+  def shutdown(how = Socket::SHUT_RDWR)
+    how = { "RD" => 0, "SHUT_RD" => 0, "WR" => 1, "SHUT_WR" => 1, "RDWR" => 2, "SHUT_RDWR" => 2 }.fetch(how.to_s.upcase) unless how.is_a?(Integer)
+    JDSock.shutdown(fileno, how)
+    0
+  end
+
+  def close_read
+    JDSock.shutdown(fileno, 0) rescue nil
+    super
+  end
+
+  def close_write
+    flush
+    JDSock.shutdown(fileno, 1) rescue nil
+    super rescue nil
+    nil
+  end
+
+  def send(mesg, flags = 0, dest = nil)
+    dest = dest.to_sockaddr if dest.is_a?(Addrinfo)
+    flush
+    JDSock.send(fileno, mesg.to_s, flags, dest, false)
+  end
+
+  def recv(len, flags = 0, str = nil)
+    d = __rbuf_take(len) || JDSock.recv(fileno, len, flags, false)[0]
+    str ? str.replace(d) : d
+  end
+
+  # bytes already buffered by IO#gets/read are delivered first
+  def __rbuf_take(len)
+    return nil unless respond_to?(:__buffered_bytes, true)
+    __buffered_bytes(len)
+  end
+  private :__rbuf_take
+
+  def __recv_nonblock(len, flag, str, exception)
+    r = JDSock.recv(fileno, len, flag, true)
+    if r == :wait_readable
+      return :wait_readable unless exception
+      raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - recvfrom(2) would block"
+    end
+    str ? str.replace(r[0]) : r[0]
+  end
+  private :__recv_nonblock
+
+  def __read_nonblock(len, str, exception)
+    IO_READ_NONBLOCK.bind_call(self, len, str, exception: exception)
+  end
+  private :__read_nonblock
+
+  def __write_nonblock(buf, exception)
+    IO_WRITE_NONBLOCK.bind_call(self, buf, exception: exception)
+  end
+  private :__write_nonblock
+
+  def __sendmsg(mesg, flags, dest, _controls)
+    send(mesg, flags, dest)
+  end
+  private :__sendmsg
+
+  def __sendmsg_nonblock(mesg, flags, dest, _controls, exception)
+    dest = dest.to_sockaddr if dest.is_a?(Addrinfo)
+    r = JDSock.send(fileno, mesg.to_s, flags, dest, true)
+    if r == :wait_writable
+      return r unless exception
+      raise IO::EAGAINWaitWritable, "Resource temporarily unavailable - sendmsg(2) would block"
+    end
+    r
+  end
+  private :__sendmsg_nonblock
+
+  def __recvmsg(dlen, flags, _clen, _scm)
+    d, sa = JDSock.recv(fileno, dlen || 65536, flags, false)
+    [d, sa ? Addrinfo.new(sa, nil, __socktype, 0) : Addrinfo.new(getsockname, nil, __socktype, 0), 0]
+  end
+  private :__recvmsg
+
+  def __recvmsg_nonblock(dlen, flags, _clen, _scm, exception)
+    r = JDSock.recv(fileno, dlen || 65536, flags, true)
+    if r == :wait_readable
+      return r unless exception
+      raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - recvmsg(2) would block"
+    end
+    [r[0], r[1] ? Addrinfo.new(r[1], nil, __socktype, 0) : nil, 0]
+  end
+  private :__recvmsg_nonblock
+end
+
+class Socket < BasicSocket
+  class ResolutionError < SocketError
+    attr_reader :error_code
+  end
+
+  module Constants
+    include JDSock::Constants
+  end
+  include Constants
+  JDSock::Constants.constants.each { |c| const_set(c, JDSock::Constants.const_get(c)) }
+  { "INET" => AF_INET, "INET6" => AF_INET6, "UNIX" => AF_UNIX, "UNSPEC" => AF_UNSPEC }.each do |k, v|
+    const_set("PF_#{k}", v)
+    Constants.const_set("PF_#{k}", v)
+  end
+  AF_LOCAL = PF_LOCAL = AF_UNIX
+  Constants::AF_LOCAL = Constants::PF_LOCAL = AF_UNIX
+
+  def self.__family(f)
+    return AF_UNSPEC if f.nil?
+    return f if f.is_a?(Integer)
+    n = f.to_s.upcase
+    n = n.sub(/\A(AF_|PF_)/, "")
+    { "INET" => AF_INET, "INET6" => AF_INET6, "UNIX" => AF_UNIX, "LOCAL" => AF_UNIX, "UNSPEC" => AF_UNSPEC }.fetch(n) do
+      raise SocketError, "unknown socket domain: #{f}"
+    end
+  end
+
+  def self.__socktype(t)
+    return 0 if t.nil?
+    return t if t.is_a?(Integer)
+    n = t.to_s.upcase.sub(/\ASOCK_/, "")
+    { "STREAM" => SOCK_STREAM, "DGRAM" => SOCK_DGRAM, "RAW" => SOCK_RAW, "SEQPACKET" => SOCK_SEQPACKET }.fetch(n) do
+      raise SocketError, "unknown socket type: #{t}"
+    end
+  end
+
+  def initialize(domain, type, protocol = 0)
+    fd = JDSock.socket(Socket.__family(domain), Socket.__socktype(type), protocol)
+    __send__(:__init_fd, fd)
+  end
+
+  def self.socketpair(domain, type, protocol = 0)
+    a, b = JDSock.socketpair(__family(domain), __socktype(type), protocol)
+    [for_fd(a), for_fd(b)]
+  end
+  class << self
+    alias pair socketpair
+  end
+
+  def bind(addr)
+    addr = addr.to_sockaddr if addr.is_a?(Addrinfo)
+    JDSock.bind(fileno, addr, "bind(2) for #{Addrinfo.new(addr).inspect_sockaddr}")
+    0
+  end
+
+  def listen(backlog = SOMAXCONN)
+    JDSock.listen(fileno, backlog)
+    0
+  end
+
+  def connect(addr)
+    addr = addr.to_sockaddr if addr.is_a?(Addrinfo)
+    JDSock.connect(fileno, addr, false, "connect(2) for #{Addrinfo.new(addr).inspect_sockaddr}")
+    0
+  end
+
+  def __connect_nonblock(addr, exception)
+    addr = addr.to_sockaddr if addr.is_a?(Addrinfo)
+    r = JDSock.connect(fileno, addr, true, "connect(2) for #{Addrinfo.new(addr).inspect_sockaddr}")
+    if r == :wait_writable
+      return r unless exception
+      raise IO::EINPROGRESSWaitWritable, "Operation now in progress - connect(2) would block"
+    end
+    0
+  rescue Errno::EISCONN
+    raise if exception
+    0
+  end
+  private :__connect_nonblock
+
+  def accept
+    fd, sa = JDSock.accept(fileno, false)
+    [Socket.for_fd(fd), Addrinfo.new(sa, nil, SOCK_STREAM, 0)]
+  end
+
+  def __accept_nonblock(exception)
+    r = JDSock.accept(fileno, true)
+    if r == :wait_readable
+      return r unless exception
+      raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - accept(2) would block"
+    end
+    [Socket.for_fd(r[0]), Addrinfo.new(r[1], nil, SOCK_STREAM, 0)]
+  end
+  private :__accept_nonblock
+
+  def sysaccept
+    fd, sa = JDSock.accept(fileno, false)
+    [fd, Addrinfo.new(sa, nil, SOCK_STREAM, 0)]
+  end
+
+  def recvfrom(len, flags = 0)
+    d, sa = JDSock.recv(fileno, len, flags, false)
+    [d, sa ? Addrinfo.new(sa, nil, __socktype, 0) : nil]
+  end
+
+  def __recvfrom_nonblock(len, flag, str, exception)
+    r = JDSock.recv(fileno, len, flag, true)
+    if r == :wait_readable
+      return r unless exception
+      raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - recvfrom(2) would block"
+    end
+    str&.replace(r[0])
+    [str || r[0], r[1] ? Addrinfo.new(r[1], nil, __socktype, 0) : nil]
+  end
+  private :__recvfrom_nonblock
+
+  @tcp_fast_fallback = false
+  class << self
+    attr_accessor :tcp_fast_fallback
+  end
+
+  def self.gethostname = JDSock.gethostname
+
+  def self.sockaddr_in(port, host)
+    host = "0.0.0.0" if host.nil? || host == ""
+    host = "255.255.255.255" if host == "<broadcast>"
+    r = JDSock.getaddrinfo(host, port, AF_UNSPEC, 0, 0, 0)
+    r.first[3]
+  end
+  class << self
+    alias pack_sockaddr_in sockaddr_in
+  end
+
+  def self.unpack_sockaddr_in(sa)
+    sa = sa.to_sockaddr if sa.is_a?(Addrinfo)
+    ai = Addrinfo.new(sa)
+    raise ArgumentError, "not an AF_INET/AF_INET6 sockaddr" unless ai.ip?
+    [ai.ip_port, ai.ip_address]
+  end
+
+  def self.sockaddr_un(path)
+    raise ArgumentError, "too long unix socket path (#{path.bytesize} bytes given but 108 bytes max)" if path.bytesize > 108
+    [AF_UNIX].pack("S") + path.b + ("\0" * (108 - path.bytesize))
+  end
+  class << self
+    alias pack_sockaddr_un sockaddr_un
+  end
+
+  def self.unpack_sockaddr_un(sa)
+    sa = sa.to_sockaddr if sa.is_a?(Addrinfo)
+    ai = Addrinfo.new(sa)
+    raise ArgumentError, "not an AF_UNIX sockaddr" unless ai.unix?
+    ai.unix_path
+  end
+
+  def self.getaddrinfo(host, service, family = nil, socktype = nil, protocol = nil, flags = nil, reverse_lookup = nil)
+    JDSock.getaddrinfo(host, service, __family(family), __socktype(socktype), protocol || 0, flags || 0).map do |fam, st, pr, sa, _|
+      ai = Addrinfo.new(sa, fam, st, pr)
+      name = ai.ip_address
+      if reverse_lookup == true
+        name = (JDSock.getnameinfo(sa, 0)[0] rescue name)
+      end
+      [fam == AF_INET6 ? "AF_INET6" : "AF_INET", ai.ip_port, name, ai.ip_address, fam, st, pr]
+    end
+  end
+
+  def self.getnameinfo(sa, flags = 0)
+    if sa.is_a?(Array)
+      fam, port, host = sa
+      sa = Addrinfo.getaddrinfo(sa[3] || host, port, fam == "AF_INET6" ? AF_INET6 : (fam == "AF_INET" ? AF_INET : nil)).first.to_sockaddr
+    end
+    sa = sa.to_sockaddr if sa.is_a?(Addrinfo)
+    JDSock.getnameinfo(sa, flags)
+  end
+
+  SERVICES = { "http" => 80, "https" => 443, "ftp" => 21, "ssh" => 22, "smtp" => 25, "domain" => 53, "telnet" => 23, "pop3" => 110, "imap" => 143 }.freeze
+  private_constant :SERVICES
+
+  def self.getservbyname(name, proto = "tcp")
+    r = JDSock.getaddrinfo(nil, name, AF_INET, proto.to_s == "udp" ? SOCK_DGRAM : SOCK_STREAM, 0, 0) rescue nil
+    return Addrinfo.new(r[0][3]).ip_port if r && !r.empty?
+    SERVICES.fetch(name) { raise SocketError, "no such service #{name}/#{proto}" }
+  end
+
+  def self.getservbyport(port, proto = "tcp")
+    sa = [AF_INET, port, 0, 0].pack("SnNQ")
+    JDSock.getnameinfo(sa, proto.to_s == "udp" ? NI_DGRAM : 0)[1]
+  end
+
+  def self.ip_address_list
+    JDSock.ifaddrs.map { |_, sa| Addrinfo.new(sa) }
+  end
+
+  # Socket::Ifaddr (ext/socket/ifaddr.c), one per interface address (AF_INET/AF_INET6)
+  class Ifaddr
+    attr_reader :name, :ifindex, :flags, :addr, :netmask
+    def initialize(name, addr, flags, netmask, ifindex)
+      @name, @flags, @ifindex = name, flags, ifindex
+      @addr = Addrinfo.new(addr)
+      @netmask = netmask && Addrinfo.new(netmask)
+    end
+    def broadaddr = nil
+    def dstaddr = nil
+    def inspect = "#<Socket::Ifaddr #{@name} #{@addr.inspect_sockaddr}>"
+  end
+
+  def self.getifaddrs
+    JDSock.ifaddrs.map { |e| Ifaddr.new(*e) }
+  end
+
+  class Option
+    attr_reader :family, :level, :optname, :data
+    def initialize(family, level, optname, data)
+      @family = Socket.__family(family)
+      @level = BasicSocket.__level(level)
+      @optname = BasicSocket.__optname(@level, optname)
+      @data = data
+    end
+    alias to_s data
+    def self.int(family, level, optname, i) = new(family, level, optname, [i].pack("i"))
+    def self.bool(family, level, optname, b) = new(family, level, optname, [b ? 1 : 0].pack("i"))
+    def self.linger(onoff, secs) = new(:UNSPEC, :SOCKET, :LINGER, [onoff ? 1 : 0, secs].pack("ii"))
+    def int = @data.unpack1("i")
+    def bool
+      v = @data.bytesize >= 4 ? @data.unpack1("i") : @data.unpack1("C")
+      v != 0
+    end
+    def linger
+      a, b = @data.unpack("ii")
+      [a != 0, b]
+    end
+    def unpack(fmt) = @data.unpack(fmt)
+    def inspect
+      name = Socket.constants.grep(/\A(SO|TCP|IP|IPV6)_/).find { |c| Socket.const_get(c) == @optname && c.to_s.start_with?({ Socket::SOL_SOCKET => "SO_", Socket::IPPROTO_TCP => "TCP_", Socket::IPPROTO_IP => "IP_", Socket::IPPROTO_IPV6 => "IPV6_" }[@level] || "?") }
+      fam = { Socket::AF_INET => "INET", Socket::AF_INET6 => "INET6", Socket::AF_UNIX => "UNIX" }[@family] || "UNSPEC"
+      lvl = { Socket::SOL_SOCKET => "SOCKET", Socket::IPPROTO_TCP => "TCP", Socket::IPPROTO_IP => "IP", Socket::IPPROTO_IPV6 => "IPV6" }[@level] || @level.to_s
+      val = @data.bytesize == 4 ? int.to_s : @data.inspect
+      "#<Socket::Option: #{fam} #{lvl} #{name ? name.to_s.sub(/\A[A-Z0-9]+_/, "") : @optname} #{val}>"
+    end
+  end
+end
+
+class IPSocket < BasicSocket
+  def addr(reverse_lookup = nil)
+    __addr_array(local_address, reverse_lookup)
+  end
+
+  def peeraddr(reverse_lookup = nil)
+    __addr_array(remote_address, reverse_lookup)
+  end
+
+  def __addr_array(ai, rl)
+    rl = !@do_not_reverse_lookup if rl.nil?
+    rl = false if rl == :numeric
+    host = ai.ip_address
+    host = (JDSock.getnameinfo(ai.to_sockaddr, 0)[0] rescue host) if rl == true || rl == :hostname
+    [ai.ipv6? ? "AF_INET6" : "AF_INET", ai.ip_port, host, ai.ip_address]
+  end
+  private :__addr_array
+
+  def recvfrom(len, flags = 0)
+    d, sa = JDSock.recv(fileno, len, flags, false)
+    [d, sa ? __addr_array(Addrinfo.new(sa), nil) : nil]
+  end
+
+  def self.getaddress(host)
+    Addrinfo.getaddrinfo(host, nil, nil, :STREAM).first.ip_address
+  rescue SocketError
+    raise SocketError, "getaddrinfo(3): Name or service not known"
+  end
+end
+
+class TCPSocket < IPSocket
+  def self.gethostbyname(host)
+    ai = Addrinfo.getaddrinfo(host, nil, nil, :STREAM).first
+    [host, [], ai.afamily, ai.ip_address]
+  end
+
+  def initialize(host = nil, port = nil, local_host = nil, local_port = nil, connect_timeout: nil, resolv_timeout: nil, open_timeout: nil, fast_fallback: nil)
+    timeout = open_timeout || connect_timeout
+    last = nil
+    list = Addrinfo.getaddrinfo(host || "localhost", port, nil, :STREAM)
+    local = local_host || local_port ? Addrinfo.getaddrinfo(local_host, local_port, nil, :STREAM) : nil
+    list.each do |ai|
+      fd = JDSock.socket(ai.pfamily, Socket::SOCK_STREAM, 0)
+      begin
+        if local
+          la = local.find { |l| l.afamily == ai.afamily } or next
+          JDSock.setsockopt(fd, Socket::SOL_SOCKET, Socket::SO_REUSEADDR, [1].pack("i"))
+          JDSock.bind(fd, la.to_sockaddr, "bind(2) for #{la.inspect_sockaddr}")
+        end
+        if timeout
+          r = JDSock.connect(fd, ai.to_sockaddr, true, "connect(2) for #{ai.inspect_sockaddr}")
+          if r == :wait_writable
+            unless JDSock.wait(fd, true, timeout)
+              raise IO::TimeoutError, "Connect timed out!"
+            end
+            err = JDSock.getsockopt(fd, Socket::SOL_SOCKET, Socket::SO_ERROR).unpack1("i")
+            JDSock.raise_errno(err, "connect(2) for #{ai.inspect_sockaddr}") if err != 0
+          end
+        else
+          JDSock.connect(fd, ai.to_sockaddr, false, "connect(2) for #{ai.inspect_sockaddr}")
+        end
+        __send__(:__init_fd, fd)
+        return
+      rescue SystemCallError => e
+        IO.for_fd(fd).close rescue nil
+        last = e
+      end
+    end
+    if last.is_a?(SystemCallError) && last.message.include?("connect(2)")
+      raise last.class, "Failed to open TCP connection to #{host}:#{port} (#{last.message.sub(/\A.*? - /, "")})" if false
+      raise last
+    end
+    raise last || SocketError.new("no address")
+  end
+end
+
+class TCPServer < TCPSocket
+  def initialize(host = nil, port)
+    host = nil if host == ""
+    list = Addrinfo.getaddrinfo(host, port, nil, :STREAM, nil, Socket::AI_PASSIVE)
+    list = list.sort_by { |a| a.ipv4? ? 0 : 1 } if host.nil?
+    last = nil
+    list.each do |ai|
+      fd = JDSock.socket(ai.pfamily, Socket::SOCK_STREAM, 0)
+      begin
+        JDSock.setsockopt(fd, Socket::SOL_SOCKET, Socket::SO_REUSEADDR, [1].pack("i"))
+        JDSock.bind(fd, ai.to_sockaddr, "bind(2) for #{host.nil? ? "nil" : host.inspect} port #{port}")
+        JDSock.listen(fd, Socket::SOMAXCONN)
+        __send__(:__init_fd, fd)
+        return
+      rescue SystemCallError => e
+        IO.for_fd(fd).close rescue nil
+        last = e
+      end
+    end
+    raise last
+  end
+
+  def listen(n)
+    JDSock.listen(fileno, n)
+    0
+  end
+
+  def accept
+    fd, = JDSock.accept(fileno, false)
+    TCPSocket.for_fd(fd)
+  end
+
+  def sysaccept
+    JDSock.accept(fileno, false)[0]
+  end
+
+  def __accept_nonblock(exception)
+    r = JDSock.accept(fileno, true)
+    if r == :wait_readable
+      return r unless exception
+      raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - accept(2) would block"
+    end
+    TCPSocket.for_fd(r[0])
+  end
+  private :__accept_nonblock
+end
+
+class UDPSocket < IPSocket
+  def initialize(family = Socket::AF_INET)
+    __send__(:__init_fd, JDSock.socket(Socket.__family(family), Socket::SOCK_DGRAM, 0))
+  end
+
+  def bind(host, port)
+    host = nil if host == ""
+    ai = Addrinfo.getaddrinfo(host, port, local_address.afamily, :DGRAM, nil, Socket::AI_PASSIVE).first
+    JDSock.bind(fileno, ai.to_sockaddr, "bind(2) for #{host.inspect} port #{port}")
+    0
+  end
+
+  def connect(host, port)
+    ai = Addrinfo.getaddrinfo(host, port, local_address.afamily, :DGRAM).first
+    JDSock.connect(fileno, ai.to_sockaddr, false, "connect(2) for #{host.inspect} port #{port}")
+    0
+  end
+
+  def send(mesg, flags = 0, host = nil, port = nil)
+    if port
+      ai = Addrinfo.getaddrinfo(host, port, local_address.afamily, :DGRAM).first
+      return JDSock.send(fileno, mesg.to_s, flags, ai.to_sockaddr, false)
+    end
+    super(mesg, flags, host)
+  end
+
+  def __recvfrom_nonblock(len, flag, str, exception)
+    r = JDSock.recv(fileno, len, flag, true)
+    if r == :wait_readable
+      return r unless exception
+      raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - recvfrom(2) would block"
+    end
+    str&.replace(r[0])
+    [str || r[0], __addr_array(Addrinfo.new(r[1]), nil)]
+  end
+  private :__recvfrom_nonblock
+end
+
+class UNIXSocket < BasicSocket
+  def initialize(path)
+    fd = JDSock.socket(Socket::AF_UNIX, Socket::SOCK_STREAM, 0)
+    begin
+      JDSock.connect(fd, Socket.sockaddr_un(path), false, "connect(2) for #{path}")
+    rescue SystemCallError
+      IO.for_fd(fd).close rescue nil
+      raise
+    end
+    @path = ""
+    __send__(:__init_fd, fd)
+  end
+
+  def self.pair(type = Socket::SOCK_STREAM, protocol = 0)
+    a, b = JDSock.socketpair(Socket::AF_UNIX, Socket.__socktype(type), protocol)
+    [for_fd(a), for_fd(b)]
+  end
+  class << self
+    alias socketpair pair
+  end
+
+  def path
+    @path ||= (Addrinfo.new(getsockname).unix_path rescue "")
+  end
+
+  def addr = ["AF_UNIX", path]
+  def peeraddr = ["AF_UNIX", (Addrinfo.new(getpeername).unix_path rescue "")]
+
+  def recvfrom(len, flags = 0)
+    d, = JDSock.recv(fileno, len, flags, false)
+    [d, ["AF_UNIX", ""]]
+  end
+
+  def send_io(io)
+    raise NotImplementedError, "UNIXSocket#send_io is not implemented in jdruby"
+  end
+
+  def recv_io(*)
+    raise NotImplementedError, "UNIXSocket#recv_io is not implemented in jdruby"
+  end
+end
+
+class UNIXServer < UNIXSocket
+  def initialize(path)
+    fd = JDSock.socket(Socket::AF_UNIX, Socket::SOCK_STREAM, 0)
+    begin
+      JDSock.bind(fd, Socket.sockaddr_un(path), "bind(2) for #{path}")
+      JDSock.listen(fd, Socket::SOMAXCONN)
+    rescue SystemCallError
+      IO.for_fd(fd).close rescue nil
+      raise
+    end
+    @path = path
+    __send__(:__init_fd, fd)
+  end
+
+  def listen(n)
+    JDSock.listen(fileno, n)
+    0
+  end
+
+  def accept
+    fd, = JDSock.accept(fileno, false)
+    s = UNIXSocket.for_fd(fd)
+    s.instance_variable_set(:@path, @path)
+    s
+  end
+
+  def sysaccept = JDSock.accept(fileno, false)[0]
+
+  def __accept_nonblock(exception)
+    r = JDSock.accept(fileno, true)
+    if r == :wait_readable
+      return r unless exception
+      raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - accept(2) would block"
+    end
+    UNIXSocket.for_fd(r[0])
+  end
+  private :__accept_nonblock
+end
+
+class Addrinfo
+  def initialize(sockaddr, family = nil, socktype = nil, protocol = nil)
+    if sockaddr.is_a?(Array)
+      fam, port, _host, ip = sockaddr
+      if fam == "AF_UNIX"
+        sockaddr = Socket.sockaddr_un(port)
+      else
+        sockaddr = JDSock.getaddrinfo(ip || _host, port, Socket.__family(fam), 0, 0, Socket::AI_NUMERICHOST)[0][3]
+      end
+    end
+    @sockaddr = sockaddr.to_str.b.freeze
+    @afamily = @sockaddr.unpack1("S")
+    @pfamily = family ? Socket.__family(family) : @afamily
+    @socktype = Socket.__socktype(socktype)
+    @protocol = protocol || 0
+    @canonname = nil
+    # CRuby (init_addrinfo -> rb_getaddrinfo with AI_NUMERICHOST|AI_NUMERICSERV): an IP
+    # sockaddr with a socktype/protocol pair getaddrinfo rejects is a SocketError
+    if (@afamily == Socket::AF_INET || @afamily == Socket::AF_INET6) && (@socktype != 0 || @protocol != 0)
+      # (no service: SOCK_RAW & co reject any servname with EAI_SERVICE)
+      JDSock.getaddrinfo(ip_address, nil, @afamily, @socktype, @protocol, Socket::AI_NUMERICHOST)
+    end
+  end
+
+  attr_reader :afamily, :pfamily, :socktype, :protocol, :canonname
+
+  def self.__new(sa, fam, st, pr, canon = nil)
+    a = new(sa, fam, st, pr)
+    a.instance_variable_set(:@canonname, canon)
+    a
+  end
+
+  def self.getaddrinfo(node, service, family = nil, socktype = nil, protocol = nil, flags = nil, timeout: nil)
+    JDSock.getaddrinfo(node, service, Socket.__family(family), Socket.__socktype(socktype), protocol || 0, flags || 0).map do |fam, st, pr, sa, cn|
+      __new(sa, fam, st, pr, cn)
+    end
+  end
+
+  def self.tcp(host, port) = getaddrinfo(host, port, nil, :STREAM, Socket::IPPROTO_TCP).first
+  def self.udp(host, port) = getaddrinfo(host, port, nil, :DGRAM, Socket::IPPROTO_UDP).first
+
+  def self.ip(host)
+    ai = getaddrinfo(host, nil).first
+    new(ai.to_sockaddr.dup.tap { |s| s[2, 2] = "\0\0" }, ai.pfamily, 0, 0)
+  end
+
+  def self.unix(path, socktype = :STREAM) = new(Socket.sockaddr_un(path), :UNIX, socktype, 0)
+
+  def to_sockaddr = @sockaddr
+  alias to_s to_sockaddr
+
+  def ipv4? = @afamily == Socket::AF_INET
+  def ipv6? = @afamily == Socket::AF_INET6
+  def ip? = ipv4? || ipv6?
+  def unix? = @afamily == Socket::AF_UNIX
+
+  def ip_port
+    raise SocketError, "need IPv4 or IPv6 address" unless ip?
+    @sockaddr.byteslice(2, 2).unpack1("n")
+  end
+
+  def ip_address
+    raise SocketError, "need IPv4 or IPv6 address" unless ip?
+    if ipv4?
+      @sockaddr.byteslice(4, 4).unpack("C4").join(".")
+    else
+      JDSock.getnameinfo(@sockaddr, Socket::NI_NUMERICHOST | Socket::NI_NUMERICSERV)[0]
+    end
+  end
+
+  def ip_unpack = [ip_address, ip_port]
+
+  def unix_path
+    raise SocketError, "need AF_UNIX address" unless unix?
+    @sockaddr.byteslice(2..).split("\0", 2)[0] || ""
+  end
+
+  def ipv4_loopback? = ipv4? && @sockaddr.getbyte(4) == 127
+  def ipv6_loopback? = ipv6? && @sockaddr.byteslice(8, 16) == ("\0" * 15 + "\1").b
+  def ipv4_private?
+    return false unless ipv4?
+    a, b = @sockaddr.getbyte(4), @sockaddr.getbyte(5)
+    a == 10 || (a == 172 && (b & 0xf0) == 16) || (a == 192 && b == 168)
+  end
+  def ipv4_multicast? = ipv4? && (@sockaddr.getbyte(4) & 0xf0) == 0xe0
+  def ipv6_unspecified? = ipv6? && @sockaddr.byteslice(8, 16) == ("\0" * 16).b
+  def ipv6_linklocal? = ipv6? && @sockaddr.getbyte(8) == 0xfe && (@sockaddr.getbyte(9) & 0xc0) == 0x80
+  def ipv6_multicast? = ipv6? && @sockaddr.getbyte(8) == 0xff
+  def ipv6_v4mapped? = ipv6? && @sockaddr.byteslice(8, 12) == ("\0" * 10 + "\xff\xff").b
+  def ipv6_to_ipv4
+    return nil unless ipv6_v4mapped?
+    Addrinfo.new(["AF_INET", ip_port, nil, @sockaddr.byteslice(20, 4).unpack("C4").join(".")])
+  end
+
+  def getnameinfo(flags = 0) = JDSock.getnameinfo(@sockaddr, flags)
+
+  def inspect_sockaddr
+    if ipv4?
+      ip_port == 0 ? ip_address : "#{ip_address}:#{ip_port}"
+    elsif ipv6?
+      ip_port == 0 ? ip_address : "[#{ip_address}]:#{ip_port}"
+    elsif unix?
+      p = unix_path
+      p.include?("/") ? p : "UNIX #{p}"
+    else
+      "family:#{@afamily}"
+    end
+  end
+
+  def inspect
+    s = inspect_sockaddr
+    proto = if ip?
+              case @socktype
+              when Socket::SOCK_STREAM then @protocol == 0 || @protocol == Socket::IPPROTO_TCP ? " TCP" : " SOCK_STREAM"
+              when Socket::SOCK_DGRAM then @protocol == 0 || @protocol == Socket::IPPROTO_UDP ? " UDP" : " SOCK_DGRAM"
+              when 0 then ""
+              else " SOCK_RAW"
+              end
+            elsif unix?
+              @socktype == Socket::SOCK_DGRAM ? " SOCK_DGRAM" : (@socktype == Socket::SOCK_STREAM ? " SOCK_STREAM" : "")
+            else
+              ""
+            end
+    s = "#{s}#{proto}"
+    s += " (#{@canonname})" if @canonname
+    "#<Addrinfo: #{s}>"
+  end
+
+  def ==(o) = o.is_a?(Addrinfo) && o.to_sockaddr == @sockaddr && o.socktype == @socktype
+  def marshal_dump = [@sockaddr, @pfamily, @socktype, @protocol]
+  def marshal_load(a) = initialize(*a)
+end

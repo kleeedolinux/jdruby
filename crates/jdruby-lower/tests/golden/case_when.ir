@@ -1,0 +1,42 @@
+fn0 Top "<main>" line=1 nregs=17
+bb0:
+  line 1
+  %0 = self
+  %1 = send %0.v() [fcall,vcall]
+  %3 = 1
+  %4 = send %3.===(%1)
+  br %4, bb2, bb3
+bb1:
+  ret %2
+bb2:
+  line 2
+  %15 = :a
+  %2 = %15
+  jump bb1
+bb3:
+  %5 = self
+  %6 = send %5.xs() [fcall,vcall]
+  %7 = splat %6
+  %8 = 0
+  jump bb4
+bb4:
+  %9 = send %7.size()
+  %10 = send %8.<(%9)
+  br %10, bb5, bb6
+bb5:
+  %11 = send %7.[](%8)
+  %12 = send %11.===(%1)
+  br %12, bb2, bb7
+bb6:
+  jump bb8
+bb7:
+  %13 = 1
+  %14 = send %8.+(%13)
+  %8 = %14
+  poll
+  jump bb4
+bb8:
+  line 3
+  %16 = :b
+  %2 = %16
+  jump bb1

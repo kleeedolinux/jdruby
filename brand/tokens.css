@@ -1,0 +1,291 @@
+/* JDRuby design tokens. Direction: "First Light", editorial edition (v2).
+   Night indigo, vellum paper, dream lilac and one amber edge of dawn.
+   Source of truth: this file. brand/tokens.css is a copy and brand/tokens.json
+   is generated from it (brand/tools/tokens-json.mjs).
+   Theme resolution: light by default, dark when the OS asks for it,
+   and [data-theme="light"|"dark"] on any element overrides it for that subtree. */
+
+:root {
+  /* ---- Raw palette (theme independent) ---- */
+  --jd-indigo-800: #2A1F86; /* Deep Indigo, mark ink on light */
+  --jd-indigo-600: #4B3CC9; /* Dusk Indigo, primary on light */
+  --jd-indigo-400: #7A6BEA; /* Violet Facet */
+  --jd-indigo-300: #8E7EF5; /* Lilac Deep */
+  --jd-indigo-200: #B4A6FF; /* Dream Lilac, primary on dark */
+  --jd-indigo-100: #CFC6FF; /* Pale Lilac */
+  --jd-amber-700: #8A5200;  /* Amber Ink, amber as text on paper */
+  --jd-amber-600: #C77400;  /* Star Amber, the dream star on light, never text */
+  --jd-amber-300: #FFB547;  /* Dawn Amber */
+  --jd-amber-200: #FFC670;  /* Soft Amber, accent text on night */
+  --jd-rose-300: #F2A28A;   /* First Light Rose, horizon glow only */
+  --jd-rose-700: #9A3B2A;   /* Ember, "slower" rows on paper */
+  --jd-night-950: #0E0C26;  /* Night */
+  --jd-night-900: #131030;  /* Code Night */
+  --jd-night-850: #18143D;  /* Midnight */
+  --jd-night-800: #241E52;  /* Twilight */
+  --jd-night-700: #3A3570;  /* Dusk Line */
+  --jd-night-600: #6E68A0;  /* Dusk Line Strong */
+  --jd-dusk-500: #3E2A63;   /* Dusk Violet, bottom of the sky */
+  --jd-ink-900: #17142F;    /* Ink */
+  --jd-ink-700: #2F2A5C;    /* Ink Soft */
+  --jd-ink-500: #57506A;    /* Graphite */
+  --jd-mist-200: #EFEAF9;   /* Mist, text on night */
+  --jd-haze-300: #B7AFD8;   /* Haze, muted text on night */
+  --jd-vellum-100: #F6F1E7; /* Vellum, light background */
+  --jd-vellum-200: #ECE4D4; /* Vellum Shade */
+  --jd-vellum-400: #CFC3AC; /* Vellum Rule */
+  --jd-white: #FFFFFF;
+
+  /* ---- Typography ----
+     Display: Instrument Serif, a condensed high-contrast serif. Its narrow set
+     lets a 5-word headline stay huge on a 360 px screen.
+     Text: Instrument Sans (variable weight). Code and table figures: JetBrains Mono. */
+  --jd-font-display: "Instrument Serif", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --jd-font-text: "Instrument Sans Variable", "Instrument Sans", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  --jd-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, "Liberation Mono", Menlo, monospace;
+
+  --jd-text-xs: 0.75rem;     /* 12 */
+  --jd-text-sm: 0.875rem;    /* 14 */
+  --jd-text-base: 1.0625rem; /* 17 */
+  --jd-text-md: 1.1875rem;   /* 19 */
+  --jd-text-lg: 1.375rem;    /* 22 */
+  --jd-text-xl: clamp(1.5rem, 1.2rem + 1.2vw, 2rem);
+  --jd-text-2xl: clamp(2rem, 1.4rem + 2.4vw, 3.25rem);
+  --jd-text-3xl: clamp(2.75rem, 1.6rem + 4.6vw, 5.5rem);
+  --jd-text-hero: clamp(4.25rem, 0.5rem + 20vw, 13rem);
+  --jd-text-numeral: clamp(5rem, 1rem + 19vw, 15rem);
+
+  --jd-leading-display: 0.86;
+  --jd-leading-tight: 1.05;
+  --jd-leading-snug: 1.25;
+  --jd-leading-normal: 1.55;
+  --jd-leading-code: 1.6;
+
+  --jd-weight-regular: 400;
+  --jd-weight-medium: 500;
+  --jd-weight-semibold: 600;
+  --jd-weight-bold: 700;
+
+  --jd-tracking-display: -0.025em;
+  --jd-tracking-normal: 0;
+  --jd-tracking-caps: 0.16em;
+
+  --jd-measure: 62ch;
+
+  /* ---- Spacing (4 px base) and the page grid ---- */
+  --jd-space-1: 0.25rem;
+  --jd-space-2: 0.5rem;
+  --jd-space-3: 0.75rem;
+  --jd-space-4: 1rem;
+  --jd-space-5: 1.5rem;
+  --jd-space-6: 2rem;
+  --jd-space-7: 3rem;
+  --jd-space-8: 4rem;
+  --jd-space-9: 6rem;
+  --jd-space-10: 9rem;
+
+  --jd-gutter: clamp(1.25rem, 0.6rem + 3.2vw, 4.5rem); /* page margin */
+  --jd-col-gap: clamp(1rem, 0.5rem + 1.6vw, 2.5rem);
+  --jd-max: 112rem; /* 1792: the grid uses the width of large screens */
+
+  /* ---- Radii: an editorial page is cut square ---- */
+  --jd-radius-sm: 2px;
+  --jd-radius-md: 3px;
+  --jd-radius-pill: 999px;
+
+  /* ---- Motion ---- */
+  --jd-duration-fast: 120ms;
+  --jd-duration-base: 220ms;
+  --jd-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+  /* ---- The sky (decorative only, never behind small body text below 4.5:1) ---- */
+  --jd-sky: linear-gradient(180deg, #131036 0%, #131036 30%, #1B1647 55%, #2A1F5A 78%, #3E2A63 100%);
+  --jd-horizon: linear-gradient(180deg, rgba(242, 162, 138, 0) 0%, rgba(242, 162, 138, 0.28) 60%, rgba(255, 198, 112, 0.55) 100%);
+}
+
+/* ---- Light theme (default): vellum paper and ink ---- */
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  --jd-bg: #F6F1E7;
+  --jd-surface: #FBF8F2;
+  --jd-surface-2: #ECE4D4;
+  --jd-border: #CFC3AC;
+  --jd-border-strong: #57506A;
+  --jd-rule: #17142F;
+
+  --jd-text: #17142F;
+  --jd-text-muted: #57506A;
+  --jd-text-on-primary: #FFFFFF;
+  --jd-text-on-accent: #17142F;
+
+  --jd-primary: #4B3CC9;
+  --jd-primary-hover: #2A1F86;
+  --jd-accent: #FFB547;
+  --jd-accent-text: #8A5200;
+  --jd-link: #4B3CC9;
+  --jd-focus-ring: #4B3CC9;
+
+  --jd-win: #2A1F86;
+  --jd-tie: #57506A;
+  --jd-lose: #9A3B2A;
+  --jd-bar-ref: #CFC3AC;
+
+  --jd-success: #1D6B47;
+  --jd-warning: #8A5200;
+  --jd-danger: #9A3B2A;
+
+  --jd-mark-ink: #2A1F86;
+  --jd-mark-mid: #4B3CC9;
+  --jd-mark-lit: #8E7EF5;
+  --jd-mark-star: #C77400;
+
+  /* Ruby code on paper */
+  --jd-code-bg: #FBF8F2;
+  --jd-code-border: #CFC3AC;
+  --jd-code-text: #17142F;
+  --jd-code-comment: #625B73;
+  --jd-code-keyword: #4B3CC9;
+  --jd-code-string: #0B6B67;
+  --jd-code-number: #8A5200;
+  --jd-code-constant: #8A2A9E;
+  --jd-code-symbol: #1F5FBF;
+  --jd-code-method: #2F2A5C;
+  --jd-code-variable: #9A3B2A;
+  --jd-code-selection: rgba(75, 60, 201, 0.18);
+}
+
+/* ---- Dark theme: the night sky ----
+   The same block appears twice: once for the OS preference (unless the page
+   forces light) and once for the explicit [data-theme="dark"] choice.
+   Keep the two blocks identical. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --jd-bg: #0E0C26;
+    --jd-surface: #131030;
+    --jd-surface-2: #241E52;
+    --jd-border: #3A3570;
+    --jd-border-strong: #6E68A0;
+    --jd-rule: #EFEAF9;
+
+    --jd-text: #EFEAF9;
+    --jd-text-muted: #B7AFD8;
+    --jd-text-on-primary: #0E0C26;
+    --jd-text-on-accent: #0E0C26;
+
+    --jd-primary: #B4A6FF;
+    --jd-primary-hover: #CFC6FF;
+    --jd-accent: #FFC670;
+    --jd-accent-text: #FFC670;
+    --jd-link: #CFC6FF;
+    --jd-focus-ring: #FFC670;
+
+    --jd-win: #FFC670;
+    --jd-tie: #B7AFD8;
+    --jd-lose: #F2A28A;
+    --jd-bar-ref: #3A3570;
+
+    --jd-success: #5FD99A;
+    --jd-warning: #FFC670;
+    --jd-danger: #F2A28A;
+
+    --jd-mark-ink: #EFEAF9;
+    --jd-mark-mid: #CFC6FF;
+    --jd-mark-lit: #B4A6FF;
+    --jd-mark-star: #FFC670;
+
+    --jd-code-bg: #131030;
+    --jd-code-border: #3A3570;
+    --jd-code-text: #E9E6F8;
+    --jd-code-comment: #9A94BE;
+    --jd-code-keyword: #B4A6FF;
+    --jd-code-string: #5EDDD0;
+    --jd-code-number: #FFC670;
+    --jd-code-constant: #E79CF5;
+    --jd-code-symbol: #8CB8FF;
+    --jd-code-method: #D9D3FF;
+    --jd-code-variable: #FF9DAB;
+    --jd-code-selection: rgba(180, 166, 255, 0.24);
+  }
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --jd-bg: #0E0C26;
+  --jd-surface: #131030;
+  --jd-surface-2: #241E52;
+  --jd-border: #3A3570;
+  --jd-border-strong: #6E68A0;
+  --jd-rule: #EFEAF9;
+
+  --jd-text: #EFEAF9;
+  --jd-text-muted: #B7AFD8;
+  --jd-text-on-primary: #0E0C26;
+  --jd-text-on-accent: #0E0C26;
+
+  --jd-primary: #B4A6FF;
+  --jd-primary-hover: #CFC6FF;
+  --jd-accent: #FFC670;
+  --jd-accent-text: #FFC670;
+  --jd-link: #CFC6FF;
+  --jd-focus-ring: #FFC670;
+
+  --jd-win: #FFC670;
+  --jd-tie: #B7AFD8;
+  --jd-lose: #F2A28A;
+  --jd-bar-ref: #3A3570;
+
+  --jd-success: #5FD99A;
+  --jd-warning: #FFC670;
+  --jd-danger: #F2A28A;
+
+  --jd-mark-ink: #EFEAF9;
+  --jd-mark-mid: #CFC6FF;
+  --jd-mark-lit: #B4A6FF;
+  --jd-mark-star: #FFC670;
+
+  --jd-code-bg: #131030;
+  --jd-code-border: #3A3570;
+  --jd-code-text: #E9E6F8;
+  --jd-code-comment: #9A94BE;
+  --jd-code-keyword: #B4A6FF;
+  --jd-code-string: #5EDDD0;
+  --jd-code-number: #FFC670;
+  --jd-code-constant: #E79CF5;
+  --jd-code-symbol: #8CB8FF;
+  --jd-code-method: #D9D3FF;
+  --jd-code-variable: #FF9DAB;
+  --jd-code-selection: rgba(180, 166, 255, 0.24);
+}
+
+/* ---- Code sample style ---- */
+.jd-code {
+  font-family: var(--jd-font-mono);
+  font-size: 0.8125rem;
+  line-height: var(--jd-leading-code);
+  font-variant-ligatures: none;
+  tab-size: 2;
+  color: var(--jd-code-text);
+  background: var(--jd-code-bg);
+  overflow-x: auto;
+}
+.jd-code ::selection { background: var(--jd-code-selection); }
+.jd-code .comment { color: var(--jd-code-comment); font-style: italic; }
+.jd-code .keyword { color: var(--jd-code-keyword); }
+.jd-code .string,
+.jd-code .regex { color: var(--jd-code-string); }
+.jd-code .number,
+.jd-code .boolean,
+.jd-code .nil { color: var(--jd-code-number); }
+.jd-code .constant,
+.jd-code .class-name { color: var(--jd-code-constant); }
+.jd-code .symbol { color: var(--jd-code-symbol); }
+.jd-code .function,
+.jd-code .method { color: var(--jd-code-method); }
+.jd-code .variable { color: var(--jd-code-variable); }
+.jd-code .punctuation,
+.jd-code .operator { color: var(--jd-code-text); }

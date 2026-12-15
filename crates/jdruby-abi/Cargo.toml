@@ -1,0 +1,6 @@
+[package]
+name = "jdruby-abi"
+description = "JDRuby ABI contract: value tagging, object header, frame layout, compiled-function signature, runtime entry points"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

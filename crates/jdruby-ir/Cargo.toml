@@ -1,0 +1,8 @@
+[package]
+name = "jdruby-ir"
+description = "JDRuby IR: CFG over virtual registers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

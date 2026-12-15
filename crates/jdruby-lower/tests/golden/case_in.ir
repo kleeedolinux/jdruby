@@ -1,0 +1,94 @@
+fn0 Top "<main>" line=1 nregs=50
+bb0:
+  %1 = nil
+  %0 = nil
+  line 1
+  %2 = self
+  %3 = send %2.v() [fcall,vcall]
+  %5 = nil
+  %6 = nil
+  %7 = nil
+  %8 = nil
+  %9 = :deconstruct
+  %10 = send %3.respond_to?(%9)
+  br %10, bb3, bb2
+bb1:
+  ret %4
+bb2:
+  %31 = :deconstruct_keys
+  %32 = send %3.respond_to?(%31)
+  br %32, bb13, bb12
+bb3:
+  %12 = isnil %8
+  br %12, bb4, bb6
+bb4:
+  %13 = send %3.deconstruct()
+  %14 = const ::Array
+  %15 = send %14.===(%13)
+  br %15, bb7, bb8
+bb5:
+  %20 = send %11.length()
+  %21 = 1
+  %22 = send %20.>=(%21)
+  br %22, bb9, bb2
+bb6:
+  %11 = %8
+  jump bb5
+bb7:
+  %11 = %13
+  %8 = %13
+  jump bb5
+bb8:
+  %16 = const ::TypeError
+  %17 = str "deconstruct must return Array"
+  %18 = self
+  %19 = send %18.raise(%16, %17) [fcall]
+  jump bb7
+bb9:
+  %23 = 0
+  %24 = send %11.[](%23)
+  %25 = const Integer
+  %26 = send %25.===(%24)
+  br %26, bb10, bb2
+bb10:
+  %0 = %24
+  %27 = %0
+  %28 = 0
+  %29 = send %27.>(%28)
+  br %29, bb11, bb2
+bb11:
+  line 2
+  %30 = %0
+  %4 = %30
+  jump bb1
+bb12:
+  %46 = const ::NoMatchingPatternError
+  %47 = send %3.inspect()
+  %48 = self
+  %49 = send %48.raise(%46, %47) [fcall]
+  %4 = nil
+  jump bb1
+bb13:
+  %33 = :k
+  %34 = [%33]
+  %35 = send %3.deconstruct_keys(%34)
+  %36 = const ::Hash
+  %37 = send %36.===(%35)
+  br %37, bb14, bb15
+bb14:
+  %42 = :k
+  %43 = send %35.key?(%42)
+  br %43, bb16, bb12
+bb15:
+  %38 = const ::TypeError
+  %39 = str "deconstruct_keys must return Hash"
+  %40 = self
+  %41 = send %40.raise(%38, %39) [fcall]
+  jump bb14
+bb16:
+  %44 = send %35.[](%42)
+  %1 = %44
+  line 3
+  %45 = %1
+  %4 = %45
+  jump bb1

@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+jdruby-abi = { path = "crates/jdruby-abi" }
+jdruby-gc = { path = "crates/jdruby-gc" }
+jdruby-syntax = { path = "crates/jdruby-syntax" }
+jdruby-ir = { path = "crates/jdruby-ir" }
+jdruby-lower = { path = "crates/jdruby-lower" }
+jdruby-opt = { path = "crates/jdruby-opt" }
+jdruby-codegen = { path = "crates/jdruby-codegen" }
+jdruby-runtime = { path = "crates/jdruby-runtime" }
+jdruby-core = { path = "crates/jdruby-core" }
+jdruby-native = { path = "crates/jdruby-native" }
+jdruby-capi = { path = "crates/jdruby-capi" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+debug = 1
+panic = "abort"
+
+# Shipped binary: `cargo build --profile dist` (slow build; workers keep
+# using `release`). tools/pgo.sh builds this profile with PGO.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+panic = "abort"

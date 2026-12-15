@@ -1,0 +1,17 @@
+[package]
+name = "jdruby-codegen"
+description = "LLVM back end: JIT and ahead-of-time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jdruby-abi.workspace = true
+jdruby-ir.workspace = true
+jdruby-opt.workspace = true
+inkwell = { version = "0.11.0", features = ["llvm18-1-prefer-dynamic"] }
+
+# libLLVM is dlopen'ed on first use (src/llvm_dl.rs), not linked: saves
+# ~38 MB RSS in every process that never compiles.
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+llvm-sys = { version = "181", features = ["no-llvm-linking"] }

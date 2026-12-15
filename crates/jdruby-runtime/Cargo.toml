@@ -1,0 +1,13 @@
+[package]
+name = "jdruby-runtime"
+description = "Object model, dispatch, exceptions, runtime entry points"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jdruby-abi.workspace = true
+jdruby-gc.workspace = true
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"

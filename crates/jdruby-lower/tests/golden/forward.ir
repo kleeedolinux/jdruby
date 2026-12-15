@@ -1,0 +1,23 @@
+fn0 Top "<main>" line=1 nregs=1
+bb0:
+  line 1
+  %0 = def :f fn1
+  ret %0
+
+fn1 Method "f" line=1 parent=fn0 (rest kwrest block ...) nregs=12
+bb0:
+  poll
+  line 1
+  %3 = self
+  %4 = []
+  %5 = 1
+  push %4, %5
+  %6 = %0
+  %7 = splat %6
+  concat %4, %7
+  %8 = %1
+  %9 = {}
+  merge %9, %8
+  %10 = %2
+  %11 = send %3.g(%4, %9) &%10 [fcall,splat,kw]
+  ret %11

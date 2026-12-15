@@ -1,0 +1,31 @@
+fn0 Top "<main>" line=1 nregs=2
+bb0:
+  line 1
+  %0 = const B
+  %1 = class A < %0 fn1
+  ret %1
+
+fn1 ClassBody "<class:A>" line=1 parent=fn0 nregs=4
+bb0:
+  line 2
+  %0 = self
+  %1 = defs %0.:m fn2
+  line 3
+  %2 = self
+  %3 = sclass %2 fn3
+  ret %3
+
+fn2 Method "m" line=2 parent=fn1 nregs=1
+bb0:
+  poll
+  line 2
+  %0 = 1
+  ret %0
+
+fn3 ClassBody "singleton class" line=3 parent=fn1 nregs=3
+bb0:
+  line 4
+  %0 = self
+  %1 = :x
+  %2 = send %0.attr_reader(%1) [fcall]
+  ret %2

@@ -1,0 +1,9 @@
+/target
+*.o
+*.ll
+*.log
+/.claude
+/site
+/tools/box.env
+/brand/preview
+node_modules

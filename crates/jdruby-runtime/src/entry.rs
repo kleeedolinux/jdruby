@@ -1,0 +1,1882 @@
+//! Every `jd_rt_*` entry point from `jdruby_abi::RT_FNS`, `rt_symbols()` for
+//! the JIT, and `run_main`.
+use crate::*;
+
+#[inline(always)]
+fn t<'a>(th: *mut ThreadHead) -> &'a mut Thread {
+    Thread::from_head(th)
+}
+#[inline(always)]
+unsafe fn sl<'a>(argv: *const Value, argc: usize) -> &'a [Value] {
+    if argc == 0 || argv.is_null() { &[] } else { std::slice::from_raw_parts(argv, argc) }
+}
+
+// ---- module setup / calls -----------------------------------------------------
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_intern(ptr: *const u8, len: usize) -> Value {
+    intern_bytes(sl8(ptr, len))
+}
+unsafe fn sl8<'a>(p: *const u8, n: usize) -> &'a [u8] {
+    if n == 0 || p.is_null() { &[] } else { std::slice::from_raw_parts(p, n) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_send(th: *mut ThreadHead, recv: Value, name: Value, argc: usize, argv: *const Value, blk: Value, flags: u64, cache: *mut CallCache) -> Value {
+    let th = t(th);
+    let args = sl(argv, argc);
+    if flags & (CALL_SPLAT | CALL_BLOCK_PASS | CALL_KWARGS) == 0 {
+        unr(dispatch(th, recv, name, args, blk, flags, cache))
+    } else {
+        unr(send_flags(th, recv, name, args, blk, flags, cache))
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_super(th: *mut ThreadHead, fr: *mut Frame, argc: usize, argv: *const Value, blk: Value, flags: u64) -> Value {
+    unr(super_call(t(th), fr, sl(argv, argc), blk, flags))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_yield(th: *mut ThreadHead, fr: *mut Frame, argc: usize, argv: *const Value, flags: u64) -> Value {
+    unr(yield_frame(t(th), fr, sl(argv, argc), flags))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_make_proc(_th: *mut ThreadHead, fr: *mut Frame, code: JdFn, meta: *const FuncMeta, env: Value, is_lambda: u64) -> Value {
+    make_proc(fr, code, meta, env, is_lambda != 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_bind_args(th: *mut ThreadHead, fr: *mut Frame, meta: *const FuncMeta, argc: usize, argv: *const Value, locals: *mut Value) -> Value {
+    let th = t(th);
+    let kw = th.take_kw();
+    match bind_args(th, fr, &*meta, sl(argv, argc), kw, locals) {
+        Ok(()) => Value::NIL,
+        Err(_) => Value::UNDEF,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_arity_error(th: *mut ThreadHead, _fr: *mut Frame, argc: u64, expected: u64) -> Value {
+    let th = t(th);
+    raise_argc(th, argc as usize, expected as usize, expected as isize);
+    Value::UNDEF
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_poll(th: *mut ThreadHead) -> Value {
+    // bit 0 (INTERRUPT_GC) is owned by JDGC; other bits are ours (none used yet)
+    jdruby_gc::safepoint(th);
+    Value::NIL
+}
+/// Stable pointer to the global method serial (CallCache words[1] check).
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_method_serial(_th: *mut ThreadHead) -> *const u64 {
+    &vm().method_serial
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_write_barrier(obj: *mut Header, new: Value) {
+    jdruby_gc::write_barrier(obj, new)
+}
+/// Slot-aware barrier: `new` was stored into `*slot`, an element of `obj`
+/// (for an Array: a slot of its element storage). Large element storage is
+/// card-marked, so the collector rescans only the 512-byte card of the slot
+/// instead of the whole array. Other objects: same as `jd_rt_write_barrier`.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_write_barrier_slot(obj: *mut Header, slot: *mut Value, new: Value) {
+    if !new.is_heap() {
+        return;
+    }
+    if (*obj).kind_bits() == Kind::Array as u8 {
+        let v = &rary(Value::from_ptr(obj)).v;
+        let i = (slot as usize).wrapping_sub(v.as_ptr() as usize) / 8;
+        if i < v.capacity() {
+            v.set_barrier(i, new);
+            return;
+        }
+    }
+    jdruby_gc::write_barrier(obj, new)
+}
+
+// ---- environments --------------------------------------------------------------
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_env_new(_th: *mut ThreadHead, parent: Value, n: u64) -> Value {
+    let v = alloc_raw(ENV_SLOTS_OFFSET + 8 * n as usize, Kind::Env, Value::FALSE);
+    let e = &mut *(v.as_ptr() as *mut EnvHead);
+    e.parent = parent;
+    e.len = n;
+    let slots = (v.as_ptr() as *mut u8).add(ENV_SLOTS_OFFSET) as *mut Value;
+    for i in 0..n as usize {
+        *slots.add(i) = Value::NIL;
+    }
+    v
+}
+
+// ---- variables -------------------------------------------------------------------
+// SlotCache for ivars: words[0] = receiver class (hdr.class), words[1] =
+// ivar index + 1 (0 = empty). For receivers that are not `Kind::Object`
+// words[0] = class | 1, so the compiled inline check (class == words[0] &&
+// idx < flags >> 32, see `obj_inline_cap`) never hits for them.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_ivar_get(_th: *mut ThreadHead, self_: Value, name: Value, cache: *mut SlotCache) -> Value {
+    if self_.is_heap() && !cache.is_null() {
+        let c = &mut *cache;
+        let key = ivar_cache_key(self_);
+        if c.words[0] == key && c.words[1] != 0 {
+            return match ivar_slot(self_, (c.words[1] - 1) as usize) {
+                Some(v) if !v.is_undef() => *v,
+                _ => Value::NIL,
+            };
+        }
+        let k = kind_of_heap(self_);
+        if k != Kind::Env as u8 && k != Kind::Internal as u8 {
+            let i = iv_index(real_class(hdr(self_).class), name);
+            c.words = [key, i as u64 + 1];
+        }
+    }
+    ivar_get(self_, name)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_ivar_set(th: *mut ThreadHead, self_: Value, name: Value, val: Value, cache: *mut SlotCache) -> Value {
+    if self_.is_heap() && !hdr(self_).is_frozen() && !cache.is_null() {
+        let c = &mut *cache;
+        let key = ivar_cache_key(self_);
+        if c.words[0] == key && c.words[1] != 0 {
+            ivar_set_idx(self_, (c.words[1] - 1) as usize, val);
+            return val;
+        }
+        let k = kind_of_heap(self_);
+        if k != Kind::Env as u8 && k != Kind::Internal as u8 {
+            let i = iv_index(real_class(hdr(self_).class), name);
+            c.words = [key, i as u64 + 1];
+            ivar_set_idx(self_, i as usize, val);
+            return val;
+        }
+    }
+    match ivar_set(t(th), self_, name, val) {
+        Ok(()) => val,
+        Err(_) => Value::UNDEF,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_gvar_get(th: *mut ThreadHead, name: Value) -> Value {
+    unr(gvar_get(t(th), name))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_gvar_set(th: *mut ThreadHead, name: Value, val: Value) -> Value {
+    unr(gvar_set(t(th), name, val))
+}
+fn cvar_base(fr: *mut Frame) -> Value {
+    let mut c = cref_of(fr);
+    // class variables skip singleton-class crefs... and blocks use the method cref
+    loop {
+        let k = rcref(c).klass;
+        if !cdata(k).singleton || rcref(c).parent.is_nil() {
+            return k;
+        }
+        c = rcref(c).parent;
+    }
+}
+/// `@@x` with the top-level cref (main script / toplevel eval): CRuby raises.
+fn cvar_toplevel(fr: *mut Frame) -> bool {
+    let mut c = cref_of(fr);
+    loop {
+        let k = rcref(c).klass;
+        if !cdata(k).singleton || rcref(c).parent.is_nil() {
+            return k == vm().c.object && rcref(c).parent.is_nil();
+        }
+        c = rcref(c).parent;
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_cvar_get(th: *mut ThreadHead, fr: *mut Frame, name: Value) -> Value {
+    let th = t(th);
+    let k = cvar_base(fr);
+    if cvar_toplevel(fr) {
+        th.raise(vm().c.runtime_error, "class variable access from toplevel");
+        return Value::UNDEF;
+    }
+    match cvar_lookup_checked(th, k, name) {
+        Err(_) => Value::UNDEF,
+        Ok(Some((_, v))) => v,
+        Ok(None) => {
+            raise_name_error(th, format!("uninitialized class variable {} in {}", sym_str(name), class_name(k)), name, k);
+            Value::UNDEF
+        }
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_cvar_set(th: *mut ThreadHead, fr: *mut Frame, name: Value, val: Value) -> Value {
+    let k = cvar_base(fr);
+    if cvar_toplevel(fr) {
+        t(th).raise(vm().c.runtime_error, "class variable access from toplevel");
+        return Value::UNDEF;
+    }
+    if is_frozen(k) {
+        raise_frozen(t(th), k);
+        return Value::UNDEF;
+    }
+    if cvar_lookup_checked(t(th), k, name).is_err() {
+        return Value::UNDEF;
+    }
+    cvar_set(k, name, val);
+    val
+}
+
+/// The cref that constants are looked up in / defined in: crefs pushed by
+/// instance_eval/class_eval/instance_exec BLOCKS are skipped (CRuby CREF_PUSHED_BY_EVAL);
+/// the string forms (`instance_eval("X = 1")`) are real crefs.
+pub fn const_cref(fr: *mut Frame) -> Value {
+    let mut c = cref_of(fr);
+    while c.truthy() && rcref(c).eval_block && rcref(c).parent.truthy() {
+        c = rcref(c).parent;
+    }
+    c
+}
+/// Lexical constant lookup (cref chain, then ancestors, then Object, autoload, const_missing).
+pub fn const_get_lexical(th: &mut Thread, fr: *mut Frame, name: Value) -> R {
+    let cref = const_cref(fr);
+    let mut c = cref;
+    while c.truthy() && rcref(c).parent.truthy() {
+        let k = rcref(c).klass;
+        if !rcref(c).eval_block {
+            if let Some(v) = const_get_own(k, name) {
+                return Ok(v);
+            }
+            if cdata(k).autoload.contains_key(&name.0) && !autoload_in_progress(k, name) {
+                return const_get_in(th, k, name, true);
+            }
+        }
+        c = rcref(c).parent;
+    }
+    let k = rcref(cref).klass;
+    const_get_in(th, k, name, false)
+}
+/// Runs the autoload registered in `owner` for `name` (CRuby rb_autoload_load):
+/// `Kernel#require` of its path (so RubyGems/zeitwerk see it) unless the constant is
+/// being autoloaded right now or its feature is already provided / being required —
+/// then the constant counts as undefined, which lets `class X` in the file being
+/// loaded define it. Returns the constant's value afterwards, if any.
+pub fn autoload_load(th: &mut Thread, owner: Value, name: Value) -> R<Option<Value>> {
+    let Some(path) = cdata(owner).autoload.get(&name.0).cloned() else { return Ok(const_get_own(owner, name)) };
+    // another thread is running this autoload: wait for it (CRuby's autoload lock)
+    if autoload_in_progress_elsewhere(owner, name) {
+        crate::sched::sched_wait(th, &mut || !autoload_in_progress_elsewhere(owner, name), None)?;
+        return Ok(const_get_own(owner, name));
+    }
+    if autoload_in_progress(owner, name) {
+        return Ok(None);
+    }
+    if let Some(f) = resolve_feature(&path) {
+        if wait_feature_lock(th, &f)? {
+            return Ok(const_get_own(owner, name));
+        }
+        if feature_loading(&f) {
+            return Ok(None);
+        }
+        if feature_loaded(&f) {
+            cdata(owner).autoload.remove(&name.0);
+            return Ok(const_get_own(owner, name));
+        }
+    }
+    autoload_begin(owner, name);
+    let r = call(th, vm().main_obj, intern("require"), &[str_from(&path)]);
+    autoload_end(owner, name);
+    r?;
+    let v = const_get_own(owner, name);
+    if v.is_none() {
+        cdata(owner).autoload.remove(&name.0);
+    }
+    Ok(v)
+}
+/// `k::name` with ancestors (+Object for modules), autoload and const_missing.
+pub fn const_get_in(th: &mut Thread, k: Value, name: Value, exclude_object: bool) -> R {
+    // CRuby rb_const_search: each ancestor in order, its own constant first, then its
+    // pending autoload (so Engine's `autoload :Configuration` beats an already loaded
+    // Railtie::Configuration further up); scoped lookups (`K::X`) stop at Object.
+    let obj = vm().c.object;
+    let mut chain: Vec<Value> = ancestors(k).to_vec();
+    if !exclude_object && (cdata(k).is_module || cdata(k).singleton) {
+        chain.extend(ancestors(obj).iter().copied());
+    }
+    let own = |chain: &[Value]| -> Option<Value> {
+        for &a in chain {
+            if exclude_object && a == obj && k != obj {
+                // CRuby rb_const_search_from: a constant found in Object itself is "not
+                // found"; modules included after Object are still searched
+                if const_get_own(obj, name).is_some() {
+                    break;
+                }
+                continue;
+            }
+            if let Some(v) = const_get_own(a, name) {
+                return Some(v);
+            }
+        }
+        None
+    };
+    for &a in chain.iter() {
+        if exclude_object && a == obj && k != obj {
+            if const_get_own(obj, name).is_some() || cdata(obj).autoload.contains_key(&name.0) {
+                break;
+            }
+            continue;
+        }
+        if let Some(v) = const_get_own(a, name) {
+            return Ok(v);
+        }
+        if cdata(a).autoload.contains_key(&name.0) && !autoload_in_progress(a, name) {
+            if let Some(v) = autoload_load(th, a, name)? {
+                return Ok(v);
+            }
+            // the autoloaded file may define the constant elsewhere in the chain
+            // (declared in a parent, defined in the class itself)
+            if let Some(v) = own(&chain) {
+                return Ok(v);
+            }
+        }
+    }
+    call(th, k, sym::CONST_MISSING, &[name])
+}
+pub fn raise_uninit_const(th: &mut Thread, k: Value, name: Value) -> Exc {
+    let msg = if k == vm().c.object || !is_class_or_module(k) {
+        format!("uninitialized constant {}", sym_str(name))
+    } else {
+        format!("uninitialized constant {}::{}", class_name(k), sym_str(name))
+    };
+    raise_name_error(th, msg, name, k)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_const_get(th: *mut ThreadHead, fr: *mut Frame, name: Value, cache: *mut SlotCache) -> Value {
+    let serial = vm().const_serial;
+    if !cache.is_null() {
+        let c = &*cache;
+        if c.words[0] == serial && c.words[1] != 0 {
+            return Value(c.words[1]);
+        }
+    }
+    let r = unr(const_get_lexical(t(th), fr, name));
+    if !cache.is_null() && !r.is_undef() && !rcref(cref_of(fr)).dynamic && vm().const_serial == serial {
+        (*cache).words = [serial, r.0];
+    }
+    r
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_const_get_from(th: *mut ThreadHead, base: Value, name: Value) -> Value {
+    let th = t(th);
+    if !is_class_or_module(base) {
+        let s = inspect_str(th, base).unwrap_or_default();
+        th.type_error(format!("{} is not a class/module", s));
+        return Value::UNDEF;
+    }
+    if const_private_owner(base, name).is_some() {
+        return unr(private_const_ref(th, base, name));
+    }
+    if const_warn_if_deprecated(th, base, name).is_err() {
+        return Value::UNDEF;
+    }
+    unr(const_get_in(th, base, name, true))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_const_get_top(th: *mut ThreadHead, name: Value) -> Value {
+    let th = t(th);
+    if const_private_owner(vm().c.object, name).is_some() {
+        return unr(private_const_ref(th, vm().c.object, name));
+    }
+    unr(const_get_in(th, vm().c.object, name, false))
+}
+/// Module#deprecate_constant: (module, name) pairs whose reference warns.
+pub static DEPRECATED_CONSTS: std::sync::Mutex<Option<std::collections::HashSet<(u64, u64)>>> = std::sync::Mutex::new(None);
+pub fn deprecate_const(k: Value, name: Value) {
+    DEPRECATED_CONSTS.lock().unwrap().get_or_insert_with(Default::default).insert((k.0, name.0));
+}
+/// rb_const_warn_if_deprecated: "constant K::N is deprecated" (category :deprecated).
+pub fn const_warn_if_deprecated(th: &mut Thread, k: Value, name: Value) -> R<()> {
+    let dep = DEPRECATED_CONSTS.lock().unwrap().as_ref().is_some_and(|s| s.contains(&(k.0, name.0)));
+    if !dep || gvar_raw("$VERBOSE").is_nil() {
+        return Ok(());
+    }
+    let w = vm().c.warning;
+    if !call(th, w, intern("[]"), &[intern("deprecated")])?.truthy() {
+        return Ok(());
+    }
+    let pre = match backtrace(th, 0).first() {
+        Some(l) => format!("{}: warning: ", l.split(":in ").next().unwrap_or(l)),
+        None => "warning: ".to_string(),
+    };
+    let full = if k == vm().c.object { sym_str(name).to_string() } else { format!("{}::{}", class_name(k), sym_str(name)) };
+    let m = str_from(format!("{}constant {} is deprecated\n", pre, full));
+    call(th, w, intern("warn"), &[m])?;
+    Ok(())
+}
+/// A scoped reference to a private constant: `const_missing` of the receiver (CRuby);
+/// the default one raises "private constant X::Y referenced".
+pub fn private_const_ref(th: &mut Thread, k: Value, name: Value) -> R {
+    let user_cm = find_method(class_of(k), sym::CONST_MISSING).is_some_and(|m| rme(m).owner != vm().c.module);
+    if user_cm {
+        return call(th, k, sym::CONST_MISSING, &[name]);
+    }
+    let msg = if k == vm().c.object { format!("private constant Object::{} referenced", sym_str(name)) } else { format!("private constant {}::{} referenced", class_name(k), sym_str(name)) };
+    Err(raise_name_error(th, msg, name, k))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_const_set(th: *mut ThreadHead, fr: *mut Frame, base: Value, name: Value, val: Value) -> Value {
+    let th = t(th);
+    let k = if base.is_undef() { rcref(const_cref(fr)).klass } else { base };
+    if !is_class_or_module(k) {
+        let s = inspect_str(th, k).unwrap_or_default();
+        th.type_error(format!("{} is not a class/module", s));
+        return Value::UNDEF;
+    }
+    if is_frozen(k) {
+        raise_frozen(th, k);
+        return Value::UNDEF;
+    }
+    if const_redefine_warn(th, k, name).is_err() {
+        return Value::UNDEF;
+    }
+    const_set(k, name, val);
+    if const_added_hook(th, k, name).is_err() {
+        return Value::UNDEF;
+    }
+    val
+}
+
+/// Where each constant was last assigned by `X = v` / Module#const_set ("file:line"),
+/// for the "previous definition" line of the redefinition warning.
+static CONST_SITES: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64), String>>> = std::sync::Mutex::new(None);
+/// CRuby rb_const_set: "already initialized constant X" + "previous definition of X was
+/// here" through Warning.warn (unless $VERBOSE is nil) when `name` already has a value in
+/// `k` (a pending autoload does not count). Records the current site either way.
+/// Records the current site as the definition site of `k::name` (class/module keywords).
+pub fn const_site_record(th: &Thread, k: Value, name: Value) {
+    let site = backtrace(th, 0).first().map(|l| l.split(":in ").next().unwrap_or(l).to_string());
+    let mut g = CONST_SITES.lock().unwrap();
+    let m = g.get_or_insert_with(std::collections::HashMap::new);
+    match site {
+        Some(s) => m.insert((k.0, name.0), s),
+        None => m.remove(&(k.0, name.0)),
+    };
+}
+/// Module#const_source_location: ("file", line) of the last assignment of `k::name`.
+pub fn const_site(k: Value, name: Value) -> Option<(String, u32)> {
+    let g = CONST_SITES.lock().unwrap();
+    let s = g.as_ref()?.get(&(k.0, name.0))?.clone();
+    let (f, l) = s.rsplit_once(':')?;
+    Some((f.to_string(), l.parse().ok()?))
+}
+pub fn const_redefine_warn(th: &mut Thread, k: Value, name: Value) -> R<()> {
+    let site = backtrace(th, 0).first().map(|l| l.split(":in ").next().unwrap_or(l).to_string());
+    let prev = {
+        let mut g = CONST_SITES.lock().unwrap();
+        let m = g.get_or_insert_with(std::collections::HashMap::new);
+        match &site {
+            Some(s) => m.insert((k.0, name.0), s.clone()),
+            None => m.remove(&(k.0, name.0)),
+        }
+    };
+    if const_get_own(k, name).is_none() || gvar_raw("$VERBOSE").is_nil() {
+        return Ok(());
+    }
+    let n = sym_str(name);
+    let full = if k == vm().c.object { n.to_string() } else { format!("{}::{}", class_name(k), n) };
+    let pre = site.map(|s| format!("{}: ", s)).unwrap_or_default();
+    let w = vm().c.warning;
+    call(th, w, intern("warn"), &[str_from(format!("{}warning: already initialized constant {}\n", pre, full))])?;
+    if let Some(p) = prev {
+        call(th, w, intern("warn"), &[str_from(format!("{}: warning: previous definition of {} was here\n", p, n))])?;
+    }
+    Ok(())
+}
+
+/// Frame that owns `$~`/`$_` for `fr` (blocks share their method's).
+pub fn special_frame(th: &Thread, fr: *mut Frame) -> *mut Frame {
+    let mut f = fr;
+    while !f.is_null() && unsafe { (*f).meta.is_null() } {
+        f = unsafe { (*f).prev };
+    }
+    if f.is_null() {
+        return f;
+    }
+    let fd = unsafe { (*f).data };
+    if is_proc(fd) && !unsafe { (*f).meta.is_null() } && matches!(unsafe { (*(*f).meta).kind }, FuncKind::Block) {
+        let home = rproc(fd).home;
+        let mut g = th.head.frame;
+        while !g.is_null() {
+            if g == home {
+                return home;
+            }
+            g = unsafe { (*g).prev };
+        }
+    }
+    f
+}
+fn specials_get(th: &Thread, fr: *mut Frame, idx: usize) -> Value {
+    let f = special_frame(th, fr);
+    if f.is_null() {
+        return Value::NIL;
+    }
+    let s = unsafe { (*f).specials };
+    if is_array(s) { ary(s).get(idx).copied().unwrap_or(Value::NIL) } else { Value::NIL }
+}
+fn specials_set(th: &Thread, fr: *mut Frame, idx: usize, v: Value) {
+    let f = special_frame(th, fr);
+    if f.is_null() {
+        return;
+    }
+    unsafe {
+        if !is_array((*f).specials) {
+            (*f).specials = ary_new(vec![Value::NIL, Value::NIL]);
+        }
+        ary((*f).specials)[idx] = v;
+        wb((*f).specials, v);
+    }
+}
+/// `$~` of the innermost Ruby frame (builtins like `=~` call this).
+pub fn last_match(th: &Thread) -> Value {
+    specials_get(th, th.head.frame, 0)
+}
+pub fn set_last_match(th: &Thread, v: Value) {
+    specials_set(th, th.head.frame, 0, v)
+}
+pub fn last_line(th: &Thread) -> Value {
+    specials_get(th, th.head.frame, 1)
+}
+pub fn set_last_line(th: &Thread, v: Value) {
+    specials_set(th, th.head.frame, 1, v)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_special_get(th: *mut ThreadHead, fr: *mut Frame, kind: u64, n: u64) -> Value {
+    let th = t(th);
+    if kind == 6 {
+        return specials_get(th, fr, 1);
+    }
+    let m = specials_get(th, fr, 0);
+    if kind == 0 || m.is_nil() {
+        return m;
+    }
+    let r = match kind {
+        1 => call(th, m, sym::AREF, &[Value::fixnum(n as i64)]),
+        2 => call(th, m, sym::AREF, &[Value::fixnum(0)]),
+        3 => call_str(th, m, "pre_match", &[]),
+        4 => call_str(th, m, "post_match", &[]),
+        _ => call_str(th, m, "captures", &[]).map(|c| if is_array(c) { ary(c).iter().rev().find(|x| x.truthy()).copied().unwrap_or(Value::NIL) } else { Value::NIL }),
+    };
+    unr(r)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_special_set(th: *mut ThreadHead, fr: *mut Frame, kind: u64, val: Value) -> Value {
+    // `$~ = x`: nil or a MatchData (CRuby match_setter)
+    if kind != 6 && !val.is_nil() && !is_a(val, vm().c.match_data) {
+        let th = t(th);
+        th.type_error(format!("wrong argument type {} (expected MatchData)", class_name(obj_class(val))));
+        return Value::UNDEF;
+    }
+    specials_set(t(th), fr, if kind == 6 { 1 } else { 0 }, val);
+    val
+}
+
+// ---- definitions -------------------------------------------------------------------
+fn me_arity_from_meta(meta: *const FuncMeta) -> i32 {
+    if meta.is_null() {
+        return -1;
+    }
+    let ps = unsafe { &(*meta).params };
+    let req = (ps.req + ps.post) as i32 + (ps.kw_required > 0) as i32;
+    if ps.rest_slot >= 0 || ps.opt > 0 || (ps.kw_count > ps.kw_required && ps.kw_required == 0 && false) {
+        -(req + 1)
+    } else {
+        req
+    }
+}
+fn always_private(name: Value) -> bool {
+    matches!(sym_str(name), "initialize" | "initialize_copy" | "initialize_clone" | "initialize_dup" | "respond_to_missing?")
+}
+pub fn method_added_hook(th: &mut Thread, cls: Value, name: Value) -> R<()> {
+    let d = cdata(cls);
+    if d.singleton {
+        let a = d.attached;
+        match find_method(class_of(a), sym::SINGLETON_METHOD_ADDED) {
+            Some(m) => {
+                if rme(m).kind != MeKind::Builtin {
+                    call(th, a, sym::SINGLETON_METHOD_ADDED, &[name])?;
+                }
+            }
+            // undefined (undef_method): the call goes to method_missing -> NoMethodError
+            None => {
+                call(th, a, sym::SINGLETON_METHOD_ADDED, &[name])?;
+            }
+        }
+    } else if let Some(m) = find_method(class_of(cls), sym::METHOD_ADDED) {
+        if rme(m).kind != MeKind::Builtin {
+            call(th, cls, sym::METHOD_ADDED, &[name])?;
+        }
+    }
+    Ok(())
+}
+/// Defines a compiled method `name` in `cls`.
+pub fn define_compiled(th: &mut Thread, cls: Value, name: Value, code: JdFn, meta: *const FuncMeta, visi: Visi, cref: Value, module_func: bool) -> R {
+    let visi = if always_private(name) { Visi::Private } else { visi };
+    let me = me_new(cls, name, MeKind::Compiled, visi);
+    let m = rme(me);
+    m.func = code;
+    m.meta = meta;
+    m.cref = cref;
+    m.arity = me_arity_from_meta(meta);
+    add_method(cls, name, me);
+    if module_func {
+        let sc = singleton_class(th, cls)?;
+        let m2 = me_dup(me);
+        rme(m2).owner = sc;
+        rme(m2).visi = Visi::Public;
+        add_method(sc, name, m2);
+    }
+    method_added_hook(th, cls, name)?;
+    Ok(name)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_def_method(th: *mut ThreadHead, fr: *mut Frame, name: Value, code: JdFn, meta: *const FuncMeta) -> Value {
+    let th = t(th);
+    let cref = cref_of(fr);
+    let c = rcref(cref);
+    // `def` inside a method body defines on the class of the method's cref
+    let in_method = !fr.is_null() && is_internal((*fr).data, INT_ME);
+    let (visi, mf) = if in_method { (Visi::Public, false) } else { (c.visi, c.module_func) };
+    let cls = c.klass;
+    if is_frozen(cls) {
+        raise_frozen(th, cls);
+        return Value::UNDEF;
+    }
+    // a singleton class of a frozen object is frozen too (rb_frozen_class_p)
+    if cdata(cls).singleton && cdata(cls).attached.is_heap() && is_frozen(cdata(cls).attached) {
+        raise_frozen(th, cdata(cls).attached);
+        return Value::UNDEF;
+    }
+    unr(define_compiled(th, cls, name, code, meta, visi, cref, mf))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_def_smethod(th: *mut ThreadHead, fr: *mut Frame, recv: Value, name: Value, code: JdFn, meta: *const FuncMeta) -> Value {
+    let th = t(th);
+    if recv.is_heap() && !is_class_or_module(recv) && is_frozen(recv) {
+        raise_frozen(th, recv);
+        return Value::UNDEF;
+    }
+    let sc = match singleton_class(th, recv) {
+        Ok(c) => c,
+        Err(_) => return Value::UNDEF,
+    };
+    if is_frozen(sc) {
+        raise_frozen(th, recv);
+        return Value::UNDEF;
+    }
+    unr(define_compiled(th, sc, name, code, meta, Visi::Public, cref_of(fr), false))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_def_class(th: *mut ThreadHead, fr: *mut Frame, base: Value, name: Value, superclass: Value) -> Value {
+    unr(def_class(t(th), fr, base, name, superclass))
+}
+pub fn def_class(th: &mut Thread, fr: *mut Frame, base: Value, name: Value, sup: Value) -> R {
+    let container = if base.is_undef() { rcref(const_cref(fr)).klass } else { base };
+    if !is_class_or_module(container) {
+        let s = inspect_str(th, container)?;
+        return Err(th.type_error(format!("{} is not a class/module", s)));
+    }
+    if !sup.is_undef() && !is_class(sup) {
+        return Err(th.type_error(format!("superclass must be an instance of Class (given an instance of {})", class_name(obj_class(sup)))));
+    }
+    // `class A::X` with X private in A (CRuby: a scoped reference)
+    if !base.is_undef() && const_get_own(container, name).is_some() && cdata(container).private_consts.contains(&name.0) {
+        return Err(private_const_ref(th, container, name).err().unwrap_or_else(|| raise_uninit_const(th, container, name)));
+    }
+    // `class X` while an autoload for X is registered in the container: load it first
+    // (CRuby vm_check_if_class -> rb_autoload_load); undefined afterwards -> define.
+    let existing = match const_get_own(container, name) {
+        Some(v) => Some(v),
+        None if cdata(container).autoload.contains_key(&name.0) => autoload_load(th, container, name)?,
+        None => None,
+    };
+    if let Some(c) = existing {
+        if !is_class(c) {
+            let prev = const_site(container, name).map(|(f, l)| format!("\n{}:{}: previous definition of {} was here", f, l, sym_str(name))).unwrap_or_default();
+            return Err(th.type_error(format!("{} is not a class{}", sym_str(name), prev)));
+        }
+        if !sup.is_undef() && superclass_of(c) != sup {
+            return Err(th.type_error(format!("superclass mismatch for class {}", sym_str(name))));
+        }
+        return Ok(c);
+    }
+    let s = if sup.is_undef() { vm().c.object } else { sup };
+    if cdata(s).singleton {
+        return Err(th.type_error("can't make subclass of singleton class"));
+    }
+    if s == vm().c.class {
+        return Err(th.type_error("can't make subclass of Class"));
+    }
+    let c = class_new(s);
+    const_set(container, name, c);
+    const_site_record(th, container, name);
+    const_added_hook(th, container, name)?;
+    call(th, s, sym::INHERITED, &[c])?;
+    Ok(c)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_def_module(th: *mut ThreadHead, fr: *mut Frame, base: Value, name: Value) -> Value {
+    let th = t(th);
+    let container = if base.is_undef() { rcref(const_cref(fr)).klass } else { base };
+    if !base.is_undef() && is_class_or_module(container) && const_get_own(container, name).is_some() && cdata(container).private_consts.contains(&name.0) {
+        if let Err(e) = private_const_ref(th, container, name) {
+            let _ = e;
+            return Value::UNDEF;
+        }
+    }
+    let existing = match const_get_own(container, name) {
+        Some(v) => Some(v),
+        None if cdata(container).autoload.contains_key(&name.0) => match autoload_load(th, container, name) {
+            Ok(v) => v,
+            Err(_) => return Value::UNDEF,
+        },
+        None => None,
+    };
+    if let Some(m) = existing {
+        if !is_module(m) {
+            let prev = const_site(container, name).map(|(f, l)| format!("\n{}:{}: previous definition of {} was here", f, l, sym_str(name))).unwrap_or_default();
+            th.type_error(format!("{} is not a module{}", sym_str(name), prev));
+            return Value::UNDEF;
+        }
+        return m;
+    }
+    let m = module_new();
+    const_set(container, name, m);
+    const_site_record(th, container, name);
+    if const_added_hook(th, container, name).is_err() {
+        return Value::UNDEF;
+    }
+    m
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_singleton_class(th: *mut ThreadHead, obj: Value) -> Value {
+    unr(singleton_class(t(th), obj))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_exec_body(th: *mut ThreadHead, fr: *mut Frame, module: Value, code: JdFn, _meta: *const FuncMeta) -> Value {
+    let cref = cref_new(module, cref_of(fr));
+    code(th, module, 0, std::ptr::null(), Value::NIL, cref)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_alias(th: *mut ThreadHead, fr: *mut Frame, new: Value, old: Value) -> Value {
+    let th = t(th);
+    let k = rcref(cref_of(fr)).klass;
+    match alias_method(th, k, new, old) {
+        Ok(()) => Value::NIL,
+        Err(_) => Value::UNDEF,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_gvar_alias(_th: *mut ThreadHead, new: Value, old: Value) -> Value {
+    gvar_alias(new, old);
+    Value::NIL
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_undef(th: *mut ThreadHead, fr: *mut Frame, name: Value) -> Value {
+    let th = t(th);
+    let k = rcref(cref_of(fr)).klass;
+    if find_method(k, name).is_none() {
+        raise_name_error(th, format!("undefined method '{}' for class '{}'", sym_str(name), class_name(k)), name, k);
+        return Value::UNDEF;
+    }
+    undef_method(k, name);
+    Value::NIL
+}
+
+// ---- literals ---------------------------------------------------------------------
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_str_new(_th: *mut ThreadHead, ptr: *const u8, len: usize, flags: u64) -> Value {
+    let enc = if flags & 1 != 0 { ENC_BINARY } else if flags & 4 != 0 { ENC_ASCII } else { ENC_UTF8 };
+    if flags & 2 != 0 {
+        return fstring(sl8(ptr, len), enc);
+    }
+    let v = str_new_class(sl8(ptr, len), enc, vm().c.string);
+    // Ruby 3.4+ chilled literal: not frozen, the first mutation warns (deprecated)
+    hdr(v).flags |= FL_CHILLED;
+    v
+}
+/// Header bits of chilled Strings (literal / Symbol#to_s result), see core string.rs.
+pub const FL_CHILLED: u64 = 1 << 21;
+pub const FL_CHILLED_SYM: u64 = 1 << 22;
+static mut FSTRINGS: Option<crate::fx::FxHashMap<(Vec<u8>, u64), Value>> = None;
+unsafe fn fstring_roots(v: &mut jdruby_gc::Visitor) {
+    if let Some(m) = (*(&raw const FSTRINGS)).as_ref() {
+        for &x in m.values() {
+            v.visit_value(x);
+        }
+    }
+}
+/// Interned frozen String for a `frozen_string_literal` literal: the same
+/// object for equal content and encoding (CRuby fstring table).
+pub fn fstring(b: &[u8], enc: u64) -> Value {
+    let m = unsafe { &mut *(&raw mut FSTRINGS) };
+    if m.is_none() {
+        jdruby_gc::add_root_provider(fstring_roots);
+        *m = Some(Default::default());
+    }
+    let m = m.as_mut().unwrap();
+    if let Some(&v) = m.get(&(b.to_vec(), enc)) {
+        return v;
+    }
+    let s = freeze(str_new_class(b, enc, vm().c.string));
+    m.insert((b.to_vec(), enc), s);
+    s
+}
+/// Installed by jdruby-core (string.rs interp_concat): interpolation with encoding
+/// negotiation and Encoding::CompatibilityError.
+pub static STR_CONCAT_IMPL: std::sync::OnceLock<fn(&mut Thread, &[Value]) -> R> = std::sync::OnceLock::new();
+pub fn str_concat_parts(th: &mut Thread, parts: &[Value]) -> R {
+    if let Some(f) = STR_CONCAT_IMPL.get() {
+        return f(th, parts);
+    }
+    let mut out = Vec::new();
+    for &p in parts {
+        let s = to_s(th, p)?;
+        out.extend_from_slice(&rstr(s).s);
+    }
+    Ok(str_from_vec(out, ENC_UTF8))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_str_concat(th: *mut ThreadHead, argc: usize, argv: *const Value) -> Value {
+    unr(str_concat_parts(t(th), sl(argv, argc)))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_str_to_sym(_th: *mut ThreadHead, s: Value) -> Value {
+    intern_bytes(&rstr(s).s)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_float_new(_th: *mut ThreadHead, f: f64) -> Value {
+    float_new(f)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_int_from_str(th: *mut ThreadHead, ptr: *const u8, len: usize, radix: u64) -> Value {
+    let s = String::from_utf8_lossy(sl8(ptr, len)).into_owned();
+    match parse_int(&s, radix as u32) {
+        Some(n) => int_from_big(n),
+        None => {
+            t(th).arg_error(format!("invalid integer literal: {}", s));
+            Value::UNDEF
+        }
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_array_new(_th: *mut ThreadHead, argc: usize, argv: *const Value) -> Value {
+    ary_from_slice(sl(argv, argc))
+}
+pub fn splat(th: &mut Thread, v: Value) -> R {
+    if is_array(v) {
+        return Ok(ary_new(ary(v).clone()));
+    }
+    if v.is_nil() {
+        return Ok(ary_new(vec![]));
+    }
+    match call_opt(th, v, sym::TO_A, &[])? {
+        Some(a) if is_array(a) => Ok(ary_new(ary(a).clone())),
+        Some(a) if a.is_nil() => Ok(ary_new(vec![v])),
+        Some(_) => {
+            let c = class_name(obj_class(v));
+            Err(th.type_error(format!("can't convert {} to Array ({}#to_a gives ...)", c, c)))
+        }
+        None => Ok(ary_new(vec![v])),
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_splat(th: *mut ThreadHead, v: Value) -> Value {
+    unr(splat(t(th), v))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_array_push(_th: *mut ThreadHead, a: Value, v: Value) -> Value {
+    ary_push(a, v);
+    a
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_array_concat(th: *mut ThreadHead, a: Value, o: Value) -> Value {
+    let o = if is_array(o) { o } else { match splat(t(th), o) { Ok(x) => x, Err(_) => return Value::UNDEF } };
+    let items = ary(o).clone();
+    for x in items {
+        ary_push(a, x);
+    }
+    a
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_hash_new(th: *mut ThreadHead, argc: usize, argv: *const Value) -> Value {
+    let th = t(th);
+    let a = sl(argv, argc);
+    let h = hash_with_capacity(argc / 2);
+    for kv in a.chunks(2) {
+        if kv.len() == 2 && hash_set(th, h, kv[0], kv[1]).is_err() {
+            return Value::UNDEF;
+        }
+    }
+    h
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_hash_merge(th: *mut ThreadHead, h: Value, o: Value) -> Value {
+    let th = t(th);
+    if o.is_nil() {
+        return h;
+    }
+    let o = match check_hash(th, o) {
+        Ok(Some(x)) => x,
+        Ok(None) => {
+            raise_conv(th, o, "Hash");
+            return Value::UNDEF;
+        }
+        Err(_) => return Value::UNDEF,
+    };
+    for (k, v) in hash_pairs(o) {
+        if hash_set(th, h, k, v).is_err() {
+            return Value::UNDEF;
+        }
+    }
+    h
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_range_new(th: *mut ThreadHead, lo: Value, hi: Value, excl: u64) -> Value {
+    let th = t(th);
+    if !(lo.is_nil() || hi.is_nil() || lo.is_fixnum() && hi.is_fixnum()) {
+        match call(th, lo, sym::CMP, &[hi]) {
+            Ok(r) if r.is_nil() => {
+                th.arg_error("bad value for range");
+                return Value::UNDEF;
+            }
+            Ok(_) => {}
+            Err(_) => return Value::UNDEF,
+        }
+    }
+    range_new(lo, hi, excl != 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_regexp_new(th: *mut ThreadHead, src: Value, opts: u64) -> Value {
+    let th = t(th);
+    let c = vm().c.regexp;
+    unr(call(th, c, sym::NEW, &[src, Value::fixnum(opts as i64)]))
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_block_proc(_th: *mut ThreadHead, fr: *mut Frame) -> Value {
+    frame_block(fr)
+}
+
+// ---- exceptions ----------------------------------------------------------------------
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_raise(th: *mut ThreadHead, exc: Value) -> Value {
+    raise_value(t(th), exc);
+    Value::UNDEF
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_exc_take(th: *mut ThreadHead) -> Value {
+    let th = t(th);
+    let p = th.head.pending;
+    if is_internal(p, INT_THROW) || p.is_nil() {
+        return Value::UNDEF;
+    }
+    th.head.pending = Value::NIL;
+    th.errinfo = p;
+    if trace_on(trace_ev::RESCUE) {
+        let fr = th.head.frame;
+        if trace_fire(th, trace_ev::RESCUE, fr, p).is_err() {
+            return Value::UNDEF;
+        }
+    }
+    p
+}
+pub fn exc_match(th: &mut Thread, exc: Value, m: Value) -> R<bool> {
+    if is_array(m) {
+        for x in ary(m).clone() {
+            if exc_match(th, exc, x)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if !is_class_or_module(m) {
+        return Err(th.type_error("class or module required for rescue clause"));
+    }
+    if let Some(me) = find_method(class_of(m), sym::EQQ) {
+        if rme(me).kind == MeKind::Builtin && rme(me).owner == vm().c.module {
+            return Ok(is_a(exc, m));
+        }
+    }
+    Ok(call(th, m, sym::EQQ, &[exc])?.truthy())
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_exc_match(th: *mut ThreadHead, exc: Value, m: Value) -> Value {
+    match exc_match(t(th), exc, m) {
+        Ok(b) => Value::from_bool(b),
+        Err(_) => Value::UNDEF,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_errinfo_set(th: *mut ThreadHead, e: Value) -> Value {
+    t(th).errinfo = e;
+    Value::NIL
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_throw(th: *mut ThreadHead, fr: *mut Frame, kind: u64, val: Value) -> Value {
+    do_throw(t(th), fr, kind, val);
+    Value::UNDEF
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_catch(th: *mut ThreadHead, fr: *mut Frame, kind: u64) -> Value {
+    do_catch(t(th), fr, kind).unwrap_or(Value::UNDEF)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_pending_save(th: *mut ThreadHead) -> Value {
+    let th = t(th);
+    let p = std::mem::replace(&mut th.head.pending, Value::NIL);
+    // an ensure body running during exception propagation sees it as $!
+    if !p.is_nil() && !p.is_undef() && is_exception(p) {
+        th.errinfo = p;
+    }
+    p
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_pending_restore(th: *mut ThreadHead, saved: Value) -> Value {
+    let th = t(th);
+    if saved.is_nil() || saved.is_undef() {
+        return Value::NIL;
+    }
+    th.head.pending = saved;
+    Value::UNDEF
+}
+
+// ---- defined? -------------------------------------------------------------------------
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_defined(th: *mut ThreadHead, fr: *mut Frame, kind: u64, a: Value, b: Value) -> Value {
+    let th = t(th);
+    let self_ = if fr.is_null() { vm().main_obj } else { (*fr).self_ };
+    let r: Option<&str> = match kind {
+        DEFINED_IVAR => ivar_defined(self_, a).then_some("instance-variable"),
+        DEFINED_GVAR => gvar_defined(a).then_some("global-variable"),
+        DEFINED_CVAR => cvar_lookup(cvar_base(fr), a).is_some().then_some("class variable"),
+        DEFINED_CONST => {
+            let cref = const_cref(fr);
+            let mut c = cref;
+            let mut found = false;
+            while c.truthy() {
+                let k = rcref(c).klass;
+                let pending = autoload_pending(k, a);
+                if !rcref(c).eval_block && (const_get_own(k, a).is_some() || pending) {
+                    found = true;
+                    break;
+                }
+                c = rcref(c).parent;
+            }
+            (found || const_defined_anywhere(rcref(cref).klass, a)).then_some("constant")
+        }
+        DEFINED_CONST_FROM => {
+            let a = if a.is_undef() || a.is_nil() { vm().c.object } else { a };
+            (is_class_or_module(a) && const_defined_scoped(a, b)).then_some("constant")
+        }
+        DEFINED_METHOD => {
+            let ok = match find_method(class_of(a), b) {
+                Some(m) => rme(m).visi == Visi::Public || rme(m).visi == Visi::Protected && is_a(self_, real_class(rme(m).owner)),
+                None => match call_opt(th, a, sym::RESPOND_TO_MISSING, &[b, Value::FALSE]) {
+                    Ok(Some(v)) => v.truthy(),
+                    _ => {
+                        th.clear_pending();
+                        false
+                    }
+                },
+            };
+            ok.then_some("method")
+        }
+        // codegen passes (self, name); receiver-less calls see private methods
+        DEFINED_FUNC => find_method(class_of(self_), if b.is_nil() || b.is_undef() { a } else { b }).is_some().then_some("method"),
+        DEFINED_YIELD => frame_block(fr).truthy().then_some("yield"),
+        DEFINED_ZSUPER => {
+            let me = frame_me(fr);
+            (is_internal(me, INT_ME) && find_method_after(class_of(self_), rme(me).owner, rme(me).orig_name).is_some()).then_some("super")
+        }
+        _ => None,
+    };
+    match r {
+        Some(s) => freeze(str_from(s)),
+        None => Value::NIL,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_redef_flags(_th: *mut ThreadHead) -> *const u32 {
+    &vm().redef
+}
+
+// ---- operator slow paths ------------------------------------------------------------------
+#[inline]
+fn op_call(th: &mut Thread, a: Value, name: Value, args: &[Value]) -> Value {
+    unr(dispatch(th, a, name, args, Value::NIL, 0, std::ptr::null_mut()))
+}
+fn arith(th: *mut ThreadHead, a: Value, b: Value, op: IntOp, name: Value) -> Value {
+    let th = t(th);
+    let red = vm().redef;
+    if red & REDEF_INT_ARITH == 0 && is_integer(a) && is_integer(b) {
+        return unr(int_binop(th, op, a, b));
+    }
+    if red & REDEF_FLOAT_ARITH == 0 && is_float(a) && (is_float(b) || is_integer(b)) {
+        return float_new(float_binop(op, float_val(a), num_to_f64(b).unwrap()));
+    }
+    if red & REDEF_INT_ARITH == 0 && is_integer(a) && is_float(b) {
+        return float_new(float_binop(op, int_to_f64(a), float_val(b)));
+    }
+    op_call(th, a, name, &[b])
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_add(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    arith(th, a, b, IntOp::Add, sym::PLUS)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_sub(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    arith(th, a, b, IntOp::Sub, sym::MINUS)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_mul(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    arith(th, a, b, IntOp::Mul, sym::MUL)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_div(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    arith(th, a, b, IntOp::Div, sym::DIV)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_mod(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    arith(th, a, b, IntOp::Mod, sym::MOD)
+}
+fn cmp_op(th: *mut ThreadHead, a: Value, b: Value, name: Value, f: fn(std::cmp::Ordering) -> bool) -> Value {
+    let th = t(th);
+    let red = vm().redef;
+    if red & REDEF_INT_CMP == 0 && is_integer(a) && is_integer(b) {
+        return Value::from_bool(f(int_cmp(a, b)));
+    }
+    if red & REDEF_FLOAT_CMP == 0 && (is_float(a) && (is_float(b) || is_integer(b)) || red & REDEF_INT_CMP == 0 && is_integer(a) && is_float(b)) {
+        let (x, y) = (num_to_f64(a).unwrap(), num_to_f64(b).unwrap());
+        return match x.partial_cmp(&y) {
+            Some(o) => Value::from_bool(f(o)),
+            None => Value::FALSE,
+        };
+    }
+    op_call(th, a, name, &[b])
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_lt(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    cmp_op(th, a, b, sym::LT, |o| o.is_lt())
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_le(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    cmp_op(th, a, b, sym::LE, |o| o.is_le())
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_gt(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    cmp_op(th, a, b, sym::GT, |o| o.is_gt())
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_ge(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    cmp_op(th, a, b, sym::GE, |o| o.is_ge())
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_eq(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    let red = vm().redef;
+    if red & REDEF_INT_CMP == 0 && a.is_fixnum() && b.is_fixnum() {
+        return Value::from_bool(a == b);
+    }
+    if red & REDEF_FLOAT_CMP == 0 && is_float(a) && is_float(b) {
+        return Value::from_bool(float_val(a) == float_val(b));
+    }
+    op_call(t(th), a, sym::EQ, &[b])
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_neq(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    let red = vm().redef;
+    if red & REDEF_INT_CMP == 0 && a.is_fixnum() && b.is_fixnum() {
+        return Value::from_bool(a != b);
+    }
+    op_call(t(th), a, sym::NEQ, &[b])
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_not(th: *mut ThreadHead, a: Value) -> Value {
+    if vm().redef & REDEF_NOT == 0 && (!a.is_heap() || find_method(class_of(a), sym::NOT).is_some_and(|m| rme(m).owner == vm().c.basic_object)) {
+        return Value::from_bool(!a.truthy());
+    }
+    op_call(t(th), a, sym::NOT, &[])
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_aref(th: *mut ThreadHead, a: Value, i: Value) -> Value {
+    let red = vm().redef;
+    if red & REDEF_ARRAY_INDEX == 0 && is_array(a) && i.is_fixnum() && class_of(a) == vm().c.array {
+        let v = ary(a);
+        let mut k = i.as_fixnum();
+        if k < 0 {
+            k += v.len() as i64;
+        }
+        return if k >= 0 && (k as usize) < v.len() { v[k as usize] } else { Value::NIL };
+    }
+    if red & REDEF_HASH_INDEX == 0 && is_hash(a) && class_of(a) == vm().c.hash {
+        return unr(hash_aref(t(th), a, i));
+    }
+    op_call(t(th), a, sym::AREF, &[i])
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_aset(th: *mut ThreadHead, a: Value, i: Value, v: Value) -> Value {
+    let red = vm().redef;
+    if red & REDEF_ARRAY_INDEX == 0 && is_array(a) && i.is_fixnum() && !is_frozen(a) && class_of(a) == vm().c.array {
+        let x = ary(a);
+        let k = i.as_fixnum();
+        if k >= 0 && (k as usize) < x.len() {
+            x[k as usize] = v;
+            wb(a, v);
+            return v;
+        }
+    }
+    if red & REDEF_HASH_INDEX == 0 && is_hash(a) && class_of(a) == vm().c.hash {
+        return match hash_set(t(th), a, i, v) {
+            Ok(()) => v,
+            Err(_) => Value::UNDEF,
+        };
+    }
+    let r = op_call(t(th), a, sym::ASET, &[i, v]);
+    if r.is_undef() { r } else { v }
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_op_lshift(th: *mut ThreadHead, a: Value, b: Value) -> Value {
+    if vm().redef & REDEF_ARRAY_INDEX == 0 && is_array(a) && !is_frozen(a) && class_of(a) == vm().c.array {
+        ary_push(a, b);
+        return a;
+    }
+    op_call(t(th), a, sym::LSHIFT, &[b])
+}
+
+/// `jd_rt_core_classes` (jdruby-abi rtfns.rs): table of core classes, filled
+/// on first call (after boot). Classes are never freed or moved.
+/// Not `#[no_mangle]` yet: the driver (crates/jdruby/src/aot.rs) still
+/// exports the same symbol for AOT links; once that copy is deleted, add
+/// `#[no_mangle]` here (and on `jd_rt_const_serial`).
+pub extern "C" fn jd_rt_core_classes(_th: *mut u8) -> *const u64 {
+    use std::sync::OnceLock;
+    static T: OnceLock<[u64; jdruby_abi::CORE_CLASS_COUNT]> = OnceLock::new();
+    T.get_or_init(|| {
+        let c = &vm().c;
+        [c.integer.0, c.float.0, c.nil.0, c.true_.0, c.false_.0, c.symbol.0, c.array.0, c.hash.0, c.string.0]
+    })
+    .as_ptr()
+}
+/// `jd_rt_const_serial` (jdruby-abi rtfns.rs): the VM lives at a fixed
+/// address after boot.
+pub extern "C" fn jd_rt_const_serial(_th: *mut u8) -> *const u64 {
+    &vm().const_serial as *const u64
+}
+
+// ---- symbol table for the JIT ------------------------------------------------------------
+macro_rules! syms {
+    ($($f:ident),* $(,)?) => {
+        /// (name, address) of every runtime entry point.
+        pub fn rt_symbols() -> Vec<(&'static str, usize)> {
+            vec![$((stringify!($f), $f as *const () as usize)),*]
+        }
+    };
+}
+syms! {
+    jd_rt_intern, jd_rt_send, jd_rt_super, jd_rt_yield, jd_rt_make_proc, jd_rt_bind_args, jd_rt_arity_error,
+    jd_rt_poll, jd_rt_env_new, jd_rt_ivar_get, jd_rt_ivar_set, jd_rt_gvar_get, jd_rt_gvar_set, jd_rt_cvar_get,
+    jd_rt_cvar_set, jd_rt_const_get, jd_rt_const_get_from, jd_rt_const_get_top, jd_rt_const_set,
+    jd_rt_special_get, jd_rt_special_set, jd_rt_def_method, jd_rt_def_smethod, jd_rt_def_class,
+    jd_rt_def_module, jd_rt_singleton_class, jd_rt_exec_body, jd_rt_alias, jd_rt_gvar_alias, jd_rt_undef,
+    jd_rt_str_new, jd_rt_str_concat, jd_rt_str_to_sym, jd_rt_float_new, jd_rt_int_from_str, jd_rt_array_new,
+    jd_rt_splat, jd_rt_array_push, jd_rt_array_concat, jd_rt_hash_new, jd_rt_hash_merge, jd_rt_range_new,
+    jd_rt_regexp_new, jd_rt_block_proc, jd_rt_raise, jd_rt_exc_take, jd_rt_exc_match, jd_rt_errinfo_set,
+    jd_rt_throw, jd_rt_catch, jd_rt_pending_save, jd_rt_pending_restore, jd_rt_defined, jd_rt_redef_flags,
+    jd_rt_op_add, jd_rt_op_sub, jd_rt_op_mul, jd_rt_op_div, jd_rt_op_mod, jd_rt_op_lt, jd_rt_op_le,
+    jd_rt_op_gt, jd_rt_op_ge, jd_rt_op_eq, jd_rt_op_neq, jd_rt_op_aref, jd_rt_op_aset, jd_rt_op_lshift,
+    jd_rt_op_not, jd_rt_not_implemented, jd_rt_write_barrier, jd_rt_write_barrier_slot, jd_rt_obj_new_c, jd_rt_method_serial,
+    jd_rt_core_classes, jd_rt_const_serial,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_not_implemented(th: *mut ThreadHead, ptr: *const u8, len: usize) -> Value {
+    let m = String::from_utf8_lossy(sl8(ptr, len)).into_owned();
+    t(th).raise(vm().c.not_implemented_error, m);
+    Value::UNDEF
+}
+
+/// Runs a loaded file's compiled top-level function (self = main, data = top
+/// cref). For the `require`/`load` loader hook.
+pub fn run_loaded(th: &mut Thread, entry: JdFn, _meta: *const FuncMeta) -> R {
+    let r = in_compiled(th, |th| unsafe { entry(th.head_ptr(), vm().main_obj, 0, std::ptr::null(), Value::NIL, vm().top_cref) });
+    chk(r)
+}
+
+// ---- running a program ------------------------------------------------------------------
+/// Exit status for a pending top-level object (reports uncaught exceptions).
+pub fn handle_toplevel(th: &mut Thread) -> i32 {
+    let p = th.clear_pending();
+    if is_internal(p, INT_THROW) {
+        let t = rthrow(p);
+        let msg = if t.kind == THROW_CATCH {
+            let s = inspect_str(th, t.tag).unwrap_or_default();
+            format!("uncaught throw {}", s)
+        } else if t.kind == THROW_BREAK {
+            "break from proc-closure".to_string()
+        } else if t.kind == THROW_RETURN {
+            "unexpected return".to_string()
+        } else {
+            "unexpected break".to_string()
+        };
+        let cls = if t.kind == THROW_CATCH { vm().c.uncaught_throw_error } else { vm().c.local_jump_error };
+        let e = exc_new(cls, &msg);
+        raise_value(th, e);
+        th.clear_pending();
+        report_exception(th, e);
+        return 1;
+    }
+    if is_exception(p) {
+        if is_a(p, vm().c.system_exit) {
+            let s = ivar_get(p, sym::IV_STATUS);
+            return if s.is_fixnum() { s.as_fixnum() as i32 } else { 0 };
+        }
+        report_exception(th, p);
+        return 1;
+    }
+    1
+}
+/// Runs `at_exit` handlers (last registered first).
+pub fn run_at_exit(th: &mut Thread, mut status: i32) -> i32 {
+    while let Some(p) = vm().at_exit.pop() {
+        if call_proc(th, p, &[], Value::NIL).is_err() {
+            status = handle_toplevel(th);
+        }
+    }
+    status
+}
+pub fn shutdown(th: &mut Thread) {
+    let hooks = vm().shutdown_hooks.clone();
+    for h in hooks {
+        h(th);
+    }
+    if std::env::var_os("JDRUBY_MEM_STATS").is_some() {
+        eprintln!("{}", jdruby_gc::mem_report());
+    }
+    if std::env::var_os("JDRUBY_GC_STATS").is_some() {
+        let s = jdruby_gc::stats();
+        eprintln!(
+            "JDGC: young={} young_slices={} full={} pause_total={:.1}ms max={:.2}ms alloc_objs={} alloc_mb={:.1} freed={} finalized={} live_mb={:.1} heap_mb={:.1} large_mb={:.1} ext_mb={:.1} blocks={} released_blocks={} peak_heap_mb={:.1} growth={}",
+            s.young_collections,
+            s.young_slices,
+            s.full_collections,
+            s.total_pause_ns as f64 / 1e6,
+            s.max_pause_ns as f64 / 1e6,
+            s.allocated_objects,
+            s.allocated_bytes as f64 / 1048576.0,
+            s.freed_objects,
+            s.finalized_objects,
+            s.live_bytes as f64 / 1048576.0,
+            s.heap_bytes as f64 / 1048576.0,
+            s.large_bytes as f64 / 1048576.0,
+            s.external_bytes as f64 / 1048576.0,
+            s.blocks,
+            s.released_blocks,
+            s.peak_heap_bytes as f64 / 1048576.0,
+            s.growth_pct
+        );
+        print_gc_histogram(&s);
+        eprintln!("{}", jdruby_gc::census());
+    }
+}
+
+/// Pause histogram per kind, phase times, mutator utilisation and allocation
+/// throughput (JDRUBY_GC_STATS=1).
+fn print_gc_histogram(s: &jdruby_gc::Stats) {
+    let log = jdruby_gc::pause_log();
+    let wall = vm_start().elapsed().as_secs_f64();
+    let line = |name: &str, mut v: Vec<u64>| {
+        if v.is_empty() {
+            return;
+        }
+        v.sort_unstable();
+        let q = |p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)] as f64 / 1e6;
+        let tot: u64 = v.iter().sum();
+        eprintln!(
+            "JDGC pauses {name:<6} n={:<6} p50={:.3}ms p99={:.3}ms max={:.3}ms total={:.1}ms",
+            v.len(),
+            q(0.5),
+            q(0.99),
+            *v.last().unwrap() as f64 / 1e6,
+            tot as f64 / 1e6
+        );
+    };
+    line("all", log.iter().map(|p| p.1).collect());
+    for (k, name) in jdruby_gc::PAUSE_NAMES.iter().enumerate() {
+        line(name, log.iter().filter(|p| p.0 as usize == k).map(|p| p.1).collect());
+    }
+    let phases: Vec<String> =
+        jdruby_gc::PHASE_NAMES.iter().zip(s.phase_ns.iter()).map(|(n, ns)| format!("{n}={:.1}", *ns as f64 / 1e6)).collect();
+    eprintln!("JDGC phases_ms {}", phases.join(" "));
+    let pause = s.total_pause_ns as f64 / 1e9;
+    eprintln!(
+        "JDGC wall={:.3}s mutator_util={:.1}% mutator_gc_ms={:.1} alloc_rate={:.0}MB/s verified={}",
+        wall,
+        if wall > 0.0 { 100.0 * (1.0 - pause / wall) } else { 100.0 },
+        // GC work on the mutator's clock: pauses + lazy sweeping in its slow paths
+        (s.total_pause_ns + s.phase_ns[jdruby_gc::PH_LAZY_SWEEP]) as f64 / 1e6,
+        if wall > 0.0 { s.allocated_bytes as f64 / 1048576.0 / wall } else { 0.0 },
+        s.verified
+    );
+}
+
+pub(crate) fn vm_start() -> std::time::Instant {
+    static T: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *T.get_or_init(std::time::Instant::now)
+}
+/// Runs the top-level function (`self` = main, `data` = top cref), reports an
+/// uncaught exception in CRuby format, runs `at_exit`, flushes, and returns
+/// the process exit status.
+pub fn run_main(entry: JdFn, _meta: *const FuncMeta) -> i32 {
+    let th = main_thread();
+    let r = in_compiled(th, |th| unsafe { entry(th.head_ptr(), vm().main_obj, 0, std::ptr::null(), Value::NIL, vm().top_cref) });
+    let mut status = 0;
+    if r.is_undef() {
+        status = handle_toplevel(th);
+    }
+    status = run_at_exit(th, status);
+    shutdown(th);
+    status
+}
+
+/// `require`-style loading through the CLI loader: resolves `name` against
+/// `$LOAD_PATH`, skips already-loaded features, returns true if loaded now.
+static GEMS_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GEMS_BOOTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--disable-gems` (CLI): RubyGems is never booted implicitly.
+pub fn set_gems_disabled(off: bool) {
+    GEMS_DISABLED.store(off, std::sync::atomic::Ordering::Relaxed);
+}
+/// Boots RubyGems (`require "rubygems"`) unless disabled, already loaded or booting.
+/// Returns true if it was booted by this call. For the CLI: call it before the main
+/// script when GEM_HOME/GEM_PATH/BUNDLE_GEMFILE is set or for gem/bundle/-S.
+pub fn rubygems_boot(th: &mut Thread) -> R<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if GEMS_DISABLED.load(Relaxed) || GEMS_BOOTING.load(Relaxed) || const_get_own(vm().c.object, intern("Gem")).is_some() {
+        return Ok(false);
+    }
+    if resolve_feature("rubygems").is_none() {
+        return Ok(false);
+    }
+    GEMS_BOOTING.store(true, Relaxed);
+    let r = require(th, "rubygems");
+    GEMS_BOOTING.store(false, Relaxed);
+    r?;
+    Ok(true)
+}
+pub fn require(th: &mut Thread, name: &str) -> R<bool> {
+    if let Some(f) = vm().builtin_features.get(name.trim_end_matches(".rb")).copied() {
+        let key = format!("{}.rb", name.trim_end_matches(".rb"));
+        if feature_loaded(&key) {
+            return Ok(false);
+        }
+        add_feature(&key);
+        f(th)?;
+        return Ok(true);
+    }
+    // tilde expansion (CRuby expands `~/x` before searching and storing)
+    let expanded;
+    let name = match (name.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(h)) => {
+            expanded = format!("{}/{}", h.trim_end_matches('/'), rest);
+            expanded.as_str()
+        }
+        _ => name,
+    };
+    // already provided under this exact feature name, or found through a $LOAD_PATH
+    // entry (CRuby rb_feature_p: a later $LOAD_PATH change does not load it again)
+    if feature_provided_by_name(name) {
+        // provided by a load another thread is still running: wait for it (it may
+        // fail and un-provide the feature)
+        if !wait_feature_lock(th, name)? || feature_provided_by_name(name) {
+            circular_warn(th, name)?;
+            return Ok(false);
+        }
+    }
+    let path = match resolve_feature(name) {
+        Some(p) => p,
+        None => {
+            // a non-extensioned or C-extension feature recorded as given
+            if [name.to_string(), format!("{name}.so"), format!("{name}.rb")].iter().any(|n| feature_loaded(n)) {
+                return Ok(false);
+            }
+            // lazy RubyGems (main's decision 23020): a require that finds no file boots
+            // RubyGems once and retries through its Kernel#require (gem activation)
+            if rubygems_boot(th)? {
+                return Ok(call(th, vm().main_obj, intern("require"), &[str_from(name)])?.truthy());
+            }
+            let e = exc_new(vm().c.load_error, &format!("cannot load such file -- {}", name));
+            ivar_set_raw(e, intern("@path"), str_from(name));
+            return Err(raise_value(th, e));
+        }
+    };
+    wait_feature_lock(th, &path)?;
+    circular_warn(th, &path)?;
+    if feature_loaded(&path) {
+        return Ok(false);
+    }
+    load_feature(th, &path)?;
+    Ok(true)
+}
+/// CRuby's verbose-mode warning for requiring a feature this thread is loading.
+fn circular_warn(th: &mut Thread, path: &str) -> R<()> {
+    if feature_loading(path) && gvar_raw("$VERBOSE").truthy() {
+        let site = backtrace(th, 0).first().map(|l| l.split(":in ").next().unwrap_or(l).to_string());
+        let pre = site.map(|s| format!("{}: ", s)).unwrap_or_default();
+        let msg = format!("{pre}warning: loading in progress, circular require considered harmful - {path}\n");
+        call(th, vm().c.warning, intern("warn"), &[str_from(msg)])?;
+    }
+    Ok(())
+}
+/// `name` (as passed to require) is already in $LOADED_FEATURES: literally (with its
+/// extension, or as `name.rb`), expanded against the cwd for `./` `../` names, or as
+/// `<dir>/<name>[.rb|.so]` for a current `$LOAD_PATH` entry `dir`.
+fn feature_provided_by_name(name: &str) -> bool {
+    use std::path::Path;
+    let f = feature_list();
+    let feats: Vec<Vec<u8>> = ary(f).iter().filter(|x| is_string(**x)).map(|&x| rstr(x).s.to_vec()).collect();
+    if feats.is_empty() {
+        return false;
+    }
+    let has = |p: &str| feats.iter().any(|x| x.as_slice() == p.as_bytes());
+    let has_ext = [".rb", ".so", ".bundle"].iter().any(|e| name.ends_with(e));
+    if has(name) && has_ext || has(&format!("{name}.rb")) {
+        return true;
+    }
+    let exts: &[&str] = if has_ext { &[""] } else { &[".rb", ".so"] };
+    if Path::new(name).is_absolute() {
+        return false;
+    }
+    if name.starts_with("./") || name.starts_with("../") {
+        if let Ok(cwd) = std::env::current_dir() {
+            for e in exts {
+                let p = cwd.join(format!("{name}{e}"));
+                if has(&canon(&p)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // only features ending in /name.ext can match: their directories are compared with
+    // the $LOAD_PATH entries (raw and canonical) - no syscalls in the common case
+    let tails: Vec<String> = exts.iter().map(|e| format!("/{name}{e}")).collect();
+    let dirs: Vec<&[u8]> = feats
+        .iter()
+        .filter_map(|x| tails.iter().find(|t| x.ends_with(t.as_bytes())).map(|t| &x[..x.len() - t.len()]))
+        .collect();
+    if dirs.is_empty() {
+        return false;
+    }
+    let lp = gvar_raw("$LOAD_PATH");
+    if !is_array(lp) {
+        return false;
+    }
+    for d in ary(lp).iter().filter(|d| is_string(**d)).map(|&d| str_lossy(d)) {
+        let raw = d.trim_end_matches('/');
+        if dirs.iter().any(|x| *x == raw.as_bytes()) {
+            return true;
+        }
+        let c = canon(Path::new(&d));
+        if dirs.iter().any(|x| *x == c.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+pub fn load_file(th: &mut Thread, path: &str) -> R<()> {
+    match vm().loader {
+        Some(l) => l(th, path).map(|_| ()),
+        None => Err(th.raise(vm().c.load_error, format!("cannot load such file -- {} (no loader installed)", path))),
+    }
+}
+// Features being required right now (CRuby's loading table).
+// Entries are (path, requiring thread).
+static LOADING: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+/// `p` (a resolved path) is in $LOADED_FEATURES or being required right now.
+pub fn feature_provided(p: &str) -> bool {
+    feature_loading(p) || feature_loaded(p)
+}
+pub fn feature_loading(p: &str) -> bool {
+    LOADING.lock().unwrap().iter().any(|x| x.0 == p)
+}
+/// `p` is being required by a thread other than the current one.
+fn feature_loading_elsewhere(p: &str) -> bool {
+    let me = crate::sched::sched_current().0;
+    LOADING.lock().unwrap().iter().any(|x| x.0 == p && x.1 != me)
+}
+/// CRuby's per-feature require lock: a thread requiring a feature another thread is
+/// loading right now blocks until that load finishes. Returns true if it waited.
+fn wait_feature_lock(th: &mut Thread, path: &str) -> R<bool> {
+    if !feature_loading_elsewhere(path) {
+        return Ok(false);
+    }
+    crate::sched::sched_wait(th, &mut || !feature_loading_elsewhere(path), None)?;
+    Ok(true)
+}
+/// Provides `path` and loads it; a failed load un-provides it again (CRuby).
+fn load_feature(th: &mut Thread, path: &str) -> R<()> {
+    add_feature(path);
+    LOADING.lock().unwrap().push((path.to_string(), crate::sched::sched_current().0));
+    let r = load_file(th, path);
+    {
+        let mut l = LOADING.lock().unwrap();
+        if let Some(i) = l.iter().rposition(|x| x.0 == path) {
+            l.remove(i);
+        }
+    }
+    if r.is_err() {
+        let f = feature_list();
+        let keep: Vec<Value> = ary(f).iter().copied().filter(|&x| !(is_string(x) && rstr(x).s == path.as_bytes())).collect();
+        ary_replace(f, keep);
+    }
+    r
+}
+fn feature_list() -> Value {
+    let f = gvar_raw("$LOADED_FEATURES");
+    if is_array(f) {
+        f
+    } else {
+        let a = ary_new(vec![]);
+        gvar_define("$LOADED_FEATURES", a, None, None);
+        gvar_alias(intern("$\""), intern("$LOADED_FEATURES"));
+        a
+    }
+}
+fn feature_loaded(p: &str) -> bool {
+    ary(feature_list()).iter().any(|&x| is_string(x) && rstr(x).s == p.as_bytes())
+}
+fn add_feature(p: &str) {
+    ary_push(feature_list(), str_from(p));
+}
+pub fn resolve_feature(name: &str) -> Option<String> {
+    use std::path::Path;
+    // explicit extension, else CRuby order (rb_find_file_ext): extensions
+    // outer, $LOAD_PATH dirs inner, so name.rb anywhere beats an earlier name.so
+    let exts: &[&str] = if [".rb", ".so", ".bundle"].iter().any(|e| name.ends_with(e)) { &[""] } else { &[".rb", ".so"] };
+    let found = |dir: Option<&Path>, e: &str| -> Option<String> {
+        let f = format!("{name}{e}");
+        let p = match dir {
+            Some(d) => d.join(&f),
+            None => Path::new(&f).to_path_buf(),
+        };
+        p.exists().then(|| canon(&p))
+    };
+    if Path::new(name).is_absolute() || name.starts_with("./") || name.starts_with("../") {
+        return exts.iter().find_map(|e| found(None, e));
+    }
+    let lp = gvar_raw("$LOAD_PATH");
+    if is_array(lp) {
+        let dirs: Vec<String> = ary(lp).iter().filter(|d| is_string(**d)).map(|&d| str_lossy(d)).collect();
+        for e in exts {
+            for d in dirs.iter() {
+                if let Some(f) = found(Some(Path::new(d)), e) {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    None
+}
+/// `Kernel#load` lookup (CRuby rb_find_file): the name exactly as given (no extension added),
+/// relative names searched in `$LOAD_PATH` (e.g. `load "active_record/railties/databases.rake"`).
+pub fn resolve_load_path(name: &str) -> Option<String> {
+    use std::path::Path;
+    let p = Path::new(name);
+    if p.is_absolute() || name.starts_with("./") || name.starts_with("../") || name.starts_with('~') {
+        return None;
+    }
+    let lp = gvar_raw("$LOAD_PATH");
+    if is_array(lp) {
+        for d in ary(lp).iter().filter(|d| is_string(**d)).map(|&d| str_lossy(d)) {
+            let f = Path::new(&d).join(name);
+            if f.is_file() {
+                return Some(canon(&f));
+            }
+        }
+    }
+    None
+}
+pub fn canon(p: &std::path::Path) -> String {
+    std::fs::canonicalize(p).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string_lossy().into_owned())
+}
+/// `require_relative`: relative to the file of the calling frame.
+pub fn require_relative(th: &mut Thread, name: &str) -> R<bool> {
+    let (file, _) = current_location(th);
+    let base = std::path::Path::new(&file).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let full = base.join(name);
+    let s = full.to_string_lossy().into_owned();
+    let s = if s.ends_with(".rb") { s } else { format!("{}.rb", s) };
+    if !std::path::Path::new(&s).exists() {
+        // CRuby reports the lexically expanded path (File.expand_path) and sets #path
+        let fs = full.to_string_lossy().into_owned();
+        let mut parts: Vec<&str> = Vec::new();
+        for c in fs.split('/') {
+            match c {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                c => parts.push(c),
+            }
+        }
+        let shown = if fs.starts_with('/') { format!("/{}", parts.join("/")) } else { canon(&full) };
+        let e = exc_new(vm().c.load_error, &format!("cannot load such file -- {}", shown));
+        ivar_set_raw(e, intern("@path"), str_from(&shown));
+        return Err(raise_value(th, e));
+    }
+    let p = canon(std::path::Path::new(&s));
+    wait_feature_lock(th, &p)?;
+    circular_warn(th, &p)?;
+    if feature_loaded(&p) {
+        return Ok(false);
+    }
+    load_feature(th, &p)?;
+    Ok(true)
+}
+
+// ---- trace hooks (TracePoint / set_trace_func) -------------------------------------
+//
+// `TRACE_MASK` is the union of the events of every enabled TracePoint; 0 (the
+// state of every program that never enables one) makes each fire site a
+// single relaxed load and branch. The Ruby side (lib/jdruby/tracepoint.rb)
+// installs one dispatcher proc with `__jd_trace_set(mask, proc)`; events call
+// it as `dispatcher.(event, path, lineno, method_id, defined_class, self,
+// value)`. No event fires while a hook runs on the same OS thread.
+pub mod trace_ev {
+    pub const LINE: u32 = 1;
+    pub const CLASS: u32 = 2;
+    pub const END: u32 = 4;
+    pub const CALL: u32 = 8;
+    pub const RETURN: u32 = 16;
+    pub const C_CALL: u32 = 32;
+    pub const C_RETURN: u32 = 64;
+    pub const RAISE: u32 = 128;
+    pub const B_CALL: u32 = 256;
+    pub const B_RETURN: u32 = 512;
+    pub const THREAD_BEGIN: u32 = 1024;
+    pub const THREAD_END: u32 = 2048;
+    pub const RESCUE: u32 = 4096;
+    pub const SCRIPT_COMPILED: u32 = 8192;
+    pub const NAMES: [&str; 14] = [
+        "line", "class", "end", "call", "return", "c_call", "c_return", "raise", "b_call", "b_return", "thread_begin",
+        "thread_end", "rescue", "script_compiled",
+    ];
+}
+pub static TRACE_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Index in `vm().roots` of the dispatcher proc (usize::MAX = none yet).
+static TRACE_ROOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+thread_local! {
+    static TRACE_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TRACE_FR: std::cell::Cell<*mut Frame> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+#[inline(always)]
+pub fn trace_on(ev: u32) -> bool {
+    TRACE_MASK.load(std::sync::atomic::Ordering::Relaxed) & ev != 0
+}
+/// Installs the dispatcher and the event mask (mask 0 = tracing off).
+pub fn trace_set(mask: u32, dispatcher: Value) {
+    use std::sync::atomic::Ordering::*;
+    let i = TRACE_ROOT.load(Relaxed);
+    if i == usize::MAX {
+        vm().roots.push(dispatcher);
+        TRACE_ROOT.store(vm().roots.len() - 1, Relaxed);
+    } else {
+        vm().roots[i] = dispatcher;
+    }
+    let old = TRACE_MASK.swap(mask, SeqCst);
+    if (old == 0) != (mask == 0) {
+        if let Some(h) = TRACE_HOOK.get() {
+            h(mask != 0);
+        }
+    }
+}
+/// Called when tracing switches on (true) or off: the interpreter sends
+/// calls of compiled methods back to itself while tracing (set by the CLI).
+pub static TRACE_HOOK: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+/// Sets the "inside a hook" flag of this thread (`TracePoint.allow_reentry`); returns the old one.
+pub fn trace_set_in(on: bool) -> bool {
+    TRACE_IN.with(|c| c.replace(on))
+}
+/// Frame of the event being delivered (for `TracePoint#binding`).
+pub fn trace_frame() -> *mut Frame {
+    TRACE_FR.with(|c| c.get())
+}
+/// Method entry of the method `fr` runs in (builtin, method or block home).
+fn trace_me(fr: *mut Frame) -> Value {
+    if fr.is_null() {
+        return Value::NIL;
+    }
+    let fr = unsafe { &*fr };
+    if is_internal(fr.data, INT_ME) {
+        return fr.data;
+    }
+    if !fr.meta.is_null() && matches!(unsafe { (*fr.meta).kind }, FuncKind::Block | FuncKind::Lambda) && is_proc(fr.data) {
+        let me = rproc(fr.data).home_me;
+        if is_internal(me, INT_ME) {
+            return me;
+        }
+    }
+    Value::NIL
+}
+/// Delivers event `ev` for frame `fr` with `value` (return value, raised
+/// exception, class or nil). Err when the hook raised.
+pub fn trace_fire(th: &mut Thread, ev: u32, fr: *mut Frame, value: Value) -> R<()> {
+    if !trace_on(ev) || TRACE_IN.with(|c| c.get()) {
+        return Ok(());
+    }
+    let i = TRACE_ROOT.load(std::sync::atomic::Ordering::Relaxed);
+    if i == usize::MAX {
+        return Ok(());
+    }
+    let disp = vm().roots[i];
+    let (file, line) = current_location(th);
+    let me = trace_me(fr);
+    let (mid, klass) = if is_internal(me, INT_ME) { (rme(me).name, rme(me).owner) } else { (Value::NIL, Value::NIL) };
+    let self_ = if fr.is_null() { vm().main_obj } else { unsafe { (*fr).self_ } };
+    let name = intern(trace_ev::NAMES[ev.trailing_zeros() as usize]);
+    let saved = th.head.pending;
+    let errinfo = th.errinfo;
+    th.head.pending = Value::NIL;
+    TRACE_IN.with(|c| c.set(true));
+    let pfr = TRACE_FR.with(|c| c.replace(fr));
+    let _g = root_scope();
+    // definition line of the running code (TracePoint#enable(target:))
+    let code_line = if fr.is_null() || unsafe { (*fr).meta.is_null() } { Value::NIL } else { Value::fixnum(unsafe { (*(*fr).meta).line } as i64) };
+    let args = [name, str_from(file), Value::fixnum(line as i64), mid, klass, self_, value, code_line];
+    root(args[1]);
+    let r = call_proc(th, disp, &args, Value::NIL);
+    TRACE_FR.with(|c| c.set(pfr));
+    TRACE_IN.with(|c| c.set(false));
+    th.errinfo = errinfo;
+    match r {
+        Ok(_) => {
+            th.head.pending = saved;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+/// Fire site for compiled/interpreted code: UNDEF when the hook raised.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_trace(th: *mut ThreadHead, ev: u32, fr: *mut Frame, value: Value) -> Value {
+    match trace_fire(t(th), ev, fr, value) {
+        Ok(()) => Value::NIL,
+        Err(_) => Value::UNDEF,
+    }
+}
+/// Coverage (lib/coverage.rb) is measuring: the loader reports each newly compiled
+/// file through `script_loaded`. False = zero cost for the loader beyond this load.
+pub static COVERAGE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Script-loaded hook (for Coverage): called by the loader after compiling the file
+/// `path` (require/load, not eval) with its executable lines
+/// (`jdruby_lower::executable_lines`). Calls `Coverage.__loaded(path, lines)`.
+pub fn script_loaded(th: &mut Thread, path: &str, lines: &[u32]) {
+    if !COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(cov) = crate::class::const_get_own(vm().c.object, intern("Coverage")) else { return };
+    let _g = root_scope();
+    let p = root(str_from(path));
+    let ls = root(ary_new(lines.iter().map(|&l| Value::fixnum(l as i64)).collect()));
+    let saved = th.errinfo;
+    let _ = call(th, cov, intern("__loaded"), &[p, ls]);
+    th.errinfo = saved;
+}

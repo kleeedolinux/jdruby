@@ -1,0 +1,54 @@
+fn0 Top "<main>" line=1 nregs=25
+bb0:
+  %3 = nil
+  %2 = nil
+  %1 = nil
+  %0 = nil
+  line 1
+  %4 = self
+  %5 = send %4.x() [fcall,vcall]
+  %6 = const ::Array
+  %7 = send %6.try_convert(%5)
+  br %7, bb1, bb2
+bb1:
+  %8 = %7
+  jump bb3
+bb2:
+  %8 = [%5]
+  jump bb3
+bb3:
+  %9 = 0
+  %10 = send %8.[](%9)
+  %0 = %10
+  %11 = 1
+  %12 = send %8.[](%11)
+  %13 = const ::Array
+  %14 = send %13.try_convert(%12)
+  br %14, bb4, bb5
+bb4:
+  %15 = %14
+  jump bb6
+bb5:
+  %15 = [%12]
+  jump bb6
+bb6:
+  %16 = 0
+  %17 = send %15.[](%16)
+  %1 = %17
+  %18 = 1
+  %19 = -1
+  %20 = %18..%19
+  %21 = send %15.[](%20)
+  br %21, bb7, bb8
+bb7:
+  %22 = %21
+  jump bb9
+bb8:
+  %22 = []
+  jump bb9
+bb9:
+  %2 = %22
+  %23 = 2
+  %24 = send %8.[](%23)
+  %3 = %24
+  ret %5

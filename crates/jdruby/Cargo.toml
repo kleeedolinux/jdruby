@@ -1,0 +1,30 @@
+[package]
+name = "jdruby"
+description = "The jdruby command"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The library is also built as a static library: ahead-of-time executables
+# link their object file against it (`jdruby build`).
+[lib]
+name = "jdruby_aot"
+path = "src/aot.rs"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "jdruby"
+path = "src/main.rs"
+
+[dependencies]
+jdruby-abi.workspace = true
+jdruby-ir.workspace = true
+jdruby-lower.workspace = true
+jdruby-opt.workspace = true
+jdruby-codegen.workspace = true
+jdruby-runtime.workspace = true
+jdruby-core.workspace = true
+jdruby-native.workspace = true
+jdruby-capi.workspace = true
+jdruby-interp = { path = "../jdruby-interp" }
+mimalloc = { version = "0.1", default-features = false }

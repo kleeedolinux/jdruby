@@ -1,0 +1,10 @@
+[package]
+name = "jdruby-lower"
+description = "Lowering from the Prism AST to JDRuby IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jdruby-ir.workspace = true
+jdruby-syntax.workspace = true

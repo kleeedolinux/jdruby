@@ -1,0 +1,13 @@
+:list
+["m", "c"]
+ok 1.0
+ok 3
+Native::PolicyError: native access to 'z' denied: 'z' is not in the native allow list (m,c)
+Native::PolicyError: native access to 'self' denied: 'self' is not in the native allow list (m,c)
+Native::PolicyError: native access to 'compile' denied: 'compile' is not in the native allow list (m,c)
+Native::PolicyError: native access to 'z' denied: 'z' is not in the native allow list (m,c)
+Native::PolicyError: native access to 'c' denied: 'c' is not in the native allow list (m)
+ok 4.0
+Native::PolicyError: native access to 'z' denied: 'z' is not in the native allow list (m)
+Native::PolicyError: native access to 'm' denied: native access is disabled (--native=deny)
+{mode: :deny, allow: [], granted: ["m", "c", "m"]}

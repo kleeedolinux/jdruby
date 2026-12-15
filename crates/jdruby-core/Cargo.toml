@@ -1,0 +1,37 @@
+[package]
+name = "jdruby-core"
+description = "Core classes and standard library builtins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jdruby-abi.workspace = true
+jdruby-gc.workspace = true
+jdruby-runtime.workspace = true
+libc = "0.2"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+ripemd = "0.1"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh", "std"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh", "std"] }
+ed25519-dalek = "2"
+aes = "0.8"
+chacha20 = "0.9"
+poly1305 = "0.8"
+scrypt = { version = "0.11", default-features = false }
+rsa = { version = "0.10", default-features = false, features = ["std", "getrandom", "hazmat", "pkcs1v15"] }
+crypto-common = { version = "0.2", features = ["getrandom"] }
+subtle = "2"
+zeroize = "1"
+sha3 = "0.10"
+yaml-rust2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+onig = { version = "6", default-features = false }
+onig_sys = "69"
+encoding_rs = "0.8"

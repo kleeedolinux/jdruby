@@ -1,0 +1,169 @@
+# JDRuby — Julia's Dream Ruby
+
+A new implementation of the Ruby language, written in Rust. It targets Ruby 4.0,
+runs real gems and C extensions, compiles hot code to native code, and has its
+own low-pause garbage collector (JDGC).
+
+> **Status: early, not released.** It boots Rails and passes most of the core
+> language spec, but it is not finished. The numbers below say where it is
+> ahead and where it is behind. Site: [jdruby-lang.org](https://jdruby-lang.org).
+
+## What makes it different
+
+- **CRuby's value representation.** Integers, `nil`, symbols and object
+  pointers have the same bit layout as in CRuby, so real C extensions (json,
+  sqlite3, nokogiri, bcrypt, msgpack, bigdecimal, date) compile against
+  JDRuby's headers in `include/` and run natively instead of being emulated.
+- **Three execution tiers.** Cold code runs in an interpreter over a register
+  IR. Warm code is compiled in microseconds by a small hand-written x86-64
+  baseline JIT. The hottest code goes through LLVM on a background thread.
+  Compiled code assumes nobody redefined `Integer#+` or reopened a class; when
+  someone does, execution drops back to the interpreter at the exact point, so
+  monkey patching stays correct.
+- **JDGC.** An Immix-style mark-region collector with bump allocation,
+  generations, and incremental marking in slices of about 0.3 ms that are
+  interleaved with the program instead of stopping it for a whole collection.
+- **Allocation removal.** Objects that provably never leave a method are
+  replaced by plain local values; objects that must exist are allocated inline
+  with a pointer bump.
+- **Direct native calls.** Calls into C libraries go through small
+  LLVM-generated thunks rather than a generic FFI layer.
+- **Rust all the way down.** A Cargo workspace of small crates; cryptography
+  (OpenSSL API: RSA, EC, Ed25519, X.509, TLS client and server) is pure Rust.
+
+## Where it stands
+
+Measured on 2026-12-15 on one shared 32-vCPU x86-64 Linux machine. These are
+our own benchmarks (`bench/`), run with `tools/bench.py --runs 5`: wall time of
+the whole process including start-up, best of five, output checked against
+CRuby. They are not a promise about your application.
+
+| Benchmark | JDRuby | CRuby 4.0.9 + YJIT | Ratio | Peak memory (JDRuby / CRuby) |
+|---|---|---|---|---|
+| mandelbrot | 0.132 s | 2.157 s | 0.06x | 85 / 14 MB |
+| loop_int | 0.121 s | 1.740 s | 0.07x | 77 / 14 MB |
+| loop_float | 0.124 s | 1.378 s | 0.09x | 77 / 14 MB |
+| fannkuch | 1.045 s | 5.126 s | 0.21x | 100 / 15 MB |
+| alloc | 0.309 s | 1.390 s | 0.22x | 90 / 15 MB |
+| block_yield | 0.218 s | 0.810 s | 0.27x | 80 / 15 MB |
+| method_call | 0.217 s | 0.634 s | 0.34x | 82 / 15 MB |
+| nbody | 0.850 s | 1.696 s | 0.50x | 99 / 15 MB |
+| ivar | 0.439 s | 0.748 s | 0.59x | 87 / 15 MB |
+| spectral_norm | 0.636 s | 0.970 s | 0.66x | 88 / 15 MB |
+| array_ops | 0.548 s | 0.824 s | 0.66x | 140 / 85 MB |
+| hash_ops | 0.837 s | 1.213 s | 0.73x | 154 / 87 MB |
+| binary_trees | 0.447 s | 0.566 s | 0.79x | 149 / 26 MB |
+| fib | 0.053 s | 0.062 s | 0.85x | 80 / 15 MB |
+| string_build | 0.247 s | 0.255 s | 0.97x | 168 / 64 MB |
+
+What the table also shows: **memory use is higher than CRuby's**, by a wide
+margin on small programs. Part of that is the LLVM library being loaded for
+the first hot method (a process that never compiles stays near 18 MB); the
+rest is GC heap sizing, which is being worked on.
+
+Other measurements, same day:
+
+- **GC pauses:** p99 around 0.33 ms on our latency benchmark with 0.5, 2 and
+  4 GB of live heap. Individual pauses above 0.5 ms still occur on some
+  programs.
+- **Compatibility:** about 96.6% of the core `ruby/spec` set we track
+  (17,753 of 18,374 examples) and 75.8% of the wider set that includes the
+  standard library. `tests/lang` (184 differential tests against CRuby)
+  passes in every tier.
+- **Rails 8.1:** `rails new`, `bundle install`, generators, `bin/rails test`
+  and a server answering requests work end to end. Rails' own test suites
+  still have several hundred failures, a large share of them from tools
+  missing on the test machine; the breakdown is in `tests/gems-status.md`.
+- **Not done yet:** a Windows or macOS build, aarch64 JIT, a release, an
+  installer. See "Roadmap".
+
+## Layout
+
+```
+crates/
+  jdruby-abi       values, object layout, frames, the contract with compiled code
+  jdruby-gc        JDGC, the garbage collector
+  jdruby-syntax    front end (Prism)
+  jdruby-ir        HIR, the register-based intermediate representation
+  jdruby-lower     AST to HIR
+  jdruby-opt       inlining, scalar replacement, type-specialised loops
+  jdruby-interp    tier 0 interpreter, tiering policy, baseline translator
+  jdruby-baseline  x86-64 assembler for the baseline JIT
+  jdruby-codegen   LLVM back end
+  jdruby-runtime   object model, dispatch, classes, exceptions, fibers, threads
+  jdruby-core      core classes and the Rust parts of the standard library
+  jdruby-native    native calls (Fiddle/FFI-compatible API)
+  jdruby-capi      the Ruby C API for extensions
+  jdruby           the `jdruby` command line and ahead-of-time driver
+include/           C headers for extensions
+lib/               Ruby parts of the standard library and JDRuby-specific code
+tests/             differential tests, gem and Rails tests, status files
+bench/             benchmarks and GC measurements
+docs/adr/          architecture decision records
+brand/             logo, colours, typography
+```
+
+## Building
+
+Linux x86-64 is the only platform built and tested so far.
+
+Requirements: Rust 1.85 or newer, LLVM 18 (development files and the shared
+library), a C compiler for building C extensions.
+
+```sh
+export LLVM_SYS_181_PREFIX=/usr/lib/llvm-18
+cargo build --release
+./target/release/jdruby -e 'puts "hello from #{RUBY_ENGINE} #{RUBY_VERSION}"'
+```
+
+The standard library files that JDRuby does not ship itself are read from a
+CRuby 4.0 `lib` directory; point `JDRUBY_LIB` at it together with this
+repository's `lib/` (see `lib/README.md` for the load path).
+
+Running tests needs a reference CRuby 4.0 to compare against:
+
+```sh
+python3 tools/conform.py --impl target/release/jdruby --ref /path/to/ruby
+python3 tools/bench.py --impl jd=target/release/jdruby
+```
+
+`tests/README.md` describes the test and benchmark tools.
+
+Useful switches:
+
+| Variable | Effect |
+|---|---|
+| `JDRUBY_TIER=0` / `1` / `2` | interpreter only / tiered (default) / compile eagerly |
+| `JDRUBY_BASELINE=0` | turn the baseline JIT off |
+| `JDRUBY_GC_STATS=1` | print collector statistics and pause percentiles at exit |
+| `JDRUBY_MEM_STATS=1` | print a memory breakdown at exit |
+| `JDRUBY_GC_STRESS=1`, `JDRUBY_GC_VERIFY=1`, `JDRUBY_GC_CHECK=1` | collector stress and self-checking modes |
+
+## Roadmap
+
+- Ahead-of-time compilation to a single self-contained executable
+  (`jdruby build`), in the spirit of Rust and Go binaries. A driver exists;
+  making the result independent of an installed JDRuby and of LLVM is in
+  progress.
+- Lower memory use: heap sizing, promotion policy, a smaller object header.
+- Concurrent marking in JDGC.
+- The rest of `ruby/spec` and of the Rails test suites.
+- Optional static typing syntax that leaves ordinary Ruby untouched.
+- A faster parser of our own.
+- A Cargo-like project and package manager on top of RubyGems.
+
+## Security
+
+JDRuby's OpenSSL-compatible library is stricter than OpenSSL in a few places
+on purpose; the list is in `lib/README.md` under "Security differences from
+CRuby/OpenSSL". Please report security problems privately to the maintainers
+rather than in a public issue.
+
+## Name and affiliation
+
+JDRuby stands for "Julia's Dream Ruby". It is an independent project and is
+not affiliated with or endorsed by the Ruby core team.
+
+## License
+
+MIT, as declared in `Cargo.toml`.

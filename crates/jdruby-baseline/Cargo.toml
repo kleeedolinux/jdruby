@@ -1,0 +1,8 @@
+[package]
+name = "jdruby-baseline"
+description = "Baseline JIT support: a small x86-64 assembler and W^X code memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

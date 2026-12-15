@@ -1,0 +1,36 @@
+fn0 Top "<main>" line=1 nregs=17
+bb0:
+  line 1
+  %0 = self
+  %1 = send %0.a() [fcall,vcall]
+  %3 = isnil %1
+  br %3, bb1, bb2
+bb1:
+  %2 = nil
+  jump bb3
+bb2:
+  %4 = 1
+  %5 = send %1.b(%4)
+  %2 = %5
+  jump bb3
+bb3:
+  line 2
+  %6 = self
+  %7 = send %6.h() [fcall,vcall]
+  %8 = :k
+  %10 = send %7.[](%8)
+  %9 = %10
+  br %10, bb5, bb4
+bb4:
+  %11 = 2
+  %12 = send %7.[]=(%8, %11) [assign]
+  %9 = %11
+  jump bb5
+bb5:
+  line 3
+  %14 = ivar :@x
+  %15 = 1
+  %16 = send %14.+(%15)
+  ivar :@x = %16
+  %13 = %16
+  ret %13
