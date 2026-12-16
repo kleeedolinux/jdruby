@@ -859,8 +859,11 @@ pub fn init() {
         def(stc, n, ar, f);
     }
     def_s(stc, "wait", -1, |th, _, a, _| p_wait(th, a, false).map(|_| last_status()));
-    for (n, v) in [("WNOHANG", 1), ("WUNTRACED", 2), ("PRIO_PROCESS", 0), ("PRIO_PGRP", 1), ("PRIO_USER", 2), ("RLIMIT_CPU", 0), ("RLIMIT_FSIZE", 1), ("RLIMIT_DATA", 2), ("RLIMIT_STACK", 3), ("RLIMIT_CORE", 4), ("RLIMIT_RSS", 5), ("RLIMIT_NPROC", 6), ("RLIMIT_NOFILE", 7), ("RLIMIT_MEMLOCK", 8), ("RLIMIT_AS", 9)] {
+    for (n, v) in [("WNOHANG", 1), ("WUNTRACED", 2), ("PRIO_PROCESS", 0), ("PRIO_PGRP", 1), ("PRIO_USER", 2)] {
         const_set(p, intern(n), fix(v));
+    }
+    for (n, v) in RLIMITS {
+        const_set(p, intern(&format!("RLIMIT_{}", n)), fix(*v));
     }
     const_set(p, intern("RLIM_INFINITY"), int_from_i128(u64::MAX as i128));
     const_set(p, intern("RLIM_SAVED_MAX"), int_from_i128(u64::MAX as i128));
@@ -898,8 +901,8 @@ pub fn init() {
         ("_fork", 0, p_raw_fork),
         ("times", 0, |th, _, _, _| { let mut t = sys::tms { utime: 0, stime: 0, cutime: 0, cstime: 0 }; unsafe { sys::times(&mut t) }; let hz = unsafe { sys::sysconf(2) }.max(1) as f64; let tms = const_get_own(vm().c.process, intern("Tms")).unwrap(); call(th, tms, sym::NEW, &[float_new(t.utime as f64 / hz), float_new(t.stime as f64 / hz), float_new(t.cutime as f64 / hz), float_new(t.cstime as f64 / hz)]) }),
         ("last_status", 0, |_, _, _, _| Ok(last_status())),
-        ("getrlimit", 1, |_, _, _, _| { let inf = int_from_i128(u64::MAX as i128); Ok(ary_new(vec![inf, inf])) }),
-        ("setrlimit", -1, |_, _, _, _| Ok(Value::NIL)),
+        ("getrlimit", 1, p_getrlimit),
+        ("setrlimit", -1, p_setrlimit),
         ("argv0", 0, |_, _, _, _| Ok(gvar_raw("$0"))),
         ("setproctitle", 1, |_, _, a, _| Ok(a[0])),
         ("warmup", 0, |_, _, _, _| Ok(Value::TRUE)),
@@ -1041,4 +1044,71 @@ fn self_signal_here(th: &mut Thread, sig: i32) -> R<bool> {
         call(th, sc, sym::NEW, &[str_from(format!("SIG{}", name))])?
     };
     Err(raise_value(th, e))
+}
+
+/// Linux resource numbers (sys/resource.h).
+const RLIMITS: &[(&str, i64)] = &[
+    ("CPU", 0), ("FSIZE", 1), ("DATA", 2), ("STACK", 3), ("CORE", 4), ("RSS", 5), ("NPROC", 6), ("NOFILE", 7),
+    ("MEMLOCK", 8), ("AS", 9), ("LOCKS", 10), ("SIGPENDING", 11), ("MSGQUEUE", 12), ("NICE", 13), ("RTPRIO", 14), ("RTTIME", 15),
+];
+/// process.c rlimit_resource_type: Integer (#to_int), or a Symbol / String (#to_str) naming it.
+fn rlimit_resource(th: &mut Thread, v: Value) -> R<i32> {
+    let name = if is_symbol(v) {
+        Some(sym_str(v).to_string())
+    } else if is_string(v) {
+        Some(str_lossy(v))
+    } else if !is_integer(v) {
+        // rb_check_string_type: a #to_str that gives nil falls back to #to_int
+        match call_opt(th, v, intern("to_str"), &[])? {
+            Some(s) if is_string(s) => Some(str_lossy(s)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match name {
+        Some(n) => match RLIMITS.iter().find(|(k, _)| *k == n) {
+            Some((_, r)) => Ok(*r as i32),
+            None => Err(th.arg_error(format!("invalid resource name: {}", n))),
+        },
+        None => Ok(expect_int(th, v)? as i32),
+    }
+}
+/// process.c rlimit_resource_value: Integer, or INFINITY / SAVED_MAX / SAVED_CUR by name.
+fn rlimit_value(th: &mut Thread, v: Value) -> R<u64> {
+    let name = if is_symbol(v) { Some(sym_str(v).to_string()) } else if is_string(v) { Some(str_lossy(v)) } else if !is_integer(v) && respond_to(v, intern("to_str"), true) { let s = expect_str(th, v)?; Some(str_lossy(s)) } else { None };
+    if let Some(n) = name {
+        return match n.as_str() {
+            "INFINITY" | "SAVED_MAX" | "SAVED_CUR" => Ok(u64::MAX),
+            _ => Err(th.arg_error(format!("invalid resource value: {}", n))),
+        };
+    }
+    let i = expect_integer(th, v)?;
+    if is_bignum(i) {
+        let b = big_of(i);
+        return u64::try_from(b).map_err(|_| th.raise(vm().c.range_error, "bignum out of range of unsigned long"));
+    }
+    Ok(i.as_fixnum() as u64)
+}
+fn rlim_v(x: u64) -> Value {
+    if x <= i64::MAX as u64 { fix(x as i64) } else { int_from_i128(x as i128) }
+}
+fn p_getrlimit(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    let r = rlimit_resource(th, a[0])?;
+    let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(r as _, &mut l) } < 0 {
+        return Err(crate::exception::raise_errno_at(th, sys::errno(), "", ""));
+    }
+    Ok(ary_new(vec![rlim_v(l.rlim_cur as u64), rlim_v(l.rlim_max as u64)]))
+}
+fn p_setrlimit(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    check_args(th, a, 2, 3)?;
+    let r = rlimit_resource(th, a[0])?;
+    let cur = rlimit_value(th, a[1])?;
+    let max = if a.len() > 2 { rlimit_value(th, a[2])? } else { cur };
+    let l = libc::rlimit { rlim_cur: cur as _, rlim_max: max as _ };
+    if unsafe { libc::setrlimit(r as _, &l) } < 0 {
+        return Err(crate::exception::raise_errno_at(th, sys::errno(), "", ""));
+    }
+    Ok(Value::NIL)
 }

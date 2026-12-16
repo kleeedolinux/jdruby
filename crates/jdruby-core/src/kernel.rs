@@ -9,24 +9,38 @@ fn caller_frame(th: &Thread) -> *mut Frame {
 }
 
 // ---- output ------------------------------------------------------------------
+/// Arrays whose elements `puts` is writing (recursion guard; one VM thread).
+static mut PUTS_SEEN: Vec<u64> = Vec::new();
 fn puts_val(th: &mut Thread, v: Value, out: &mut Vec<u8>, depth: usize) -> R<()> {
     let start = out.len();
     if is_string(v) {
         out.extend_from_slice(&rstr(v).s);
     } else if is_array(v) {
-        if depth > 64 || crate::array::in_inspect(v) {
+        // CRuby io_puts_ary runs under rb_exec_recursive: an Array already being
+        // written prints "[...]" (compat7: core/io/puts_spec recursive array)
+        let seen = unsafe { &mut *(&raw mut PUTS_SEEN) };
+        if depth > 2_000 || seen.contains(&v.bits()) || crate::array::in_inspect(v) {
             out.extend_from_slice(b"[...]\n");
             return Ok(());
         }
+        seen.push(v.bits());
         let n = ary(v).len();
+        let mut r = Ok(());
         for i in 0..n {
             let x = match ary(v).get(i) {
                 Some(x) => *x,
                 None => break,
             };
-            puts_val(th, x, out, depth + 1)?;
+            r = puts_val(th, x, out, depth + 1);
+            if r.is_err() {
+                break;
+            }
         }
-        return Ok(());
+        let seen = unsafe { &mut *(&raw mut PUTS_SEEN) };
+        if let Some(p) = seen.iter().rposition(|&b| b == v.bits()) {
+            seen.remove(p);
+        }
+        return r;
     } else if let Some(a) = if v.is_heap() && !is_string(v) { check_ary(th, v)? } else { None } {
         return puts_val(th, a, out, depth);
     } else {
@@ -49,6 +63,13 @@ pub fn puts_bytes(th: &mut Thread, a: &[Value]) -> R<Vec<u8>> {
     Ok(out)
 }
 fn k_puts(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    // CRuby rb_f_puts forwards to $stdout.puts: a redefined puts (mocks, wrappers) sees it
+    let so = gvar_raw("$stdout");
+    let pm = intern("puts");
+    let mine = find_method(class_of(so), pm);
+    if mine.is_some() && mine != find_method(vm().c.io, pm) {
+        return call(th, so, pm, a);
+    }
     let out = puts_bytes(th, a)?;
     write_out(th, &out)?;
     Ok(Value::NIL)
@@ -517,7 +538,13 @@ fn k_loop(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
         return enum_for(th, s, "loop", &[]);
     }
     loop {
-        if let Err(e) = call_proc(th, b, &[], Value::NIL) {
+        // a time-slice point like yield_ (call_proc has none): `loop { x += 1 }` must let
+        // other threads run and take Thread#raise/Timeout (tests/stdlib/compat6_timeout_*.rb)
+        let r = match sched_tick(th) {
+            Ok(()) => call_proc(th, b, &[], Value::NIL),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = r {
             let p = th.pending();
             if is_exception(p) && is_a(p, vm().c.stop_iteration) {
                 th.clear_pending();
@@ -867,18 +894,11 @@ fn k_sleep(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 }
 // ---- caller_locations ---------------------------------------------------------------
 /// Thread::Backtrace::Location from a "path:line:in 'label'" string.
-/// yj8: Thread::Backtrace::Location = one typed object holding its line;
-/// path/lineno/label are parsed when asked and Strings made only then
-/// (was an Object + 3-4 Strings per frame: BacktraceCleaner per SQL query).
-/// `JDRUBY_LOC_IVARS=1`: the old eager ivar object.
-pub struct Loc {
-    pub line: Box<str>,
-}
-impl Payload for Loc {
-    fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(Loc { line: self.line.clone() }))
-    }
-}
+/// yj8: Thread::Backtrace::Location = an Object whose only (hidden) ivar
+/// `__line` is its backtrace line; path/lineno/label are parsed when asked
+/// and Strings made only then (was an Object + 3-4 Strings per frame:
+/// BacktraceCleaner per SQL query). Not a typed payload: no malloc, no
+/// finalizer (gcx2 25537). `JDRUBY_LOC_IVARS=1`: the old eager ivar object.
 fn loc_class() -> Value {
     static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let c = C.load(std::sync::atomic::Ordering::Relaxed);
@@ -888,6 +908,10 @@ fn loc_class() -> Value {
     let c = const_get_own(vm().c.thread, intern("Backtrace")).and_then(|b| const_get_own(b, intern("Location"))).unwrap();
     C.store(c.0, std::sync::atomic::Ordering::Relaxed);
     c
+}
+fn sym_loc_line() -> Value {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Value(*S.get_or_init(|| intern("__line").0))
 }
 fn loc_ivars() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -928,7 +952,12 @@ pub fn loc_parts(line: &str) -> (&str, i64, &str) {
 pub fn location_new(line: &str) -> Value {
     let c = loc_class();
     if !loc_ivars() {
-        return typed_new(c, Kind::Data, Box::new(Loc { line: line.into() }));
+        let _g = root_scope();
+        let o = root(new_object(c));
+        // the line text is interned (a frozen String shared by every
+        // Location of the same frame line: backtraces repeat per request)
+        ivar_set_raw(o, sym_loc_line(), jdruby_runtime::entry::fstring(line.as_bytes(), ENC_UTF8));
+        return o;
     }
     let o = new_object(c);
     let (path, lno, label) = loc_parts(line);
@@ -940,20 +969,23 @@ pub fn location_new(line: &str) -> Value {
 }
 /// The backtrace line of a Location (None: not a Location).
 pub fn location_line(v: Value) -> Option<String> {
-    if let Some(l) = typed::<Loc>(v) {
-        return Some(l.line.to_string());
+    let l = ivar_get(v, sym_loc_line());
+    if is_string(l) {
+        return Some(str_lossy(l));
     }
     let t = ivar_get(v, intern("@to_s"));
     if is_string(t) { Some(str_lossy(t)) } else { None }
 }
 fn loc_get(s: Value, which: u8) -> Value {
-    if let Some(l) = typed::<Loc>(s) {
-        let (path, lno, label) = loc_parts(&l.line);
+    let l = ivar_get(s, sym_loc_line());
+    if is_string(l) {
+        let line = str_lossy(l);
+        let (path, lno, label) = loc_parts(&line);
         return match which {
             0 => str_from(path),
             1 => fix(lno),
             2 => if label.is_empty() { Value::NIL } else { str_from(label) },
-            _ => str_from(&*l.line),
+            _ => str_from(&line),
         };
     }
     ivar_get(s, intern(["@path", "@lineno", "@label", "@to_s"][which as usize]))
@@ -961,7 +993,7 @@ fn loc_get(s: Value, which: u8) -> Value {
 /// (start, count) of `caller(*a)` / `caller_locations(*a)` over `total` frames (CRuby
 /// ec_backtrace_range): negative level/size raise, nil size = all, a negative range
 /// end counts from the outermost frame. None: start beyond the stack (-> nil).
-fn caller_range(th: &mut Thread, a: &[Value], total: usize) -> R<Option<(usize, usize)>> {
+pub fn caller_range(th: &mut Thread, a: &[Value], total: usize) -> R<Option<(usize, usize)>> {
     if a.len() > 2 {
         return Err(raise_argc(th, a.len(), 0, 2));
     }
@@ -1060,6 +1092,16 @@ pub fn init_location() {
     def_s(vm().c.object_space, "__coverage_hook=", 1, |_, _, a, _| {
         jdruby_runtime::entry::COVERAGE_ON.store(a[0].truthy(), std::sync::atomic::Ordering::Relaxed);
         Ok(a[0])
+    });
+    // Coverage.line_stub (lib/jdruby/coverage.rb): executable lines of a file without
+    // running it (CRuby: the iseq trace points of compile_file)
+    def_s(vm().c.object_space, "__executable_lines", 1, |th, _, a, _| {
+        let path = expect_string(th, a[0])?;
+        let src = std::fs::read(&path).map_err(|e| th.raise(vm().c.runtime_error, format!("{}: {}", path, e)))?;
+        match unsafe { jdruby_runtime::entry::EXEC_LINES_HOOK }.and_then(|h| h(&src, &path)) {
+            Some(ls) => Ok(ary_new(ls.into_iter().map(|l| Value::fixnum(l as i64)).collect())),
+            None => Ok(Value::NIL),
+        }
     });
     // Encoding::Converter is pure Ruby too (lib/jdruby/encoding_converter.rb).
     if let Ok(enc) = call(main_thread(), vm().c.object, intern("const_get"), &[intern("Encoding")]) {
@@ -1171,14 +1213,17 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
     let cls = obj_class(v);
     let n = match kind_of_heap(v) {
         k if k == Kind::String as u8 => {
-            let n = str_new_class(&rstr(v).s, str_enc(v), cls);
+            // yj9: a long source is shared copy-on-write (obj.rs str_sub_shared_class)
+            let n = jdruby_runtime::obj::str_sub_shared_class(v, 0, rstr(v).s.len(), str_enc(v), cls);
             // #clone keeps a chilled String chilled (#dup does not)
             if clone.is_some() && clone != Some(Some(Value::FALSE)) {
                 jdruby_gc::fl_set(n, hdr(v).flags & (jdruby_runtime::entry::FL_CHILLED | jdruby_runtime::entry::FL_CHILLED_SYM));
             }
             n
         }
-        k if k == Kind::Array as u8 => ary_new_class(ary(v).clone(), cls),
+        // yj8: one copy, read after the allocation (it may collect);
+        // yj9: a long source is shared copy-on-write (obj.rs ary_sub_shared)
+        k if k == Kind::Array as u8 => jdruby_runtime::obj::ary_sub_shared(v, 0, ary_ref(v).len(), cls),
         k if k == Kind::Hash as u8 => {
             // sized for the copy (inline storage up to 8 entries, no buffer regrowth)
             let h = jdruby_runtime::obj::hash_with_capacity_class(rhash(v).h.entries().len(), cls);
@@ -1202,11 +1247,15 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
         }
         k if k == Kind::Class as u8 || k == Kind::Module as u8 => return crate::module::module_dup(th, v),
         k if k == Kind::Object as u8 || k == Kind::Exception as u8 => new_object_kind(cls, if k == Kind::Exception as u8 { Kind::Exception } else { Kind::Object }),
-        k => match rtyped(v).p.as_ref().and_then(|p| p.clone_payload()) {
-            Some(p) => typed_new(cls, unsafe { std::mem::transmute::<u8, Kind>(k) }, p),
+        // (yj9: inline or boxed payload)
+        k => match jdruby_runtime::obj::typed_dup(v, cls) {
+            Some(n) => n,
             None => {
                 if k == Kind::Internal as u8 || k == Kind::Env as u8 {
                     return Ok(v);
+                }
+                if typed::<crate::enumerator::ArithSeq>(v).is_some() {
+                    return Err(th.type_error(format!("allocator undefined for {}", class_name(cls))));
                 }
                 return Err(th.type_error(format!("can't dup {}", class_name(cls))));
             }
@@ -1221,9 +1270,20 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
         let sc = singleton_class_of(v).unwrap();
         let nsc = singleton_class_of(n).unwrap();
         for (k, me) in cdata(sc).mtable.clone() {
-            cdata(nsc).mtable.insert(k, me);
+            // the copy is owned by the new singleton class (CRuby rb_method_entry_clone), so
+            // `super` from it continues along the clone's ancestors (rspec DSL matchers:
+            // singleton `matches?` calls super into the included @user_method_defs)
+            let m = jdruby_runtime::class::me_dup(me);
+            rme(m).owner = nsc;
+            wb(m, nsc);
+            cdata(nsc).mtable.insert(k, m);
         }
         cdata(nsc).includes = cdata(sc).includes.clone();
+        // prepended modules and the singleton class's own ivars come along too (CRuby
+        // rb_singleton_class_clone copies the whole class: rspec DSL matchers keep their
+        // method module in `class << self; @user_method_defs; end`; compat6)
+        cdata(nsc).prepends = cdata(sc).prepends.clone();
+        ivar_copy(nsc, sc);
         for (k, c) in cdata(sc).consts.clone() {
             cdata(nsc).consts.insert(k, c);
         }
@@ -1285,7 +1345,17 @@ fn k_clone(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
         return Ok(s);
     }
-    let n = obj_copy(th, s, Some(fr))?;
+    // a chilled String: copy it unchilled (initialize_copy must not warn), then chill the
+    // copy again below
+    let chill = if is_string(s) { hdr(s).flags & (jdruby_runtime::entry::FL_CHILLED | jdruby_runtime::entry::FL_CHILLED_SYM) } else { 0 };
+    if chill != 0 {
+        jdruby_gc::fl_clear(s, chill);
+    }
+    let n = obj_copy(th, s, Some(fr));
+    if chill != 0 {
+        jdruby_gc::fl_set(s, chill);
+    }
+    let n = n?;
     let keep = match fr {
         Some(Value::FALSE) => false,
         Some(Value::TRUE) => true,
@@ -1293,6 +1363,9 @@ fn k_clone(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     };
     if keep {
         freeze(n);
+    } else if fr.is_none() && chill != 0 && is_string(n) {
+        // clone keeps a chilled String chilled (CRuby rb_obj_clone2 copies the flag)
+        jdruby_gc::fl_set(n, chill);
     }
     Ok(n)
 }
@@ -1417,6 +1490,8 @@ fn k_singleton_class(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     if is_bignum(s) || is_float(s) {
         return Err(th.type_error("can't define singleton"));
     }
+    // a singleton class of a chilled String unchills it (CRuby chilled_string_warn)
+    crate::string::unchill(th, s)?;
     singleton_class(th, s)
 }
 fn k_is_a(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -1680,8 +1755,12 @@ fn k_singleton_methods(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R 
     // CRuby rb_obj_singleton_methods: the singleton class's ancestors while they are
     // singleton classes (a class's superclass singletons) or modules (extend)
     let mut seen: Vec<u64> = out.iter().map(|v| v.0).collect();
-    for &m in ancestors(sc).iter().skip(1) {
-        if !(cdata(m).singleton || cdata(m).is_module) {
+    let anc = ancestors(sc);
+    // modules prepended/included into the first ordinary class (Module.prepend(M) shows
+    // M before Module in a module's singleton ancestors) are not singleton methods
+    let base: Vec<Value> = anc.iter().find(|&&m| !(cdata(m).singleton || cdata(m).is_module)).map(|&c| ancestors(c).to_vec()).unwrap_or_default();
+    for &m in anc.iter().skip(1) {
+        if !(cdata(m).singleton || cdata(m).is_module) || base.contains(&m) {
             break;
         }
         let mut names: Vec<(u64, Value)> = cdata(m).mtable.iter().map(|(k, v)| (*k, *v)).collect();
@@ -1712,6 +1791,9 @@ fn k_ivar_get(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn k_ivar_set(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = check_ivar_name(th, a[0])?;
+    if !is_frozen(s) {
+        crate::string::unchill(th, s)?;
+    }
     ivar_set(th, s, n, a[1])?;
     Ok(a[1])
 }
@@ -1793,16 +1875,19 @@ fn eval_string_in(th: &mut Thread, hook: EvalFn, code: &[u8], file: &str, line: 
         }
     }
 }
-fn k_eval(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+fn k_eval(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     check_args(th, a, 1, 4)?;
     let self_ = unsafe { caller_frame(th).as_ref() }.map_or(vm().main_obj, |f| f.self_);
     let binding = arg(a, 1);
     if !binding.is_nil() && !is_kind(binding, Kind::Binding) {
         return Err(th.type_error(format!("wrong argument type {} (expected binding)", class_name(obj_class(binding)))));
     }
-    // no binding given: the caller's (its locals are readable/writable by the code)
+    // no binding given: the caller's scope (its locals are readable/writable by the code)
+    // with the RECEIVER as self (CRuby eval_string_with_cref(self, ...): Kernel.eval("self")
+    // is Kernel; compat7 core/kernel/eval_spec)
+    let given = !binding.is_nil();
     let binding = if binding.is_nil() { crate::proc_::make_binding(th, caller_frame(th))? } else { binding };
-    let self_ = match binding_payload(binding) { Some(b) => b.self_, None => self_ };
+    let self_ = if given { match binding_payload(binding) { Some(b) => b.self_, None => self_ } } else if s == vm().c.kernel { s } else { match binding_payload(binding) { Some(b) => b.self_, None => self_ } };
     eval_string(th, a[0], self_, None, binding, argo(a, 2), argo(a, 3))
 }
 /// `-n`/`-p` Kernel#chomp/chop/sub/gsub: `$_ = $_.op(*a)` on the caller's `$_`
@@ -2233,7 +2318,8 @@ pub fn init() {
         } else {
             None
         };
-        Err(raise_no_method(th, s, n, false, visi))
+        let vcall = visi.is_none() && a.len() == 1 && jdruby_runtime::call::mm_reason_vcall(s, n);
+        Err(raise_no_method(th, s, n, vcall, visi))
     });
     for h in ["singleton_method_added", "singleton_method_removed", "singleton_method_undefined"] {
         def_private(bo, h, 1, |_, _, _, _| Ok(Value::NIL));

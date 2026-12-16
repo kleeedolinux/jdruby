@@ -91,6 +91,56 @@ pub(crate) fn register_class_data(d: *mut ClassData) {
     CLASS_WEAK_ONCE.call_once(|| jdruby_gc::add_weak_callback(subclasses_weak));
     lock_class_datas().push(d as usize);
 }
+/// rt25 (`JDRUBY_MEM_STATS`): Rust-heap bytes of every live `ClassData`
+/// (box + table capacities, hashbrown layout estimate), per field group.
+pub fn class_mem_stats() -> String {
+    fn hm<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+        let c = m.capacity();
+        if c == 0 {
+            return 0;
+        }
+        let buckets = (c * 8 / 7).next_power_of_two().max(4);
+        buckets * (std::mem::size_of::<(K, V)>() + 1) + 16
+    }
+    fn hs<K, S>(m: &std::collections::HashSet<K, S>) -> usize {
+        let c = m.capacity();
+        if c == 0 {
+            return 0;
+        }
+        (c * 8 / 7).next_power_of_two().max(4) * (std::mem::size_of::<K>() + 1) + 16
+    }
+    fn vc<T>(v: &Vec<T>) -> usize {
+        v.capacity() * std::mem::size_of::<T>()
+    }
+    let all: Vec<usize> = lock_class_datas().clone();
+    let (mut n, mut sing, mut bx, mut mt, mut mc, mut co, mut anc, mut iv, mut other, mut mc_n) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for p in all {
+        let d = unsafe { &*(p as *const ClassData) };
+        n += 1;
+        sing += d.singleton as usize;
+        bx += std::mem::size_of::<ClassData>();
+        mt += hm(&d.mtable);
+        mc += hm(&d.mcache);
+        mc_n += d.mcache.len();
+        co += hm(&d.consts) + vc(&d.const_order) + hs(&d.private_consts) + hm(&d.autoload);
+        anc += vc(&d.anc) + vc(&d.includes) + vc(&d.prepends) + vc(&d.subclasses);
+        iv += hm(&d.iv_index) + vc(&d.iv_names) + hm(&d.cvars);
+        other += d.name.as_ref().map_or(0, |s| s.capacity());
+    }
+    let mb = |x: usize| x as f64 / 1048576.0;
+    format!(
+        "JDMEM classes n={n} singleton={sing} box={:.1} mtable={:.1} mcache={:.1} (entries {mc_n}) consts={:.1} anc+incl+subcl={:.1} ivtables={:.1} names={:.1} total={:.1} (ClassData {} B)",
+        mb(bx),
+        mb(mt),
+        mb(mc),
+        mb(co),
+        mb(anc),
+        mb(iv),
+        mb(other),
+        mb(bx + mt + mc + co + anc + iv + other),
+        std::mem::size_of::<ClassData>()
+    )
+}
 pub(crate) fn unregister_class_data(d: *mut ClassData) {
     let mut g = lock_class_datas();
     if let Some(i) = g.iter().rposition(|&p| p == d as usize) {
@@ -639,9 +689,11 @@ pub fn find_method(c: Value, name: Value) -> Option<Value> {
     if gmc_on() {
         let e = unsafe { &(*GMC.0.get())[gi] };
         if e[0] == c.0 && e[1] == name.0 && e[2] == serial {
+            crate::cpx::bump(crate::cpx::C::gmc_hit);
             return Some(Value(e[3]));
         }
     }
+    crate::cpx::bump(crate::cpx::C::gmc_miss);
     let r = find_method_pc(c, name, serial);
     if let Some(m) = r {
         if gmc_on() {
@@ -701,6 +753,7 @@ fn find_method_pc(c: Value, name: Value, serial: u64) -> Option<Value> {
         d.mcache.clear();
         d.mcache_serial = serial;
     } else if let Some(&m) = d.mcache.get(&name.0) {
+        crate::cpx::bump(crate::cpx::C::pc_hit);
         return if m == Value::FALSE { None } else { Some(m) };
     }
     if dstats_on() {

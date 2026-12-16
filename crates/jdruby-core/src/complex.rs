@@ -4,6 +4,7 @@ use crate::string::enc_info;
 use jdruby_runtime::*;
 use jdruby_gc::Visitor;
 
+#[derive(Clone)]
 pub struct Cpx {
     pub re: Value,
     pub im: Value,
@@ -17,8 +18,11 @@ impl Payload for Cpx {
         Some(Box::new(Cpx { re: self.re, im: self.im }))
     }
 }
+impl InlinePayload for Cpx {
+    const TAG: u8 = 3;
+}
 pub fn cpx_new(re: Value, im: Value) -> Value {
-    freeze(typed_new(vm().c.complex, Kind::Complex, Box::new(Cpx { re, im })))
+    freeze(inline_new(vm().c.complex, Kind::Complex, Cpx { re, im }))
 }
 pub fn is_complex(v: Value) -> bool {
     typed::<Cpx>(v).is_some()
@@ -43,7 +47,7 @@ fn op(th: &mut Thread, a: Value, name: &str, b: Value) -> R {
 }
 /// k_exact_zero_p: Integer 0 or Rational 0.
 fn is_zero_exact(v: Value) -> bool {
-    v == Value::fixnum(0) || typed::<crate::numeric::Rat>(v).is_some_and(|r| r.num == num_bigint::BigInt::from(0))
+    v == Value::fixnum(0) || typed::<crate::numeric::Rat>(v).is_some_and(|r| r.num() == num_bigint::BigInt::from(0))
 }
 fn check_real(th: &mut Thread, v: Value) -> R<()> {
     if is_real(th, v)? { Ok(()) } else { Err(th.type_error("not a real")) }
@@ -74,8 +78,8 @@ fn num_quo(th: &mut Thread, a: Value, b: Value) -> R {
     if is_integer(a) && is_integer(b) {
         let q = call_str(th, a, "quo", &[b])?;
         if let Some(r) = typed::<crate::numeric::Rat>(q) {
-            if r.den == num_bigint::BigInt::from(1) {
-                return Ok(int_from_big(r.num.clone()));
+            if r.den() == num_bigint::BigInt::from(1) {
+                return Ok(int_from_big(r.num()));
             }
         }
         return Ok(q);

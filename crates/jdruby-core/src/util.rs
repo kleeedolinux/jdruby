@@ -49,6 +49,19 @@ fn push_u_escape(out: &mut String, c: u32) {
 }
 /// CRuby `String#inspect`.
 pub fn str_inspect_bytes(b: &[u8], enc: u64) -> String {
+    let name = crate::string::enc_info(enc).name;
+    if let Some(w) = wide_unit(name) {
+        return str_inspect_wide(b, w);
+    }
+    if name == "UTF-16" || name == "UTF-32" {
+        // dummy (BOM-dependent) encodings: CRuby escapes every byte
+        let mut out = String::from("\"");
+        for &c in b {
+            out.push_str(&format!("\\x{:02X}", c));
+        }
+        out.push('"');
+        return out;
+    }
     let mut out = String::with_capacity(b.len() + 2);
     out.push('"');
     let mut i = 0;
@@ -91,6 +104,90 @@ pub fn str_inspect_bytes(b: &[u8], enc: u64) -> String {
             }
         }
         i += 1;
+    }
+    out.push('"');
+    out
+}
+/// (code unit bytes, big endian) of UTF-16LE/BE and UTF-32LE/BE.
+fn wide_unit(name: &str) -> Option<(usize, bool)> {
+    match name {
+        "UTF-16LE" => Some((2, false)),
+        "UTF-16BE" => Some((2, true)),
+        "UTF-32LE" => Some((4, false)),
+        "UTF-32BE" => Some((4, true)),
+        _ => None,
+    }
+}
+/// String#inspect of an ASCII-incompatible Unicode string (CRuby rb_str_inspect, result in
+/// an ASCII-compatible encoding): printable ASCII literal, other characters \uXXXX,
+/// invalid units \xNN per byte (rspec-expectations eq messages for UTF-16LE).
+fn str_inspect_wide(b: &[u8], (w, be): (usize, bool)) -> String {
+    let unit = |i: usize| -> u32 {
+        let s = &b[i..i + w];
+        if w == 2 {
+            if be { u16::from_be_bytes([s[0], s[1]]) as u32 } else { u16::from_le_bytes([s[0], s[1]]) as u32 }
+        } else if be {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        }
+    };
+    let mut chars: Vec<Result<u32, std::ops::Range<usize>>> = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if i + w > b.len() {
+            chars.push(Err(i..b.len()));
+            break;
+        }
+        let u = unit(i);
+        if w == 2 && (0xd800..0xdc00).contains(&u) {
+            if i + 4 <= b.len() {
+                let lo = unit(i + 2);
+                if (0xdc00..0xe000).contains(&lo) {
+                    chars.push(Ok(0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)));
+                    i += 4;
+                    continue;
+                }
+            }
+            chars.push(Err(i..i + 2));
+            i += 2;
+            continue;
+        }
+        if (w == 2 && (0xdc00..0xe000).contains(&u)) || (w == 4 && (u > 0x10ffff || (0xd800..0xe000).contains(&u))) {
+            chars.push(Err(i..i + w));
+        } else {
+            chars.push(Ok(u));
+        }
+        i += w;
+    }
+    let mut out = String::from("\"");
+    for (k, c) in chars.iter().enumerate() {
+        match c {
+            Err(r) => {
+                for &x in &b[r.clone()] {
+                    out.push_str(&format!("\\x{:02X}", x));
+                }
+            }
+            Ok(c) => {
+                let c = *c;
+                let next = chars.get(k + 1).and_then(|x| x.as_ref().ok().copied());
+                match c {
+                    0x22 => out.push_str("\\\""),
+                    0x5c => out.push_str("\\\\"),
+                    0x0a => out.push_str("\\n"),
+                    0x09 => out.push_str("\\t"),
+                    0x0d => out.push_str("\\r"),
+                    0x0c => out.push_str("\\f"),
+                    0x0b => out.push_str("\\v"),
+                    0x08 => out.push_str("\\b"),
+                    0x07 => out.push_str("\\a"),
+                    0x1b => out.push_str("\\e"),
+                    0x23 if matches!(next, Some(0x7b) | Some(0x24) | Some(0x40)) => out.push_str("\\#"),
+                    0x20..=0x7e => out.push(c as u8 as char),
+                    _ => push_u_escape(&mut out, c),
+                }
+            }
+        }
     }
     out.push('"');
     out

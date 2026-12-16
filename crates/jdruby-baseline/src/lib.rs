@@ -28,6 +28,11 @@ mod mem {
         fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: c_long) -> *mut c_void;
         fn close(fd: c_int) -> c_int;
         fn getpid() -> c_int;
+        fn munmap(a: *mut c_void, len: usize) -> c_int;
+    }
+    fn keep_rw() -> bool {
+        static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *T.get_or_init(|| std::env::var("JDRUBY_BASELINE_KEEP_RW").is_ok_and(|v| v == "1"))
     }
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
@@ -88,7 +93,15 @@ mod mem {
             let len = need.max(CHUNK).next_multiple_of(4096);
             let c = unsafe { new_chunk(len)? };
             g.2 += len;
-            g.0 = Some(c); // the old chunk stays mapped: its code may run
+            // the old chunk stays mapped executable (its code may run), but
+            // its writable view goes: it is never written again, and VmRSS
+            // counts the memfd pages once per mapping (rt25: Rails 13.3 MB
+            // resident for 6.4 MB of code). JDRUBY_BASELINE_KEEP_RW=1 keeps it.
+            if let Some(old) = g.0.replace(c) {
+                if !keep_rw() {
+                    unsafe { munmap(old.rw as *mut c_void, old.len) };
+                }
+            }
         }
         let c = g.0.as_mut().unwrap();
         let off = c.used;

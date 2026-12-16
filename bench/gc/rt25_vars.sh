@@ -10,6 +10,6 @@ for r in $(seq 1 "$R"); do
     i=$((i + 1)); vv="$v"; [ "$v" = - ] && vv=""
     echo "== round $r variant $i: $v"
     # shellcheck disable=SC2086
-    bash "$D/rt25_server.sh" "v$i" jd "$BD" $vv 2>&1 | grep -E "^result|^attr (warm|peak|idle)|JDGC wall|JDGC phases" | cut -c1-330
+    bash "$D/rt25_server.sh" "v$$-$i" jd "$BD" $vv 2>&1 | grep -E "^result|^attr (warm|peak|idle|gc)|JDGC wall|JDGC phases" | cut -c1-330
   done
 done

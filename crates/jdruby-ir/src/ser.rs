@@ -463,7 +463,7 @@ pub fn decode(b: &[u8]) -> Option<Program> {
     let entry: Option<FuncId> = Ser::dec(&mut r)?;
     let symbols: Vec<String> = Ser::dec(&mut r)?;
     let strings: Vec<Bytes> = Ser::dec(&mut r)?;
-    let p = Program {
+    let mut p = Program {
         file,
         funcs,
         entry,
@@ -474,28 +474,28 @@ pub fn decode(b: &[u8]) -> Option<Program> {
         lazy: Ser::dec(&mut r)?,
         def_starts: Ser::dec(&mut r)?,
     };
-    if r.p != b.len() || !ids_ok(&p) {
+    if r.p != b.len() || !ids_ok(&mut p) {
         return None;
     }
     Some(p)
 }
 
 /// Every id in `p` is in range (a corrupt entry must not index out of bounds later).
-fn ids_ok(p: &Program) -> bool {
+fn ids_ok(p: &mut Program) -> bool {
     let (nf, ns, nt) = (p.funcs.len() as u32, p.symbols.len() as u32, p.strings.len() as u32);
     let mut ok = p.entry.is_none_or(|e| e.0 < nf) && p.lazy.iter().all(|d| d.func.0 < nf) && p.annots.iter().all(|a| a.func.0 < nf);
-    for f in &p.funcs {
+    for f in p.funcs.iter_mut() {
         ok &= f.parent.is_none_or(|x| x.0 < nf) && f.params.kw.iter().all(|k| k.0 .0 < ns);
         let nb = f.blocks.len() as u32;
-        for b in &f.blocks {
+        for b in f.blocks.iter_mut() {
             ok &= b.handler.is_none_or(|h| h.0 < nb);
             match &b.term {
                 Term::Jump(t) => ok &= t.0 < nb,
                 Term::Branch { then, els, .. } | Term::BranchUndef { then, els, .. } => ok &= then.0 < nb && els.0 < nb,
                 _ => {}
             }
-            for i in &b.insts {
-                let mut i = i.clone();
+            for i in b.insts.iter_mut() {
+                // identity mapping in place (was a clone of every instruction)
                 let (mut a, mut b, mut c) = (true, true, true);
                 i.map_ids(
                     &mut |x| {

@@ -338,7 +338,7 @@ fn tracepoint_sees_promoted_method() {
     )
     .unwrap();
     let run = |tier: &str| {
-        Command::new(JD).arg("-I").arg(&dir).args(["-e", "require 'tracejit'"]).envs([("JDRUBY_TIER", tier), ("JDRUBY_TIERLOG", "1"), ("JDRUBY_JIT_CALLS", "200")]).output().unwrap()
+        Command::new(JD).arg("-I").arg(&dir).args(["-e", "require 'tracejit'"]).envs([("JDRUBY_TIER", tier), ("JDRUBY_TIERLOG", "1"), ("JDRUBY_JIT_CALLS", "200"), ("JDRUBY_JIT_SYNC", "1")]).output().unwrap()
     };
     let o = run("1");
     let r = run("0");
@@ -1072,4 +1072,21 @@ fn regexp_once_flag() {
         let o = Command::new(JD).env("JDRUBY_TIER", t).args(["-e", "r = []; 3.times { |i| r << /a#{i}/o }; p r.map(&:source), r.uniq.size; def m(x) = /x#{x}/o; p m(1), m(2)"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout), "[\"a0\", \"a0\", \"a0\"]\n1\n/x1/\n/x1/\n", "tier {t}: {}", String::from_utf8_lossy(&o.stderr));
     }
+}
+
+/// cpx2: every entry point compiled code may call (`jdruby_abi::all_fns`: the
+/// runtime table and the driver's) is a defined global symbol of the AOT
+/// runtime library, or `jdruby build` fails at link time with "undefined
+/// reference to jd_rt_*" for the first program that uses the new entry.
+#[test]
+fn aot_runtime_lib_defines_every_rt_fn() {
+    let dir = std::path::Path::new(JD).parent().unwrap();
+    let lib = [dir.join("libjdruby_aot.a"), dir.join("../libjdruby_aot.a")].into_iter().find(|p| p.exists()).expect("libjdruby_aot.a next to the jdruby executable");
+    let o = Command::new("nm").args(["-g", "--defined-only", "--format=posix"]).arg(&lib).output().expect("nm");
+    assert!(o.status.success(), "nm: {}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    let defined: std::collections::HashSet<&str> = out.lines().filter(|l| l.starts_with("jd_")).filter_map(|l| l.split_whitespace().next()).collect();
+    let missing: Vec<&str> = jdruby_abi::all_fns().map(|f| f.name).filter(|n| !defined.contains(n)).collect();
+    assert!(missing.is_empty(), "entry points missing from {}: {missing:?}", lib.display());
+    assert!(defined.len() >= jdruby_abi::all_fns().count());
 }

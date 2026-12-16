@@ -56,3 +56,22 @@ cnt("map w/o block") { [1, 2].map.with_index { |x, i| } }
 cnt("multiple assign") { a, b = 1, 2 }
 cnt("proc literal") { proc { } }
 cnt("lambda literal") { -> { } }
+class Tgt; def m(a, b = 1, k: 2) = a; def n(*) = 1; def o(a) = a; end
+class Fw
+  def initialize = @t = Tgt.new
+  def m(...) = @t.m(...)
+  def n(...) = @t.n(...)
+  def disp(meth, *args, **kw, &b) = @t.send(meth, *args, **kw, &b)
+  def m2(...) = disp(:m, ...)
+  def o(...) = @t.o(...)
+end
+FW = Fw.new
+cnt("(...) fwd 1 arg") { FW.m(1) }
+cnt("(...) fwd 1 arg + kw") { FW.m(1, k: 3) }
+cnt("(...) fwd 1 arg req-only callee") { FW.o(1) }
+cnt("(...) fwd 0 args to (*)") { FW.n }
+cnt("*args,**kw send fwd") { FW.disp(:m, 1) }
+cnt("(...) -> *args,**kw send") { FW.m2(1) }
+cnt("(...) -> *args,**kw send + blk") { FW.m2(1) { } }
+cnt("gsub block 2 hits") { "a b c".gsub(/ /) { |x| "%20" } }
+cnt("gsub block 0 hits") { "abc".gsub(/ /) { |x| "%20" } }

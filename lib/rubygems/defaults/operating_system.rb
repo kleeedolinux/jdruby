@@ -16,7 +16,24 @@ module Gem
   JDRUBY_BUNDLED_GEMS_DIR = $LOAD_PATH.map { |d| File.join(d.to_s, "gems", RbConfig::CONFIG["ruby_version"]) }
                                       .find { |g| File.directory?(File.join(g, "specifications")) }
 
+  JDRUBY_LIB_DIR = File.expand_path("../..", __dir__)
+
   class << self
+    # Activated gems go after -I/RUBYLIB entries, as in CRuby (there: before site_ruby).
+    # jdruby's $LOAD_PATH has no sitelibdir, so RubyGems' own lookup returned nil and gems
+    # were unshifted in front of -I (puma's `ruby -Ilib bin/puma` loaded lib/puma twice).
+    # They go after jdruby's own lib/ (its replacements of stdlib/bundled libraries that
+    # cannot work here, e.g. lib/power_assert.rb, must win over the bundled gem: test-unit
+    # activates power_assert-3.x, which needs RubyVM) and before the stdlib directory.
+    def load_path_insert_index
+      $LOAD_PATH.each_with_index do |path, i|
+        return i if path.instance_variable_defined?(:@gem_prelude_index)
+      end
+      own = $LOAD_PATH.index { |p| File.expand_path(p.to_s) == JDRUBY_LIB_DIR }
+      return own + 1 if own
+      $LOAD_PATH.index(RbConfig::CONFIG["sitelibdir"])
+    end
+
     alias_method :jdruby_orig_default_path, :default_path
     def default_path
       path = jdruby_orig_default_path

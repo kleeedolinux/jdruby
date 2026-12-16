@@ -48,9 +48,23 @@ impl Dumper {
         }
         self.syms.push(s);
         let b = sym_bytes(s).to_vec();
-        if b.is_ascii() {
+        // marshal.c w_symbol + w_encoding: binary symbols carry no encoding, others
+        // than UTF-8 (UTF-16, EUC-JP...) the "encoding" ivar with their name
+        let se = if b.is_ascii() { None } else { sym_enc(s) };
+        if b.is_ascii() || se == Some(ENC_BINARY) {
             self.byte(b':');
             self.bytes(&b);
+        } else if let Some(e) = se.filter(|&e| e != ENC_UTF8 && e != ENC_ASCII) {
+            self.byte(b'I');
+            self.byte(b':');
+            self.bytes(&b);
+            self.long(1);
+            self.symbol(intern("encoding"));
+            let name = crate::string::enc_info(e).name.as_bytes().to_vec();
+            // the name is an object of the stream (it takes an object-table index)
+            self.objs.push(Value::NIL);
+            self.byte(b'"');
+            self.bytes(&name);
         } else {
             self.byte(b'I');
             self.byte(b':');
@@ -265,7 +279,13 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         let s = call_str(th, v, "_dump", &[Value::fixnum(-1)])?;
         let s = expect_str(th, s)?;
         // the returned String's encoding and instance variables travel with it
-        let sivs = user_ivars(s);
+        // (all of them: Time#_dump keeps sub-microseconds in nano_num/nano_den, no @)
+        let mut sivs = ivar_list(s);
+        for k in ["nano_num", "nano_den", "offset", "zone"] {
+            if ivar_defined(s, intern(k)) {
+                sivs.push((intern(k), ivar_get(s, intern(k))));
+            }
+        }
         let n = enc_ivar(d, s) + sivs.len();
         if n > 0 {
             d.byte(b'I');
@@ -488,6 +508,17 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
             d.byte(b'F');
             return Ok(());
         }
+        // Thread::Mutex / Queue / ConditionVariable are C data in CRuby: not dumpable
+        for n in ["Mutex", "Queue", "ConditionVariable"] {
+            if let Some(k) = const_get_own(vm().c.thread, intern(n)) {
+                if is_class(k) && call_str(th, v, "is_a?", &[k])?.truthy() {
+                    // thread_sync.c: Queue/SizedQueue/ConditionVariable define marshal_dump
+                    // raising "can't dump"; Mutex has no dumper at all
+                    let msg = if n == "Mutex" { format!("no _dump_data is defined for class {}", class_name(cls)) } else { format!("can't dump {}", class_name(cls)) };
+                    return Err(th.type_error(msg));
+                }
+            }
+        }
         extended(th, d, v, true)?;
         d.byte(b'o');
         let cp = class_path(th, cls)?;
@@ -628,8 +659,9 @@ impl Loader {
     fn symbol_body(&mut self, th: &mut Thread, c: u8) -> R<Value> {
         match c {
             b':' => {
+                // no encoding ivar: a non-ASCII name is ASCII-8BIT (marshal.c r_symreal)
                 let b = self.bytes(th)?;
-                let s = intern(&String::from_utf8_lossy(&b));
+                let s = intern_bytes_enc(&b, if b.is_ascii() { ENC_UTF8 } else { ENC_BINARY });
                 self.syms.push(s);
                 Ok(s)
             }
@@ -640,12 +672,28 @@ impl Loader {
             b'I' => {
                 let c2 = self.byte(th)?;
                 let s = self.symbol_body(th, c2)?;
+                let idx = self.syms.len().saturating_sub(1);
                 let n = self.long(th)?;
+                let mut enc = None;
                 for _ in 0..n {
-                    self.symbol(th)?;
-                    self.load(th)?;
+                    let k = self.symbol(th)?;
+                    let x = self.load(th)?;
+                    match sym_bytes(k) {
+                        b"E" => enc = Some(if x.truthy() { ENC_UTF8 } else { ENC_ASCII }),
+                        b"encoding" if is_string(x) => enc = crate::string::enc_index_by_name(&str_lossy(x)),
+                        _ => {}
+                    }
                 }
-                Ok(s)
+                match enc {
+                    Some(e) if c2 == b':' => {
+                        let s2 = intern_bytes_enc(sym_bytes(s), e);
+                        if let Some(slot) = self.syms.get_mut(idx) {
+                            *slot = s2;
+                        }
+                        Ok(s2)
+                    }
+                    _ => Ok(s),
+                }
             }
             _ => Err(th.arg_error(format!("dump format error for symbol(0x{:x})", c))),
         }
@@ -656,7 +704,14 @@ impl Loader {
         self.objs.len() - 1
     }
     fn post(&mut self, th: &mut Thread, v: Value) -> R {
-        let v = if self.freeze && !is_class_or_module(v) { freeze(v) } else { v };
+        // CRuby r_leave: freeze: true dedups plain Strings (rb_str_to_interned_str)
+        let v = if self.freeze && is_string(v) && obj_class(v) == vm().c.string {
+            call_str(th, v, "-@", &[])?
+        } else if self.freeze && !is_class_or_module(v) {
+            freeze(v)
+        } else {
+            v
+        };
         if self.proc_.truthy() {
             return call_proc(th, self.proc_, &[v], Value::NIL);
         }
@@ -720,13 +775,39 @@ impl Loader {
                     let s = self.symbol_body(th, b'I');
                     return s;
                 }
+                if c2 == b'u' {
+                    // CRuby r_object: the ivars of an _dump String are set on it before
+                    // _load (Time keeps nano_num/nano_den/offset there, no @)
+                    let n = self.symbol(th)?;
+                    let k = self.path(th, sym_bytes(n))?;
+                    let b = self.bytes(th)?;
+                    let s = str_from_vec(b, ENC_BINARY);
+                    root(s);
+                    let cnt = self.long(th)?;
+                    for _ in 0..cnt {
+                        let nm = self.symbol(th)?;
+                        let x = self.load(th)?;
+                        let kb = sym_bytes(nm).to_vec();
+                        if kb == b"E" || kb == b"encoding" {
+                            let enc = if kb == b"E" { if x.truthy() { "UTF-8".to_string() } else { "US-ASCII".to_string() } } else { str_lossy(x) };
+                            call_str(th, s, "force_encoding", &[str_from(enc)])?;
+                        } else {
+                            ivar_set_raw(s, nm, x);
+                        }
+                    }
+                    let o = call_str(th, k, "_load", &[s])?;
+                    self.reg(o);
+                    return self.post(th, o);
+                }
                 let v = self.load_body_raw(th, c2, ucls)?;
                 self.set_ivars(th, v)?;
                 return self.post(th, v);
             }
             _ => self.load_body_raw(th, c, ucls)?,
         };
-        if matches!(c, b'0' | b'T' | b'F' | b'i') {
+        // a String/Regexp without the 'I' wrapper (binary encoding) and a bare _dump object
+        // leave here too (freeze:, proc; compat7: core/marshal/load_spec "# encoding: binary")
+        if matches!(c, b'0' | b'T' | b'F' | b'i' | b'"' | b'/' | b'u') {
             return self.post(th, v);
         }
         Ok(v)
@@ -812,6 +893,12 @@ impl Loader {
             b'c' | b'm' | b'M' => {
                 let n = self.bytes(th)?;
                 let k = self.path(th, &n)?;
+                // marshal.c path2class / path2module
+                let is_cls = is_class(k);
+                if (c == b'c' && !is_cls) || (c == b'm' && (is_cls || !is_class_or_module(k))) {
+                    let what = if c == b'c' { "class" } else { "module" };
+                    return Err(th.arg_error(format!("{} does not refer to {}", String::from_utf8_lossy(&n), what)));
+                }
                 self.reg(k);
                 self.post(th, k)
             }

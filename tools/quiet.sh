@@ -8,6 +8,9 @@
 # One measurement at a time: a lock makes concurrent callers wait.
 #   bash tools/quiet.sh <command...>
 set -euo pipefail
+# Re-entrant: a script already running inside the lane (JDRUBY_QUIET_LANE=1)
+# calls through directly; taking the lock again would deadlock on itself.
+if [ "${JDRUBY_QUIET_LANE:-}" = 1 ]; then exec "$@"; fi
 exec flock /tmp/jdruby-quiet.lock sudo systemd-run --quiet --scope --slice=bench.slice \
   -p AllowedCPUs=12-15,28-31 --uid="$(id -u)" --gid="$(id -g)" \
-  env PATH="$PATH" HOME="$HOME" "$@"
+  env PATH="$PATH" HOME="$HOME" JDRUBY_QUIET_LANE=1 "$@"

@@ -19,6 +19,8 @@ pub unsafe extern "C" fn rb_jd_rarray_len(a: Value) -> c_long {
 #[no_mangle]
 pub unsafe extern "C" fn rb_jd_rarray_ptr(a: Value) -> *mut Value {
     remember_obj(a);
+    // yj9: a copy-on-write Array gets its own elements first
+    ary(a).unshare();
     // C keeps the element pointer: neither the Array nor its buffer moves
     jdruby_gc::pin_permanent(a);
     if let Some(b) = ary(a).buffer() {

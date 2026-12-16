@@ -10,6 +10,7 @@ pub mod binding;
 pub mod buf;
 pub mod call;
 pub mod class;
+pub mod cpx;
 pub mod entry;
 pub mod exc;
 #[cfg(unix)]

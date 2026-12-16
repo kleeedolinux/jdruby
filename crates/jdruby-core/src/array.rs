@@ -38,6 +38,11 @@ fn get(a: Value, i: usize) -> Option<Value> {
 fn new_like(_a: Value, v: Vec<Value>) -> Value {
     ary_new(v)
 }
+/// Plain Array of elements `[start, start + n)` of `s` (yj9: copy-on-write
+/// shared with `s` when long, obj.rs ary_sub_shared).
+fn sub(s: Value, start: usize, n: usize) -> Value {
+    ary_sub_shared(s, start, n, vm().c.array)
+}
 fn a_alloc(_th: &mut Thread, c: Value) -> R {
     Ok(ary_new_class(vec![], c))
 }
@@ -88,6 +93,7 @@ fn a_init(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         let v = arg(a, 1);
         ary_replace(s, vec![v; n as usize]);
     }
+    jdruby_runtime::obj::ary_pack(s);
     Ok(s)
 }
 fn a_s_aref(_th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
@@ -130,7 +136,7 @@ fn aref_impl(th: &mut Thread, s: Value, a: &[Value]) -> R {
             return Ok(Value::NIL);
         }
         let e = (st + l).min(n as i64) as usize;
-        return Ok(new_like(s, ary(s)[st as usize..e].to_vec()));
+        return Ok(sub(s, st as usize, e - st as usize));
     }
     let i = a[0];
     if i.is_fixnum() {
@@ -138,7 +144,7 @@ fn aref_impl(th: &mut Thread, s: Value, a: &[Value]) -> R {
     }
     if is_range(i) {
         return Ok(match range_beg_len(th, i, n)? {
-            Some((b, l)) => new_like(s, ary(s)[b..b + l].to_vec()),
+            Some((b, l)) => sub(s, b, l),
             None => Value::NIL,
         });
     }
@@ -314,7 +320,7 @@ fn a_first(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     check_args(th, a, 0, 1)?;
     Ok(match take_n(th, a)? {
         None => get(s, 0).unwrap_or(Value::NIL),
-        Some(n) => ary_new(ary(s).iter().take(n).copied().collect()),
+        Some(n) => sub(s, 0, n.min(len(s))),
     })
 }
 fn a_last(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -322,7 +328,8 @@ fn a_last(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         None => ary(s).last().copied().unwrap_or(Value::NIL),
         Some(n) => {
             let v = ary(s);
-            ary_new(v[v.len().saturating_sub(n)..].to_vec())
+            let k = v.len().saturating_sub(n);
+            sub(s, k, v.len() - k)
         }
     })
 }
@@ -362,6 +369,10 @@ fn a_shift(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn a_unshift(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     modify(th, s)?;
+    // yj8: head room of the deque buffer (runtime buf.rs prepend; barriered)
+    if ary(s).prepend(a) {
+        return Ok(s);
+    }
     ary(s).splice(0..0, a.iter().copied());
     for &x in a {
         wb(s, x);
@@ -959,10 +970,60 @@ fn a_compact_bang(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     ary(s).retain(|x| !x.is_nil());
     Ok(if len(s) == n { Value::NIL } else { s })
 }
+/// rb_check_array_type with CRuby's rb_check_funcall rules: a redefined respond_to? is
+/// asked first; without a to_ary method a user method_missing is tried (NoMethodError from
+/// it = no conversion) (compat7: core/array/flatten_spec).
+fn check_ary_funcall(th: &mut Thread, x: Value) -> R<Option<Value>> {
+    let k = class_of(x);
+    let rt = intern("respond_to?");
+    let my_rt = find_method(k, rt);
+    if my_rt.is_some() && my_rt != find_method(vm().c.object, rt) && !call(th, x, rt, &[sym::TO_ARY, Value::TRUE])?.truthy() {
+        return Ok(None);
+    }
+    if find_method(k, sym::TO_ARY).is_some() {
+        return check_ary(th, x);
+    }
+    let rtm = intern("respond_to_missing?");
+    let my_rtm = find_method(k, rtm);
+    let conv = |th: &mut Thread, a: Value| -> R<Option<Value>> {
+        if is_array(a) {
+            Ok(Some(a))
+        } else if a.is_nil() {
+            Ok(None)
+        } else {
+            let c = class_name(obj_class(x));
+            Err(th.type_error(format!("can't convert {} to Array ({}#to_ary gives {})", c, c, class_name(obj_class(a)))))
+        }
+    };
+    if my_rtm.is_some() && my_rtm != find_method(vm().c.object, rtm) {
+        // respond_to_missing? decides; when true the call goes through (errors propagate)
+        if !call(th, x, rtm, &[sym::TO_ARY, Value::TRUE])?.truthy() {
+            return Ok(None);
+        }
+        let a = call(th, x, sym::TO_ARY, &[])?;
+        return conv(th, a);
+    }
+    let mm = intern("method_missing");
+    let my_mm = find_method(k, mm);
+    if my_mm.is_none() || my_mm == find_method(vm().c.basic_object, mm) {
+        return Ok(None);
+    }
+    match call(th, x, mm, &[sym::TO_ARY]) {
+        Ok(a) => conv(th, a),
+        Err(e) => {
+            let p = th.head.pending;
+            if is_exception(p) && call_str(th, p, "is_a?", &[vm().c.no_method_error])?.truthy() {
+                th.clear_pending();
+                return Ok(None);
+            }
+            Err(e)
+        }
+    }
+}
 fn flatten_into(th: &mut Thread, v: &[Value], depth: i64, out: &mut Vec<Value>, stack: &mut Vec<u64>) -> R<bool> {
     let mut changed = false;
     for &x in v {
-        let sub = if depth != 0 { if is_array(x) { Some(x) } else if x.is_heap() { check_ary(th, x)? } else { None } } else { None };
+        let sub = if depth != 0 { if is_array(x) { Some(x) } else if x.is_heap() { check_ary_funcall(th, x)? } else { None } } else { None };
         match sub {
             Some(a) => {
                 if stack.contains(&a.0) {
@@ -1028,7 +1089,15 @@ fn a_clear(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 fn a_replace(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     modify(th, s)?;
     let o = expect_ary(th, a[0])?;
-    ary_replace(s, ary(o).clone());
+    // yj8: no Rust Vec snapshot (set_slice copies once; it snapshots by
+    // itself when it must grow), nothing to do when the contents are
+    // already the same (dup: obj_copy copied them, then initialize_copy)
+    // (yj10: a COW dup shares the source's elements: same pointer, no compare)
+    let (x, y) = (ary_ref(s).as_slice(), ary_ref(o).as_slice());
+    if s == o || (x.as_ptr() == y.as_ptr() && x.len() == y.len()) || x == y {
+        return Ok(s);
+    }
+    rary(s).v.set_slice(ary_ref(o).as_slice());
     Ok(s)
 }
 fn a_fill(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
@@ -1254,14 +1323,15 @@ fn a_take(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if n < 0 {
         return Err(th.arg_error("attempt to take negative size"));
     }
-    Ok(ary_new(ary(s).iter().take(n as usize).copied().collect()))
+    Ok(sub(s, 0, (n as usize).min(len(s))))
 }
 fn a_drop(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = expect_int(th, a[0])?;
     if n < 0 {
         return Err(th.arg_error("attempt to drop negative size"));
     }
-    Ok(ary_new(ary(s).iter().skip(n as usize).copied().collect()))
+    let k = (n as usize).min(len(s));
+    Ok(sub(s, k, len(s) - k))
 }
 fn a_zip(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let mut others = Vec::new();
@@ -1560,6 +1630,23 @@ fn kb_add(sum: &mut f64, c: &mut f64, x: f64) {
     *sum = t;
 }
 fn a_sum(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    // yj11 packed strategies: one pass without per-element type dispatch
+    // (same arithmetic as the generic loop below)
+    if a.is_empty() && !b.truthy() && !ary_ref(s).is_empty() {
+        let v = ary_ref(s);
+        let p = v.packed();
+        if p & jdruby_runtime::buf::ARY_PACK_FIX != 0 {
+            let t: i128 = v.iter().map(|x| x.as_fixnum() as i128).sum();
+            return Ok(int_from_i128(t));
+        }
+        if p & jdruby_runtime::buf::ARY_PACK_FLO != 0 {
+            let (mut sum, mut c) = (0.0f64, 0.0f64);
+            for x in v.iter() {
+                kb_add(&mut sum, &mut c, x.as_flonum());
+            }
+            return Ok(float_new(sum + c));
+        }
+    }
     let mut acc = if a.is_empty() { Value::fixnum(0) } else { a[0] };
     let mut fsum: Option<(f64, f64)> = None;
     let mut i = 0;
@@ -1723,9 +1810,9 @@ pub fn init() {
         ("flatten!", -1, a_flatten_bang),
         ("uniq", 0, a_uniq),
         ("uniq!", 0, a_uniq_bang),
-        ("to_a", 0, |_, s, _, _| Ok(if class_of(s) == vm().c.array { s } else { ary_new(ary(s).clone()) })),
+        ("to_a", 0, |_, s, _, _| Ok(if class_of(s) == vm().c.array { s } else { sub(s, 0, len(s)) })),
         ("deconstruct", 0, |_, s, _, _| Ok(s)),
-        ("entries", 0, |_, s, _, _| Ok(ary_new(ary(s).clone()))),
+        ("entries", 0, |_, s, _, _| Ok(sub(s, 0, len(s)))),
         ("to_ary", 0, |_, s, _, _| Ok(s)),
         ("to_h", 0, a_to_h),
         ("clear", 0, a_clear),

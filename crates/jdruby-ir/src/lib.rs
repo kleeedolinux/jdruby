@@ -176,6 +176,15 @@ impl ProgCell {
         }
         r
     }
+    /// Replaces the symbol names, returning the old ones.
+    ///
+    /// # Safety
+    /// No reference into `symbols` may be live or created during the call,
+    /// and no `&mut Program` may exist.
+    pub unsafe fn replace_symbols(&self, symbols: Vec<String>) -> Vec<String> {
+        let p = self.0.get();
+        std::ptr::replace(std::ptr::addr_of_mut!((*p).symbols), symbols)
+    }
 }
 
 impl std::ops::Deref for ProgCell {

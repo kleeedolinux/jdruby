@@ -412,6 +412,28 @@ module OpenSSL
         [conv.(@min_version) || 0, conv.(@max_version) || 0xffff]
       end
 
+      # client certificate: like OpenSSL's auto chain, with no extra_chain_cert the issuers
+      # found in ca_file / ca_path / cert_store are sent after the certificate, up to the
+      # self-signed root (puma test_verify_fail_if_client_unknown_ca expects the server to
+      # see "self-signed certificate in certificate chain")
+      def __client_credentials
+        chain, key = __server_credentials
+        return [chain, key] unless Array(@extra_chain_cert).empty?
+        pool = []
+        pool.concat(OpenSSL::X509::Certificate.load_file(@ca_file)) if @ca_file && File.file?(@ca_file) rescue nil
+        Dir.glob(File.join(@ca_path, "*")).each { |f| pool.concat(OpenSSL::X509::Certificate.load_file(f)) rescue nil } if @ca_path
+        pool.concat(@cert_store.added_certs) if @cert_store.respond_to?(:added_certs) && !@cert_store.equal?(DEFAULT_CERT_STORE)
+        cur = @cert
+        seen = [cur.to_der]
+        while (iss = pool.find { |c| c.subject.to_der == cur.issuer.to_der && !seen.include?(c.to_der) })
+          chain << iss.to_der
+          seen << iss.to_der
+          break if iss.subject.to_der == iss.issuer.to_der
+          cur = iss
+        end
+        [chain, key]
+      end
+
       # [chain DERs, PKCS#8 key DER]
       def __server_credentials
         raise SSLError, "SSL_CTX_use_certificate: no certificate" unless @cert
@@ -561,7 +583,8 @@ module OpenSSL
                       verify = @context.verify_mode.to_i & VERIFY_PEER != 0
                       JDTLS.new(@io.fileno, @hostname || (@io.remote_address.ip_address rescue nil), verify,
                                 verify ? @context.__roots : nil, @context.alpn_protocols,
-                                @context.verify_hostname ? true : false, @context.__proto_range)
+                                @context.verify_hostname ? true : false, @context.__proto_range,
+                                @context.cert && @context.key ? @context.__client_credentials : nil)
                     end
       end
       private :__handle
@@ -605,7 +628,24 @@ module OpenSSL
       def peer_cert = peer_cert_chain&.first
       def verify_result = OpenSSL::X509::V_OK
       def ssl_version = JDTLS.info(__handle)[0]
-      def cipher = [JDTLS.info(__handle)[1], ssl_version, 0, 0]
+      # rustls suite names -> OpenSSL names and key bits, as CRuby's SSLSocket#cipher
+      # ([name, version, bits, alg_bits]; puma test_ssl_ciphersuites)
+      CIPHER_NAMES = {
+        "TLS13_AES_128_GCM_SHA256" => ["TLS_AES_128_GCM_SHA256", 128],
+        "TLS13_AES_256_GCM_SHA384" => ["TLS_AES_256_GCM_SHA384", 256],
+        "TLS13_CHACHA20_POLY1305_SHA256" => ["TLS_CHACHA20_POLY1305_SHA256", 256],
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => ["ECDHE-ECDSA-AES128-GCM-SHA256", 128],
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => ["ECDHE-ECDSA-AES256-GCM-SHA384", 256],
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => ["ECDHE-ECDSA-CHACHA20-POLY1305", 256],
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => ["ECDHE-RSA-AES128-GCM-SHA256", 128],
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => ["ECDHE-RSA-AES256-GCM-SHA384", 256],
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => ["ECDHE-RSA-CHACHA20-POLY1305", 256],
+      }.freeze
+      def cipher
+        raw = JDTLS.info(__handle)[1]
+        name, bits = CIPHER_NAMES.fetch(raw) { [raw, 0] }
+        [name, ssl_version, bits, bits]
+      end
       def state = "SSLOK "
       def alpn_protocol = @handle && JDTLS.info(@handle)[2]
       def session_reused? = false

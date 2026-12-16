@@ -1,0 +1,189 @@
+# ADR 0008: request CPU outside the collector: measured attribution and the call path
+
+Status: partly implemented by cpx (2026-12-16). Each mechanism says whether
+it is in the tree, its switch and its measured effect. The goal (non-GC CPU
+per Rails request below CRuby+YJIT's) is **not reached**; the open part is
+listed at the end.
+
+## Context: how it is measured
+
+`bench/cpx_fixed.sh <tag> jd|yjit|cruby <binary> [VAR=val]` starts the Rails
+8.1 scoreboard app, sends 1000 warm-up requests and then 1000 measured
+requests in a fixed order on one connection (same database state every run)
+and reads the server's **user instructions per request** from `perf stat`.
+Instructions do not depend on the load of the box, so this needs no quiet
+lane. A run lands either in a low mode (repeatable to about 0.4%) or 3 to
+12 M above it; the cause of the high mode is not known (not ASLR, not the
+number of collections, not allocation volume). Comparisons below use the
+minimum of 3 runs with `JDRUBY_JIT_SYNC=1`. Cycles (and so req/s) are only
+compared on the quiet lane (`bench/cpx_ab.sh`, `bench/cpx_stat.sh`).
+
+Tree of 2026-12-16 17:20 box time (binary b0):
+
+| | user instr/request | kernel instr/request |
+|---|---|---|
+| JDRuby | 58.3 M | 4.3 M |
+| CRuby 4.0.9 + YJIT | 39.8 M | 2.3 M |
+| CRuby 4.0.9 | 63.2 M | |
+
+Per endpoint (300 requests each, JDRuby / YJIT, M instr): index 11.6 / 7.9,
+JSON 8.9 / 6.8, new 12.0 / 6.8, POST 25.0 / 21.0.
+
+Quiet-lane hardware counters (`bench/cpx_stat.sh`): IPC 1.56 vs YJIT 1.83;
+per request iTLB misses 88k vs 10.7k, branch misses 350k vs 110k.
+
+Where the instructions go (`bench/cpx_iprof.sh` + `bench/cpx_incl.py`,
+inclusive shares of user instructions):
+
+| what | share |
+|---|---|
+| builtins called from tier-2 code through `builtin_fast_tramp` | 34% (+3.7% from tier 1) |
+| tier-2 code itself (self) | 14% |
+| `jd_rt_send` (sites off the direct call: block pass, keywords, splat, megamorphic) | 8.6% |
+| `jd_rt_super` | 3.8% |
+| `jd_rt_op_aref` | 3.8% |
+| `jd_rt_bind_args` | 2.5% |
+| `stack_proc_make` | 1.8% |
+| Rust-heap allocator (all callers) | about 9% |
+
+By tier: tier 2 75-82%, tier 1 10-16%, tier 0 2-3%. Lower JIT thresholds do
+not reduce instructions per request.
+
+Events per request (stats build, `JDRUBY_CPX_STATS_BUILD=1 cargo build`,
+then `CPX_STATS=1 bash bench/cpx_fixed.sh ...`): 41.5k builtin calls from
+compiled code, 8.5k builtins and 12.3k Ruby methods invoked from Rust, 10.7k
+proc calls, 6.7k frame-allocated block handlers, 5.5k `super`, 7.9k
+dispatches from Rust without a call cache, 2.4k sends with `&blk`, 0.6k
+sends with keywords, 18.4k objects allocated. The most called builtins per
+request: `Module#===` 3213, `String#to_s` 1799, `Hash#fetch` 1754,
+`String#<<` 1498, `Kernel#is_a?` 1377, `Hash#key?` 1377, `Kernel#class`
+1338, `Class#new` 1237, `Kernel#block_given?` 1218, `Hash#delete` 1107,
+`Symbol#===` 1036, `String#empty?` 1015, `Array#each` 1013, `Proc#call` 997,
+`Regexp#match?` 853, `Kernel#dup` 840, `Thread.current` 739.
+
+Instructions per operation, tier 2 / YJIT / CRuby interpreter
+(`bench/cpx_calls.sh`; `bench/cpx_where.sh` breaks one down by symbol):
+`m(x)` 80 / 16 / 203; `s.frozen?` 184 / 34 / 101; `m(x, k: 1)` 1286 / 18 /
+443; keyword method called without keywords 516 / 17; optional argument
+232 / 58; `*rest` 613 / 32; yield to a literal block 545 / 105; `super`
+520 / 100; `send` 546 / 79; splat 797 / 157; `is_a?` 221 / 25;
+`respond_to?` 313 / 24; `String#size` 259 / 57; `dup` 1088 / 399;
+`"a#{s}b"` 921 / 43; `match?(/re/)` 2205 / 790; `[i, i]` 101 / 12.
+
+So there is no single hot spot. The gap is spread over (1) the fixed cost of
+every call that leaves tier-2 code, (2) builtins that do more work than
+CRuby's C functions for the same result, and (3) the machine-level cost of
+8 MB of text on 4 KiB pages plus scattered JIT code.
+
+## Decisions (in the tree, default on)
+
+### 1. `in_rust` compares before it truncates (`vm.rs`)
+
+Most builtins push no temporary root. `in_rust` now calls
+`RootList::truncate` only when the length changed. No switch (same
+behaviour). Part of the -3.7% below.
+
+### 2. Rust-to-Ruby calls install promoted code (`call.rs invoke`)
+
+`invoke`'s `Compiled` arm called `m.func`, which for a method promoted to
+tier 2 stays the interpreter trampoline until a compiled call site refills
+its cache. It now asks `direct_fn` (the same lazy install as a cache fill).
+Switch: `JDRUBY_INVOKE_INSTALL=0`.
+
+### 3. `super` without the generic path (`call.rs super_fast`, `entry.rs jd_rt_super`)
+
+A `super` without splat, block pass or keywords, with refinements unused,
+takes the cached next method and goes straight to `invoke`. 520 -> 393
+instructions per `super`. Switch: `JDRUBY_SUPER_FAST=0`.
+
+Decisions 1-3 together: 58.3 -> 56.6 M instructions per request (-3.7%, low
+mode, fixed load).
+
+### 4. Leaf builtins (`call.rs leaf_init` and the `leaf*_tramp` functions)
+
+14.7k of the 41.5k builtin calls of a request go to builtins that only read
+their receiver: `Module#===`, `is_a?`/`kind_of?`/`instance_of?`, `class`,
+`nil?`, `frozen?`, `block_given?`, `equal?`, `!`, String `to_s`/`to_str`/
+`empty?`/`length`/`size`/`bytesize`, `Symbol#===`/`to_sym`, `Integer#===`
+(fixnums)/`to_i`, Array and Hash `empty?`/`length`/`size`, `Thread.current`.
+`leaf_init` (end of core boot, `vm.rs`) stores a trampoline in `RMe::ic[0]`
+of these entries (the field is otherwise used by attribute entries only) and
+`direct_fn` publishes it in call caches instead of `builtin_fast_tramp`. The
+trampoline checks `th.kw`, the argument count, the argument kind where the
+builtin would raise (class/module for `is_a?`, fixnums for `Integer#===`)
+and c_call tracing; anything else goes to `builtin_fast_tramp`. The hit path
+pushes no frame and does not switch rooting. The rule for adding a builtin
+is in the comment above `leaf_ok`: for the arguments let through it must not
+raise, call Ruby, look at the frame chain, use its block or allocate more
+than its result. A redefinition creates a new method entry without the mark.
+Switch: `JDRUBY_LEAF=0`. Measured: `is_a?` 221 -> 114 instructions; fixed
+load, low mode, 56.6 -> 55.5 M instructions per request. Lane A/B, same
+binary, 3 interleaved rounds, req/s: on 59.4 / 59.8 / 61.1, off
+(`JDRUBY_LEAF=0`) 59.4 / 58.6 / 57.5 (YJIT in the same rounds 60.8 / 63.2 /
+62.8): about +2.7% on average, the first round a tie.
+
+### 5. The executable's text on 2 MB pages (`cpx.rs huge_text`)
+
+60% of the instruction-TLB misses of the server are in the binary's own
+8 MB of text (`perf record -e iTLB-load-misses:u`; 28% tier-2 code, 7%
+baseline code). The kernel on the box has no file THP. After
+`JDRUBY_HUGE_TEXT` (default 64) tier-2 installs, i.e. only in long-running
+processes, `huge_text` copies the 2 MB-aligned interior of the text mapping
+to anonymous memory with `MADV_HUGEPAGE` and moves it over the original
+addresses with one `mremap` (same bytes, same addresses). Off under
+`JDRUBY_PERFMAP` (perf resolves symbols through the file mapping) and with
+`JDRUBY_HUGE_TEXT=0`; any failure leaves the file mapping in place. Checked
+with strace (madvise + mremap succeed). Cost: the moved part (about 6 MB)
+becomes private memory of the process. Effect on cycles: fixed-load cycle
+counts off the lane were not conclusive (61.3 vs 67.4 and 61.3 vs 56.7 M
+cycles per request in two pairs). Lane A/B, same binary, 3 interleaved
+rounds, req/s: on 59.4 / 59.8 / 61.1, off (`JDRUBY_HUGE_TEXT=0`) 58.4 /
+59.6 / 58.3: about +2% on average, one round a tie; peak RSS 278-292 MB on
+vs 282-284 MB off. Three rounds do not separate a 2% effect from lane
+noise with confidence; it stays on because the direction is consistent.
+
+## Not done (measured, designed, open)
+
+The remaining gap (about 55 M vs 40 M instructions per request) is spread;
+these are the measured pieces, largest first, none started:
+
+1. **Ruby-to-Ruby call from tier-2 code: 80 instructions vs YJIT's 16.** The
+   callee prologue writes a 9-field `Frame`, checks the stack, clears
+   `th.kw`, checks arity and polls; the caller stages arguments in memory.
+   Design: a tier-2-to-tier-2 entry per function that takes arguments in
+   registers and writes only the frame fields that are not constant for the
+   function (the rest reachable through `meta`), with the generic entry kept
+   for every other caller. This is the "tier-2 self time" bucket (14% of
+   instructions) and needs `emit.rs` prologue/`direct_call` work.
+2. **Keywords: 1286 instructions per `m(x, k: 1)` vs 18; 516 for a keyword
+   method called without keywords.** A Hash is built and `bind_args` takes
+   the general path (`args.to_vec()`, a names Vec, hash lookups). Owner:
+   yj9 (keywords without Hash); the call-path side is a static keyword
+   table per call site matched against the callee's table at cache fill.
+3. **Block yield: 545 vs 105.** `stack_proc_make` + `fill_proc` (about 200
+   instructions, 6.7k per request) rebuild a 152-byte RProc per call, and
+   `yield` goes through `yield_frame` -> `call_proc_full`. Design: fill the
+   handler lazily (code, env, self at creation; home/cref/outer block only
+   when read) and a direct yield entry for a handler made by tier-2 code.
+4. **Builtins that do more work than CRuby's:** `Regexp#match?` 2205 vs 790
+   (onig allocations per search), `dup` 1088 vs 399, `"a#{s}b"` 921 vs 43,
+   `Dir.glob` brace expansion, `String#sub`. About 9% of instructions are
+   the Rust-heap allocator, mostly from these.
+5. **Sends that leave the direct path:** 2.4k per request with `&blk` (nil
+   or a Proc in all but a few cases), 0.6k with keywords, 0.5k with splat:
+   all go through `jd_rt_send` -> `send_flags` -> `dispatch` -> `invoke`.
+   Tier 2 can test "nil or Proc" inline and take the direct call.
+6. **Calls from Rust without a call cache:** 7.9k `dispatch` calls per
+   request (`call(th, recv, name, ..)` in builtins); 96% hit the global
+   method cache but each still pays the generic `invoke`.
+7. **Tier 1:** 10-16% of instructions; baseline inline caches cover two
+   classes per site and call builtins through the same trampolines.
+8. **`super`:** 393 vs 100; needs a per-site cache instead of the global
+   super cache.
+9. **Machine level:** IPC 1.56 vs 1.83; branch misses 350k vs 110k per
+   request; tier-2 code is one mmap per module, scattered (28% of iTLB
+   misses): one contiguous 2 MB-aligned arena would fix that part.
+10. **Kernel:** 4.3 M vs 2.3 M kernel instructions per request (syscalls
+    not attributed).
+11. The fixed-load metric is bimodal (low mode or +3..12 M) for a reason not
+    found; it limits the resolution of every A/B below about 2%.

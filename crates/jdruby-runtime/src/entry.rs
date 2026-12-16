@@ -24,6 +24,25 @@ unsafe fn sl8<'a>(p: *const u8, n: usize) -> &'a [u8] {
 pub unsafe extern "C" fn jd_rt_send(th: *mut ThreadHead, recv: Value, name: Value, argc: usize, argv: *const Value, blk: Value, flags: u64, cache: *mut CallCache) -> Value {
     let th = t(th);
     let args = sl(argv, argc);
+    if crate::cpx::stats_on() {
+        use crate::cpx::{bump, C};
+        let f = flags & (CALL_SPLAT | CALL_BLOCK_PASS | CALL_KWARGS);
+        bump(if f == 0 {
+            if recv.is_heap() { C::send_plain_heap } else { C::send_plain_imm }
+        } else if f == CALL_KWARGS {
+            C::send_kw
+        } else if f == CALL_SPLAT {
+            C::send_splat
+        } else if f == CALL_BLOCK_PASS {
+            C::send_blockpass
+        } else if f == CALL_KWARGS | CALL_SPLAT {
+            C::send_kw_splat
+        } else if f == CALL_KWARGS | CALL_BLOCK_PASS {
+            C::send_kw_blockpass
+        } else {
+            C::send_other_flags
+        });
+    }
     if flags & (CALL_SPLAT | CALL_BLOCK_PASS | CALL_KWARGS) == 0 {
         unr(dispatch(th, recv, name, args, blk, flags, cache))
     } else {
@@ -32,11 +51,45 @@ pub unsafe extern "C" fn jd_rt_send(th: *mut ThreadHead, recv: Value, name: Valu
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_super(th: *mut ThreadHead, fr: *mut Frame, argc: usize, argv: *const Value, blk: Value, flags: u64) -> Value {
-    unr(super_call(t(th), fr, sl(argv, argc), blk, flags))
+    let th = t(th);
+    let args = sl(argv, argc);
+    // cpx: plain `super(a, b)` / bare `super` from compiled code (the
+    // arguments live in the caller's frame, which the GC scans)
+    if flags & (CALL_SPLAT | CALL_BLOCK_PASS | CALL_KWARGS) == 0 {
+        if let Some(r) = super_fast(th, fr, args, blk) {
+            return unr(r);
+        }
+    }
+    unr(super_call(th, fr, args, blk, flags))
+}
+/// cpx2: `super` from tier-2 code with its per-site cache (call.rs `super_site`).
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_super_cc(th: *mut ThreadHead, fr: *mut Frame, argc: usize, argv: *const Value, blk: Value, flags: u64, cache: *mut CallCache) -> Value {
+    if flags & (CALL_SPLAT | CALL_BLOCK_PASS | CALL_KWARGS) == 0 {
+        if let Some(r) = super_site(t(th), fr, sl(argv, argc), blk, cache) {
+            return unr(r);
+        }
+    }
+    jd_rt_super(th, fr, argc, argv, blk, flags)
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_yield(th: *mut ThreadHead, fr: *mut Frame, argc: usize, argv: *const Value, flags: u64) -> Value {
     unr(yield_frame(t(th), fr, sl(argv, argc), flags))
+}
+/// cpx2 direct yield: compiled code called block body `p` itself and got
+/// UNDEF: the tail of `call_proc_full` (a break/return/next aimed at `p`
+/// yields its value; anything else stays pending and UNDEF propagates).
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_yield_ret(th: *mut ThreadHead, p: Value) -> Value {
+    let th = t(th);
+    if let Some(tw) = crate::exc::pending_throw(th) {
+        if (tw.target_proc == p && (tw.kind == THROW_RETURN || tw.kind == THROW_BREAK)) || (tw.kind == THROW_NEXT && tw.target_proc.is_nil()) {
+            let v = tw.val;
+            th.head.pending = Value::NIL;
+            return v;
+        }
+    }
+    Value::UNDEF
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_make_proc(_th: *mut ThreadHead, fr: *mut Frame, code: JdFn, meta: *const FuncMeta, env: Value, is_lambda: u64) -> Value {
@@ -46,6 +99,27 @@ pub unsafe extern "C" fn jd_rt_make_proc(_th: *mut ThreadHead, fr: *mut Frame, c
 pub unsafe extern "C" fn jd_rt_bind_args(th: *mut ThreadHead, fr: *mut Frame, meta: *const FuncMeta, argc: usize, argv: *const Value, locals: *mut Value) -> Value {
     let th = t(th);
     let kw = th.take_kw();
+    if crate::cpx::stats_on() {
+        use crate::cpx::{bump, C};
+        let ps = &(*meta).params;
+        let accepts_kw = ps.kw_count > 0 || ps.kwrest_slot >= 0;
+        let (req, opt) = (ps.req as usize, ps.opt as usize);
+        bump(if kw && accepts_kw {
+            C::bind_kw_passed
+        } else if accepts_kw {
+            C::bind_kw_accept_nokw
+        } else if ps.rest_slot >= 0 {
+            C::bind_rest
+        } else if ps.post > 0 {
+            C::bind_post
+        } else if !kw && argc >= req && argc <= req + opt {
+            C::bind_fast
+        } else if (*meta).kind == FuncKind::Block {
+            C::bind_autosplat
+        } else {
+            C::bind_other
+        });
+    }
     match bind_args(th, fr, &*meta, sl(argv, argc), kw, locals) {
         Ok(()) => Value::NIL,
         Err(_) => Value::UNDEF,
@@ -594,7 +668,7 @@ static CONST_SITES: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64)
 /// `k` (a pending autoload does not count). Records the current site either way.
 /// Records the current site as the definition site of `k::name` (class/module keywords).
 pub fn const_site_record(th: &Thread, k: Value, name: Value) {
-    let site = backtrace(th, 0).first().map(|l| l.split(":in ").next().unwrap_or(l).to_string());
+    let site = crate::exc::backtrace_site(th);
     let mut g = CONST_SITES.lock().unwrap();
     let m = g.get_or_insert_with(std::collections::HashMap::new);
     match site {
@@ -610,7 +684,7 @@ pub fn const_site(k: Value, name: Value) -> Option<(String, u32)> {
     Some((f.to_string(), l.parse().ok()?))
 }
 pub fn const_redefine_warn(th: &mut Thread, k: Value, name: Value) -> R<()> {
-    let site = backtrace(th, 0).first().map(|l| l.split(":in ").next().unwrap_or(l).to_string());
+    let site = crate::exc::backtrace_site(th);
     let prev = {
         let mut g = CONST_SITES.lock().unwrap();
         let m = g.get_or_insert_with(std::collections::HashMap::new);
@@ -1023,7 +1097,8 @@ pub unsafe extern "C" fn jd_rt_array_new(_th: *mut ThreadHead, argc: usize, argv
 }
 pub fn splat(th: &mut Thread, v: Value) -> R {
     if is_array(v) {
-        return Ok(ary_new(ary(v).clone()));
+        // al1: copy-on-write view of the splatted Array (no element copy)
+        return Ok(ary_sub_shared(v, 0, ary(v).len(), vm().c.array));
     }
     if v.is_nil() {
         return Ok(ary_new(vec![]));
@@ -1031,9 +1106,9 @@ pub fn splat(th: &mut Thread, v: Value) -> R {
     match call_opt(th, v, sym::TO_A, &[])? {
         Some(a) if is_array(a) => Ok(ary_new(ary(a).clone())),
         Some(a) if a.is_nil() => Ok(ary_new(vec![v])),
-        Some(_) => {
+        Some(x) => {
             let c = class_name(obj_class(v));
-            Err(th.type_error(format!("can't convert {} to Array ({}#to_a gives ...)", c, c)))
+            Err(th.type_error(format!("can't convert {} to Array ({}#to_a gives {})", c, c, class_name(obj_class(x)))))
         }
         None => Ok(ary_new(vec![v])),
     }
@@ -1041,6 +1116,28 @@ pub fn splat(th: &mut Thread, v: Value) -> R {
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_splat(th: *mut ThreadHead, v: Value) -> Value {
     unr(splat(t(th), v))
+}
+/// al1: argument array of a call whose ONLY positional argument is `*v`
+/// (`f(*a)`, `f(*a, **h)`, `f(*a, &b)`): an Array is passed as is, since
+/// send_flags copies its elements before the callee runs and nothing else
+/// writes the argument array; anything else converts like `splat`.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_splat_arg(th: *mut ThreadHead, v: Value) -> Value {
+    if is_array(v) {
+        return v;
+    }
+    unr(splat(t(th), v))
+}
+/// al1: keyword Hash of a call whose ONLY keyword element is `**v`: an empty
+/// (or nil) source passes one shared frozen empty Hash, which every call path
+/// strips as "no keywords" (strip_empty_kw / bind_args), so nothing is
+/// allocated; otherwise a fresh copy, as `{}` + jd_rt_hash_merge made.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_kw_splat(th: *mut ThreadHead, v: Value) -> Value {
+    if v.is_nil() || is_hash(v) && hash_len(v) == 0 {
+        return crate::args::fwd_empty(1);
+    }
+    jd_rt_hash_merge(th, hash_new(), v)
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_array_push(_th: *mut ThreadHead, a: Value, v: Value) -> Value {
@@ -1295,7 +1392,9 @@ pub unsafe extern "C" fn jd_rt_defined(th: *mut ThreadHead, fr: *mut Frame, kind
         _ => None,
     };
     match r {
-        Some(s) => freeze(str_from(s)),
+        // yj8: one interned frozen String per result (CRuby: the same
+        // frozen object every time; was a new String per `defined?`)
+        Some(s) => fstring(s.as_bytes(), ENC_UTF8),
         None => Value::NIL,
     }
 }
@@ -1524,7 +1623,7 @@ macro_rules! syms {
     };
 }
 syms! {
-    jd_rt_intern, jd_rt_send, jd_rt_super, jd_rt_yield, jd_rt_make_proc, jd_rt_bind_args, jd_rt_arity_error,
+    jd_rt_intern, jd_rt_send, jd_rt_super, jd_rt_super_cc, jd_rt_yield, jd_rt_yield_ret, jd_rt_make_proc, jd_rt_bind_args, jd_rt_arity_error,
     jd_rt_poll, jd_rt_env_new, jd_rt_env_frame, jd_rt_ivar_get, jd_rt_ivar_set, jd_rt_gvar_get, jd_rt_gvar_set, jd_rt_cvar_get,
     jd_rt_cvar_set, jd_rt_const_get, jd_rt_const_get_from, jd_rt_const_get_top, jd_rt_const_set,
     jd_rt_special_get, jd_rt_special_set, jd_rt_def_method, jd_rt_def_smethod, jd_rt_def_class,
@@ -1579,14 +1678,41 @@ pub fn handle_toplevel(th: &mut Thread) -> i32 {
         return 1;
     }
     if is_exception(p) {
+        // at_exit handlers see the exception that ends the program in $! (CRuby errinfo;
+        // puma's PID-1 SIGTERM hook reads $!.signm)
+        th.errinfo = p;
         if is_a(p, vm().c.system_exit) {
             let s = ivar_get(p, sym::IV_STATUS);
             return if s.is_fixnum() { s.as_fixnum() as i32 } else { 0 };
         }
-        report_exception(th, p);
+        // CRuby ruby_cleanup: an uncaught SignalException ends the process by that signal
+        // (default action) after at_exit; only Interrupt is reported (puma test_term_exit_code)
+        if is_a(p, vm().c.signal_exception) {
+            let n = ivar_get(p, intern("__signo"));
+            if n.is_fixnum() && n.as_fixnum() > 0 && n.as_fixnum() < 65 {
+                if is_a(p, vm().c.interrupt) {
+                    report_or_defer(th, p);
+                }
+                let sig = n.as_fixnum() as i32;
+                EXIT_SIGNAL.store(sig, std::sync::atomic::Ordering::Relaxed);
+                return 128 + sig;
+            }
+        }
+        report_or_defer(th, p);
         return 1;
     }
     1
+}
+/// While set (run_main, the program's own uncaught exception), the report is kept in the
+/// hidden global `$%exit_exc` and printed after the at_exit handlers ran, as CRuby
+/// (error_print in ruby_cleanup comes after rb_ec_exec_end_proc).
+static DEFER_REPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn report_or_defer(th: &mut Thread, e: Value) {
+    if DEFER_REPORT.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = gvar_set(th, intern("$%exit_exc"), e);
+    } else {
+        report_exception(th, e);
+    }
 }
 /// Runs `at_exit` handlers (last registered first).
 pub fn run_at_exit(th: &mut Thread, mut status: i32) -> i32 {
@@ -1604,6 +1730,7 @@ pub fn shutdown(th: &mut Thread) {
     }
     if std::env::var_os("JDRUBY_MEM_STATS").is_some() {
         eprintln!("{}", jdruby_gc::mem_report());
+        eprintln!("{}", crate::class::class_mem_stats());
     }
     if std::env::var_os("JDRUBY_ALLOC_STATS").is_some() {
         // JDRUBY_ALLOC_STATS_TOP=n: number of sites listed (default 30)
@@ -1689,11 +1816,41 @@ pub fn run_main(entry: JdFn, _meta: *const FuncMeta) -> i32 {
     let r = in_compiled(th, |th| unsafe { entry(th.head_ptr(), vm().main_obj, 0, std::ptr::null(), Value::NIL, vm().top_cref) });
     let mut status = 0;
     if r.is_undef() {
+        DEFER_REPORT.store(true, std::sync::atomic::Ordering::Relaxed);
         status = handle_toplevel(th);
+        DEFER_REPORT.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     status = run_at_exit(th, status);
+    let deferred = gvar_raw("$%exit_exc");
+    if is_exception(deferred) {
+        let _ = gvar_set(th, intern("$%exit_exc"), Value::NIL);
+        report_exception(th, deferred);
+    }
     shutdown(th);
+    let sig = EXIT_SIGNAL.load(std::sync::atomic::Ordering::Relaxed);
+    // also when an at_exit handler called exit(n) afterwards (CRuby: still the signal)
+    if sig != 0 {
+        die_by_signal(sig);
+    }
     status
+}
+/// Signal number of the uncaught SignalException that ends the program (0: none).
+static EXIT_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Re-raise `sig` with its default action (the exit status shows "killed by sig");
+/// returns only if the signal does not terminate (then the caller exits 128+sig).
+fn die_by_signal(sig: i32) {
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn signal(sig: i32, h: usize) -> usize;
+            fn raise(sig: i32) -> i32;
+            fn sigprocmask(how: i32, set: *const u64, old: *mut u64) -> i32;
+        }
+        signal(sig, 0 /* SIG_DFL */);
+        let set: [u64; 16] = { let mut s = [0u64; 16]; s[0] = 1u64 << (sig - 1); s };
+        sigprocmask(1 /* SIG_UNBLOCK */, set.as_ptr(), std::ptr::null_mut());
+        raise(sig);
+    }
 }
 
 /// `require`-style loading through the CLI loader: resolves `name` against
@@ -2257,6 +2414,9 @@ pub unsafe extern "C" fn jd_rt_trace(th: *mut ThreadHead, ev: u32, fr: *mut Fram
 /// Coverage (lib/coverage.rb) is measuring: the loader reports each newly compiled
 /// file through `script_loaded`. False = zero cost for the loader beyond this load.
 pub static COVERAGE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set by the driver: compiles `src` (as file `path`) and returns its executable lines
+/// (jdruby_lower::executable_lines), None on a syntax error. Coverage.line_stub.
+pub static mut EXEC_LINES_HOOK: Option<fn(&[u8], &str) -> Option<Vec<u32>>> = None;
 /// Script-loaded hook (for Coverage): called by the loader after compiling the file
 /// `path` (require/load, not eval) with its executable lines
 /// (`jdruby_lower::executable_lines`). Calls `Coverage.__loaded(path, lines)`.

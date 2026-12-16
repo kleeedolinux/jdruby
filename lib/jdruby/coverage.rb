@@ -12,6 +12,16 @@ module Coverage
   MODES = %i[lines oneshot_lines branches methods eval].freeze
   private_constant :MODES
 
+  # CRuby coverage.rb line_stub: one entry per source line, 0 for lines that have code
+  # (here: the compiler's line events, ObjectSpace.__executable_lines), nil otherwise
+  def self.line_stub(file)
+    lines = File.foreach(file).map { nil }
+    exec = ObjectSpace.__executable_lines(file.to_s)
+    raise SyntaxError, "#{file}: syntax error" if exec.nil?
+    exec.each { |n| lines[n - 1] = 0 if n >= 1 && n <= lines.size }
+    lines
+  end
+
   def self.supported?(mode)
     raise TypeError, "wrong argument type #{mode.class} (expected Symbol)" unless mode.is_a?(Symbol)
     %i[lines oneshot_lines].include?(mode)

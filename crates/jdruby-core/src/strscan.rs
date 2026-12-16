@@ -66,10 +66,10 @@ fn do_scan(th: &mut Thread, s: Value, pat: Value, advance: bool, ret_str: bool, 
             // fixed anchor: match against the whole string at the pointer
             let r = crate::regexp::re_match_at(th, pat, st, x.pos)?;
             if head {
-                r.map(|m| (crate::regexp::md_regs(m).clone(), crate::regexp::md_names(m)))
+                r.map(|m| (crate::regexp::md_regs(m).to_vec(), crate::regexp::md_names(m)))
                     .map(|(regs, n)| (regs.into_iter().map(|g| g.map(|(a, b)| (a - x.pos, b - x.pos))).collect(), n))
             } else {
-                crate::regexp::re_search(th, pat, st, x.pos, false)?.map(|m| (crate::regexp::md_regs(m).clone(), crate::regexp::md_names(m))).map(|(regs, n)| (regs.into_iter().map(|g| g.map(|(a, b)| (a - x.pos, b - x.pos))).collect(), n))
+                crate::regexp::re_search(th, pat, st, x.pos, false)?.map(|m| (crate::regexp::md_regs(m).to_vec(), crate::regexp::md_names(m))).map(|(regs, n)| (regs.into_iter().map(|g| g.map(|(a, b)| (a - x.pos, b - x.pos))).collect(), n))
             }
         } else {
             crate::regexp::re_regs(pat, rest, head)

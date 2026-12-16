@@ -168,6 +168,11 @@ pub(crate) struct Lower<'pr> {
     /// Added to node offsets that name things (`END` flags): a lazy def's
     /// slice gets the offsets of the whole file.
     pub off_base: i64,
+    /// yj8: the call whose arguments are lowered next is an attribute write
+    /// (its value is the last argument: no direct `*rest` append).
+    attr_args: bool,
+    /// al1: the next `args()` may pass literal keywords flat (call(): plain sends only)
+    kwflat_next: bool,
 }
 
 struct Pm {
@@ -194,6 +199,22 @@ fn dup<'pr>(n: &Node<'pr>) -> Node<'pr> {
     unsafe { std::ptr::read(n) }
 }
 
+/// al1: key names of a keyword list that can be passed flat: 1..=16 `k: v`
+/// pairs with static ASCII identifier Symbol keys, no duplicates.
+fn kwflat_keys(h: &prism::KeywordHashNode<'_>) -> Option<Vec<Vec<u8>>> {
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for e in h.elements().iter() {
+        let a = e.as_assoc_node()?;
+        let k = a.key();
+        let s = k.as_symbol_node()?;
+        let b = s.unescaped();
+        if b.is_empty() || !b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'?' | b'!')) || keys.iter().any(|x| x.as_slice() == b) {
+            return None;
+        }
+        keys.push(b.to_vec());
+    }
+    (!keys.is_empty() && keys.len() <= 16).then_some(keys)
+}
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -225,7 +246,7 @@ fn big_decimal(neg: bool, digits: &[u32]) -> String {
 
 impl<'pr> Lower<'pr> {
     pub fn new(file: &str, caps: Captures, outer: Vec<Vec<String>>) -> Self {
-        Lower { prog: Program { file: file.to_string(), ..Default::default() }, file: file.to_string(), caps, fs: vec![], errs: vec![], outer, void_ctx: false, pm: vec![], warnings: vec![], src_enc: None, sigs: HashMap::new(), pending_hints: 0, fsl_force: false, partial: None, lazy: false, record_defs: false, src: &[], off_base: 0 }
+        Lower { prog: Program { file: file.to_string(), ..Default::default() }, file: file.to_string(), caps, fs: vec![], errs: vec![], outer, void_ctx: false, pm: vec![], warnings: vec![], src_enc: None, sigs: HashMap::new(), pending_hints: 0, fsl_force: false, partial: None, lazy: false, record_defs: false, src: &[], off_base: 0, attr_args: false, kwflat_next: false }
     }
 
     /// Sets the annotation hints of the next `def` (a lazily lowered def slice).
@@ -514,6 +535,33 @@ impl<'pr> Lower<'pr> {
     }
 
     /// Resolve `name` at Prism scope depth `depth` to (function hops, var).
+    /// yj8: is local `name` (scope `depth`) the `*rest` parameter of its
+    /// `def`, never assigned and not reachable by binding/eval? Then it
+    /// always holds the Array bind_args made, and `f(x, *rest)` can append
+    /// its elements without the Splat copy.
+    fn rest_param_array(&self, name: &[u8], depth: u32) -> bool {
+        let mut i = self.fs.len() - 1;
+        while self.fs[i].transparent && i > 0 {
+            i -= 1;
+        }
+        let mut d = depth;
+        while d > 0 {
+            if i == 0 {
+                return false;
+            }
+            i -= 1;
+            d -= 1;
+            while self.fs[i].transparent && i > 0 {
+                i -= 1;
+            }
+        }
+        let fs = &self.fs[i];
+        if fs.f.kind != FuncKind::Method || fs.f.full_env || self.caps.full_env.contains(&fs.key) || self.caps.all_locals.contains(&fs.key) || self.caps.written.get(&fs.key).is_some_and(|w| w.contains(name)) {
+            return false;
+        }
+        let Some(Some(ps)) = &fs.def_params else { return false };
+        ps.rest().and_then(|r| r.as_rest_parameter_node()).and_then(|r| r.name()).is_some_and(|n| n.as_slice() == name)
+    }
     fn resolve(&mut self, name: &[u8], depth: u32) -> Option<(u32, Var)> {
         let mut i = self.fs.len() - 1;
         let mut hops = 0u32;
@@ -2252,6 +2300,13 @@ impl<'pr> Lower<'pr> {
     }
 
     fn args(&mut self, a: Option<prism::ArgumentsNode<'pr>>, blk: Option<Node<'pr>>) -> Args {
+        let attr_args = std::mem::take(&mut self.attr_args);
+        let kwflat = std::mem::take(&mut self.kwflat_next);
+        let blk_lit = blk.as_ref().map_or(true, |b| b.as_block_node().is_some());
+        // al1: the block argument is evaluated without side effects (absent,
+        // a literal block, `&local`, anonymous `&`)
+        let blk_local = blk_lit || blk.as_ref().and_then(|b| b.as_block_argument_node()).is_some_and(|ba| ba.expression().map_or(true, |e| e.as_local_variable_read_node().is_some()));
+        let mut kwf: Option<(Vec<Reg>, Reg)> = None;
         let mut regs = vec![];
         let mut flags = CallFlags::default();
         let mut kw = None;
@@ -2261,36 +2316,99 @@ impl<'pr> Lower<'pr> {
         let mut catch_break = false;
         if let Some(a) = a {
             let list: Vec<Node<'pr>> = a.arguments().iter().collect();
-            let splat = list.iter().any(|x| x.as_splat_node().is_some() || x.as_forwarding_arguments_node().is_some());
-            if splat {
+            // yj8: `f(...)` alone passes the hidden `*` itself as the splat
+            // array (the runtime copies splat arrays into the callee's args;
+            // bind_args builds the callee's own rest/kwrest)
+            let fwd_direct = crate::fwd_direct();
+            let fwd_only = fwd_direct && list.len() == 1 && list[0].as_forwarding_arguments_node().is_some();
+            let splat = !fwd_only && list.iter().any(|x| x.as_splat_node().is_some() || x.as_forwarding_arguments_node().is_some());
+            // yj8: `f(*a, ...)`: the Splat's fresh copy is the argument array
+            // (was an empty Array + Splat copy + concat: two arrays)
+            let splat_first = fwd_direct && list.first().is_some_and(|x| x.as_splat_node().is_some());
+            if splat && !splat_first {
                 let d = self.reg();
                 self.emit(Inst::Array { dst: d, elems: vec![] });
                 ary = Some(d);
             }
             for x in &list {
                 if let Some(h) = x.as_keyword_hash_node() {
+                    if let Some(keys) = kwflat.then(|| kwflat_keys(&h)).flatten().filter(|_| !splat) {
+                        // al1: values in source order, then the marker Symbol
+                        let vals: Vec<Reg> = h.elements().iter().map(|e| self.expr(&e.as_assoc_node().unwrap().value())).collect();
+                        let mut mk = Vec::new();
+                        for k in &keys {
+                            mk.push(1u8);
+                            mk.extend_from_slice(k);
+                        }
+                        let m = self.symv(&mk);
+                        last = Some(m);
+                        kwf = Some((vals, m));
+                        continue;
+                    }
+                    // al1: `f(.., **opts)` of a local: opts passed as is +
+                    // marker :"\x02" (runtime copies it for any reader that
+                    // could keep it; empty/nil passes no keywords)
+                    let lone = h.elements().iter().next().filter(|_| h.elements().len() == 1).and_then(|e| e.as_assoc_splat_node()).and_then(|a| a.value()).filter(|v| v.as_local_variable_read_node().is_some());
+                    if let Some(v) = lone.filter(|_| kwflat && blk_local) {
+                        let src = self.expr(&v);
+                        let m = self.symv(&[2u8]);
+                        last = Some(m);
+                        kwf = Some((vec![src], m));
+                        continue;
+                    }
                     let r = self.hash_elems(h.elements());
                     kw = Some(r);
                     last = Some(r);
                 } else if let Some(s) = x.as_splat_node() {
+                    // yj8: `*rest` of the enclosing def appended directly
+                    let known = fwd_direct && !attr_args && ary.is_some() && s.expression().and_then(|e| e.as_local_variable_read_node()).is_some_and(|lv| self.rest_param_array(lv.name().as_slice(), lv.depth()));
                     let src = match s.expression() {
                         Some(e) => self.expr(&e),
                         None => self.hidden(x, b"*"),
                     };
+                    if known {
+                        self.emit(Inst::ArrayConcat { ary: ary.unwrap(), src });
+                        last = Some(src);
+                        continue;
+                    }
+                    // al1: `f(*x)` / `f(*x) { }` (plain send, nothing evaluated
+                    // after x): x itself is the splat operand; send_flags
+                    // converts a non-Array and copies the elements (no Splat copy)
+                    if kwflat && list.len() == 1 && ary.is_none() && blk_lit && crate::kwflat_on() {
+                        ary = Some(src);
+                        last = Some(src);
+                        continue;
+                    }
                     let sp = self.reg();
                     self.emit(Inst::Splat { dst: sp, src });
-                    self.emit(Inst::ArrayConcat { ary: ary.unwrap(), src: sp });
+                    match ary {
+                        Some(a) => self.emit(Inst::ArrayConcat { ary: a, src: sp }),
+                        None => ary = Some(sp),
+                    }
                     last = Some(sp);
                 } else if x.as_forwarding_arguments_node().is_some() {
                     let src = self.hidden(x, b"*");
-                    let sp = self.reg();
-                    self.emit(Inst::Splat { dst: sp, src });
-                    self.emit(Inst::ArrayConcat { ary: ary.unwrap(), src: sp });
+                    if fwd_only {
+                        ary = Some(src);
+                    } else if fwd_direct {
+                        // ArrayConcat copies the elements: no Splat copy first
+                        self.emit(Inst::ArrayConcat { ary: ary.unwrap(), src });
+                    } else {
+                        let sp = self.reg();
+                        self.emit(Inst::Splat { dst: sp, src });
+                        self.emit(Inst::ArrayConcat { ary: ary.unwrap(), src: sp });
+                    }
                     let kh = self.hidden(x, b"**");
-                    let h = self.reg();
-                    self.emit(Inst::Hash { dst: h, pairs: vec![] });
-                    self.emit(Inst::HashMerge { hash: h, src: kh });
-                    kw = Some(h);
+                    if fwd_direct {
+                        // the hidden `**` is never mutated (only forwarded):
+                        // passed as is; an empty one passes no keywords
+                        kw = Some(kh);
+                    } else {
+                        let h = self.reg();
+                        self.emit(Inst::Hash { dst: h, pairs: vec![] });
+                        self.emit(Inst::HashMerge { hash: h, src: kh });
+                        kw = Some(h);
+                    }
                     let b = self.hidden(x, b"&");
                     bk = Some(BlockArg::Pass(b));
                 } else {
@@ -2309,6 +2427,11 @@ impl<'pr> Lower<'pr> {
         }
         if let Some(k) = kw {
             regs.push(k);
+            flags.kwargs = true;
+        }
+        if let Some((vals, m)) = kwf {
+            regs.extend(vals);
+            regs.push(m);
             flags.kwargs = true;
         }
         if let Some(b) = blk {
@@ -2426,6 +2549,10 @@ impl<'pr> Lower<'pr> {
         let vcall = n.is_variable_call();
         let attr = n.is_attribute_write();
         let body = |s: &mut Self| {
+            s.attr_args = attr;
+            // al1: flat literal keywords for plain sends (not `new`: Class#new
+            // is a builtin, it would rebuild the Hash at once)
+            s.kwflat_next = !attr && name != b"new" && crate::kwflat_on();
             let a = s.args(n.arguments(), n.block());
             let flags = CallFlags { fcall, vcall, assign: attr, ..a.flags };
             let last = a.last;
@@ -3116,7 +3243,7 @@ impl<'pr> Lower<'pr> {
                 return dst;
             }
         }
-        if self.lazy && self.partial.is_none() && self.outer.is_empty() {
+        if self.lazy && self.partial.is_none() {
             if self.lazy_ok(&d) {
                 return self.lazy_def(n, &d, id, recv, name, line, s0);
             }

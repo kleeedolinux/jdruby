@@ -244,7 +244,7 @@ fn parse() -> Opts {
         match a.as_str() {
             "-v" | "--version" => {
                 println!("{VERSION}");
-                if a == "--version" || it.peek().is_none() {
+                if a == "--version" || (it.peek().is_none() && o.inline.is_empty()) {
                     exit(0);
                 }
                 o.warn = Some(2);
@@ -283,6 +283,11 @@ fn parse() -> Opts {
                 o.release = true
             }
             "--" => {
+                // -e code -- a b: everything after `--` is ARGV (ruby -e 'p ARGV' -- --seed 7)
+                if !o.inline.is_empty() && !o.build {
+                    o.args.extend(it.by_ref());
+                    break;
+                }
                 if let Some(s) = it.next() {
                     o.script = Some(s);
                 }
@@ -300,10 +305,18 @@ fn parse() -> Opts {
             s if s == "--disable-gems" || s.starts_with("--disable=") || s.starts_with("--enable=") || s == "--enable-gems" => {
                 let on = s.starts_with("--enable");
                 let what = s.split_once('=').map(|x| x.1).unwrap_or("gems");
-                if what.split(',').any(|w| w == "frozen-string-literal" || w == "frozen_string_literal") {
+                // CRuby ruby.c feature names: a unique prefix is enough (`--disable=gem`,
+                // used by rspec-support's library_wide_checks); `-` and `_` are the same
+                let feature = |w: &str| -> String {
+                    const NAMES: [&str; 9] = ["gems", "error_highlight", "did_you_mean", "syntax_suggest", "rubyopt", "frozen_string_literal", "yjit", "rjit", "all"];
+                    let w = w.replace('-', "_");
+                    let hits: Vec<&str> = NAMES.iter().copied().filter(|n| n.starts_with(w.as_str())).collect();
+                    if hits.len() == 1 { hits[0].to_string() } else { w }
+                };
+                if what.split(',').any(|w| feature(w) == "frozen_string_literal") {
                     fsl_set(on);
                 }
-                if what.split(',').any(|w| w == "gems" || w == "all") {
+                if what.split(',').any(|w| { let f = feature(w); f == "gems" || f == "all" }) {
                     o.gems = Some(on);
                 }
             }
@@ -573,6 +586,37 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
         }
         return jdruby_capi::load_extension(th, path);
     }
+    // cg28: a warm require of an installed file (gems, stdlib) whose HIR cache entry
+    // matches its size and mtime runs without reading the source: lazy defs re-read
+    // it from disk on their first call anyway (LazySrc::Disk)
+    if tier() != 2 && !tracing() && lazy_def_on() && AOT_FILES.get().is_none() {
+        if let Some((p, size, mtime)) = hir_cache_nosrc(path) {
+            let has_lazy = !p.lazy.is_empty();
+            let m = jdruby_interp::load(p);
+            if has_lazy {
+                let ls = std::sync::Arc::new(LazySrc::Disk { path: PathBuf::from(path), size, mtime });
+                let (l2, p2) = (ls.clone(), path.to_string());
+                jdruby_interp::set_relower(
+                    m,
+                    Box::new(move |part: Option<jdruby_interp::Partial>| {
+                        if part.is_some() {
+                            return None;
+                        }
+                        lower_required_opts(&l2.get().ok()?, &p2, true).ok()
+                    }),
+                );
+                jdruby_interp::set_lazy_def(m, lazy_hook_for(path, ls, None));
+            } else {
+                let src = match std::fs::read(path) {
+                    Ok(s) => s,
+                    Err(e) => return Err(th.raise(vm().c.load_error, format!("cannot load such file -- {path} ({e})"))),
+                };
+                jdruby_interp::set_relower(m, relower_for(path, &src, false));
+            }
+            let (r, _) = unsafe { jdruby_interp::run_entry(m, th.head_ptr(), vm().main_obj, vm().top_cref) };
+            return jdruby_runtime::chk(r);
+        }
+    }
     let src = match jdruby_runtime::vfs::get(path).map(|d| Ok(d.to_vec())).unwrap_or_else(|| std::fs::read(path)) {
         Ok(s) => s,
         Err(e) => return Err(th.raise(vm().c.load_error, format!("cannot load such file -- {path} ({e})"))),
@@ -677,7 +721,12 @@ fn eval_hook(
     };
     // cg24: defs of string evals without a binding (module_eval/class_eval
     // code generators) are lowered on their first call too
-    let lazy = binding.is_nil() && lazy_def_on() && (tier() != 2 || tracing()) && !jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed);
+    // cg29: also evals with a binding (`class_eval(str)` passes the caller's,
+    // e.g. ActiveSupport `delegate`): a def body never sees outer locals.
+    // `JDRUBY_LAZY_EVAL_BINDING=0`: only binding-free evals.
+    static LEB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let leb = *LEB.get_or_init(|| std::env::var("JDRUBY_LAZY_EVAL_BINDING").as_deref() != Ok("0"));
+    let lazy = (binding.is_nil() || leb) && lazy_def_on() && (tier() != 2 || tracing()) && !jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed);
     let lopts = jdruby_lower::LowerOptions {
         file: file.to_string(),
         is_eval: true,
@@ -945,6 +994,36 @@ fn build_load_path(o: &Opts) -> Vec<String> {
             v.push(d);
         }
     }
+    // cg29: bundled gems (stdlib-4.0/gems/<abi>/gems/<name>-<ver>/lib, as
+    // installed by CRuby): an executable has no RubyGems activation, so the
+    // highest version's lib/ of each joins the build load path (ostruct, logger...)
+    let mut extra = vec![];
+    for d in v.clone() {
+        let Ok(abis) = std::fs::read_dir(Path::new(&d).join("gems")) else { continue };
+        for abi in abis.flatten() {
+            let Ok(gems) = std::fs::read_dir(abi.path().join("gems")) else { continue };
+            let mut best: std::collections::BTreeMap<String, (Vec<(u64, String)>, PathBuf)> = Default::default();
+            for g in gems.flatten() {
+                let n = g.file_name().to_string_lossy().into_owned();
+                let Some((name, ver)) = n.rsplit_once('-') else { continue };
+                let lib = g.path().join("lib");
+                if !lib.is_dir() {
+                    continue;
+                }
+                let k = version_key(ver);
+                if best.get(name).is_none_or(|(bk, _)| *bk < k) {
+                    best.insert(name.to_string(), (k, lib));
+                }
+            }
+            for (_, (_, lib)) in best {
+                let s = std::fs::canonicalize(&lib).unwrap_or(lib).to_string_lossy().into_owned();
+                if !v.contains(&s) && !extra.contains(&s) {
+                    extra.push(s);
+                }
+            }
+        }
+    }
+    v.extend(extra);
     v
 }
 
@@ -1634,13 +1713,50 @@ fn hir_cache_key(abs: &str, size: u64) -> Vec<u8> {
     use std::io::Write;
     let mut h = Vec::new();
     let fsl = jdruby_lower::FROZEN_STRING_LITERAL.load(std::sync::atomic::Ordering::Relaxed);
-    let _ = write!(h, "jdhir {} {} {} {fsl} {}\n{abs}\n", jdruby_ir::ser::VERSION, exe_id_cached(), size, jdruby_lower::lazy_min());
+    let _ = write!(h, "jdhir {} {} {} {fsl} {}\n{abs}\n", jdruby_ir::ser::VERSION, exe_id_cached(), size, jdruby_lower::lazy_min() + (jdruby_lower::fwd_direct() as usize) * 1_000_000_007 + (jdruby_lower::kwflat_on() as usize) * 2_000_000_011);
     h
 }
 
 fn exe_id_cached() -> &'static str {
     static E: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     E.get_or_init(exe_id)
+}
+
+/// cg28: the cached lazy program of installed file `path` (the LazySrc::Disk rule:
+/// absolute, under a gems / stdlib directory, not embedded) when its entry was
+/// written for exactly this size and mtime, with them; None = read the source and
+/// go through lower_required_cached. `JDRUBY_REQUIRE_NOSRC=0`: always read.
+fn hir_cache_nosrc(path: &str) -> Option<(Program, u64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("JDRUBY_REQUIRE_NOSRC").as_deref() != Ok("0") && !matches!(std::env::var("JDRUBY_LAZY_SRC").as_deref(), Ok("mem"))
+    });
+    let installed = path.contains("/gems/") || path.contains("/stdlib") || path.contains("/lib/ruby/");
+    if !on || !installed || !Path::new(path).is_absolute() || jdruby_runtime::vfs::get(path).is_some() {
+        return None;
+    }
+    let dir = hir_cache_dir()?;
+    let m = std::fs::metadata(path).ok()?;
+    let (size, mtime) = (m.len(), m.mtime() * 1_000_000_000 + m.mtime_nsec());
+    let key = hir_cache_key(path, size);
+    let file = dir.join(format!("{:016x}.hir", src_hash(&key)));
+    let d = std::fs::read(&file).ok()?;
+    if d.len() <= key.len() + 24 || !d.starts_with(&key) {
+        return None;
+    }
+    let k = key.len();
+    let em = i64::from_le_bytes(d[k..k + 8].try_into().ok()?);
+    let (body, tail) = d[k + 16..].split_at(d.len() - k - 24);
+    if em != mtime || u64::from_le_bytes(tail.try_into().ok()?) != src_hash(body) {
+        return None;
+    }
+    let p = jdruby_ir::ser::decode(body)?;
+    if p.file != path {
+        return None;
+    }
+    HIR_CACHE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some((p, size, mtime))
 }
 
 /// The lazy program of required file `path` (source `src`), from the cache
@@ -2257,10 +2373,20 @@ fn leave(code: i32) -> ! {
 /// Native policy, -I, -r (shared by both drivers).
 fn startup(o: &Opts) {
     jdruby_native::init(&jdruby_native::Options { policy: o.native.clone(), allow: o.allow_native.clone() });
+    // Coverage.line_stub (compat6): executable lines of a file, compiled but not run
+    unsafe {
+        jdruby_runtime::entry::EXEC_LINES_HOOK = Some(|src, path| {
+            let lopts = jdruby_lower::LowerOptions { file: path.to_string(), ..Default::default() };
+            jdruby_lower::lower(src, &lopts).ok().map(|p| jdruby_lower::executable_lines(&p))
+        });
+    }
     use jdruby_runtime::*;
     let lp = gvar_raw("$LOAD_PATH");
     if is_array(lp) {
-        for i in o.includes.iter().rev() {
+        // CRuby ruby_incpush_expand: one -I value is a ':'-separated path list
+        // (rspec-support's shell_out passes "-I#{$LOAD_PATH.join(':')}")
+        let parts: Vec<String> = o.includes.iter().flat_map(|i| i.split(':').filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>()).collect();
+        for i in parts.iter().rev() {
             let abs = std::fs::canonicalize(i).map(|p| p.to_string_lossy().into_owned()).unwrap_or(i.clone());
             ary(lp).insert(0, str_from(abs));
         }

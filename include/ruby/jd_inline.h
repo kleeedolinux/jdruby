@@ -201,6 +201,11 @@ static inline VALUE rb_struct_define_under(VALUE outer, const char *name, ...) {
     va_list ap; va_start(ap, name); VALUE m = rb_jd_struct_members_va(ap); va_end(ap);
     return rb_jd_struct_define(name, m, outer);
 }
+/* Data.define from C (super: a Data subclass or 0/Qnil = Data) */
+static inline VALUE rb_data_define(VALUE super, ...) {
+    va_list ap; va_start(ap, super); VALUE m = rb_jd_struct_members_va(ap); va_end(ap);
+    return rb_jd_data_define(super, m);
+}
 static inline VALUE rb_struct_new(VALUE klass, ...) {
     long n = RARRAY_LEN(rb_struct_s_members(klass));
     VALUE argv[n > 0 ? n : 1];

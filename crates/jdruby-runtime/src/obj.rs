@@ -200,6 +200,10 @@ pub struct RProc {
 }
 const _: () = assert!(std::mem::offset_of!(RProc, env) == PROC_ENV_OFFSET);
 const _: () = assert!(std::mem::offset_of!(RProc, self_) == PROC_SELF_OFFSET);
+const _: () = assert!(std::mem::offset_of!(RProc, code) == jdruby_abi::PROC_CODE_OFFSET);
+const _: () = assert!(std::mem::offset_of!(RProc, outer_blk) == jdruby_abi::PROC_OUTER_BLK_OFFSET);
+const _: () = assert!(std::mem::offset_of!(RProc, native) == jdruby_abi::PROC_NATIVE_OFFSET);
+const _: () = assert!(std::mem::size_of::<Option<JdFn>>() == 8 && std::mem::size_of::<Option<NativeProcFn>>() == 8);
 
 /// Payload of objects whose state is plain Rust data (Regexp, Time, Method,
 /// Struct, Enumerator, IO, ...).
@@ -238,6 +242,18 @@ pub const INT_HBUF: u64 = 7;
 pub const INT_HIDX: u64 = 8;
 /// Unrendered exception backtrace (exc.rs `bt_capture`).
 pub const INT_BTRAW: u64 = 9;
+/// yj9: plain bytes owned by one typed payload (MatchData group offsets):
+/// no Values (never scanned), never moved. Size word at +16, data at +24.
+pub const INT_RAW: u64 = 10;
+/// New INT_RAW object with `bytes` zeroed data bytes; returns it and the data pointer.
+pub fn raw_buf(bytes: usize) -> (Value, *mut u8) {
+    let size = (24 + bytes + 7) & !7;
+    let p = unsafe { jdruby_gc::alloc(size, Kind::Internal as u64 | INT_RAW << FL_KIND_SHIFT, Value::FALSE) };
+    unsafe {
+        *((p as *mut u8).add(16) as *mut u64) = bytes as u64;
+        (Value::from_ptr(p), (p as *mut u8).add(24))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -405,27 +421,139 @@ pub fn float_val(v: Value) -> f64 {
     if v.is_flonum() { v.as_flonum() } else { rfloat(v).f }
 }
 
+/// yj9 inline payloads: a typed object whose payload type implements
+/// `InlinePayload` keeps it right after its header (`RInline<T>`): no Box,
+/// no malloc, no finalizer (the payload must not need Drop: Rust-heap data
+/// lives in GC objects referenced by Values, traced by `Payload::trace`).
+/// The header's kind bits (low byte) hold `T::TAG` (0 = boxed `RTyped`);
+/// per-tag trace functions and TypeIds are registered on first use.
+/// A kind whose every payload type is inline gets no finalizer at all
+/// (`install_gc_hooks`), so its dead objects are never read by the sweep.
+pub trait InlinePayload: Payload + Clone {
+    /// 1..=63, unique per type (list below).
+    const TAG: u8;
+    /// `dup`/`clone` copies the payload (`Clone`); false = TypeError, like
+    /// a boxed payload whose `clone_payload` is None.
+    const DUP: bool = true;
+}
+/// Registered inline payload tags (keep unique):
+/// 1 TimeData, 2 Rat, 3 Cpx, 4 StructData, 5 MethodObj, 6 Md, 7 Enum, 8 ArithSeq.
+#[repr(C)]
+pub struct RInline<T> {
+    pub b: RBasic,
+    pub p: T,
+}
+type InlineTrace = unsafe fn(*mut Header, &mut Visitor);
+type InlineClone = unsafe fn(Value, Value) -> Value;
+static INLINE_TRACE: [std::sync::atomic::AtomicUsize; 64] = [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
+static INLINE_CLONE: [std::sync::atomic::AtomicUsize; 64] = [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
+static INLINE_TID: [std::sync::OnceLock<std::any::TypeId>; 64] = [const { std::sync::OnceLock::new() }; 64];
+unsafe fn inline_trace<T: InlinePayload>(o: *mut Header, v: &mut Visitor) {
+    (*(o as *mut RInline<T>)).p.trace(v);
+}
+unsafe fn inline_clone<T: InlinePayload>(src: Value, cls: Value) -> Value {
+    let p = (*(src.as_ptr() as *mut RInline<T>)).p.clone();
+    inline_new(cls, kind_of_heap_kind(src), p)
+}
+fn kind_of_heap_kind(v: Value) -> Kind {
+    unsafe { std::mem::transmute::<u8, Kind>(kind_of_heap(v)) }
+}
+#[inline]
+fn inline_register<T: InlinePayload>() {
+    const { assert!(T::TAG != 0 && T::TAG < 64 && !std::mem::needs_drop::<T>()) };
+    let i = T::TAG as usize;
+    if INLINE_TRACE[i].load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        let tid = *INLINE_TID[i].get_or_init(std::any::TypeId::of::<T>);
+        assert!(tid == std::any::TypeId::of::<T>(), "jdruby: inline payload tag {i} used twice");
+        if T::DUP {
+            INLINE_CLONE[i].store(inline_clone::<T> as InlineClone as usize, std::sync::atomic::Ordering::Release);
+        }
+        INLINE_TRACE[i].store(inline_trace::<T> as InlineTrace as usize, std::sync::atomic::Ordering::Release);
+    }
+}
+/// `JDRUBY_INLINE_PAYLOAD=0`: every typed object boxes its payload (old
+/// layout, finalizers on all typed kinds).
+pub fn inline_payload_on() -> bool {
+    static V: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("JDRUBY_INLINE_PAYLOAD").as_deref() != Ok("0");
+            V.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+/// New typed object of `kind` with payload `p` inline (boxed when
+/// `JDRUBY_INLINE_PAYLOAD=0`).
+pub fn inline_new<T: InlinePayload>(class: Value, kind: Kind, p: T) -> Value {
+    if !inline_payload_on() {
+        return typed_new(class, kind, Box::new(p));
+    }
+    inline_register::<T>();
+    let size = (std::mem::size_of::<RInline<T>>() + 7) & !7;
+    let v = alloc_raw(size, kind, class);
+    unsafe { std::ptr::write(&mut (*(v.as_ptr() as *mut RInline<T>)).p, p) };
+    set_kbits(v, T::TAG as u64);
+    v
+}
+/// Kinds whose objects are `RTyped` (boxed payload) or `RInline`.
+#[inline(always)]
+pub fn is_typed_kind(k: u8) -> bool {
+    k == Kind::Regexp as u8
+        || k == Kind::MatchData as u8
+        || k == Kind::Method as u8
+        || k == Kind::Struct as u8
+        || k == Kind::Rational as u8
+        || k == Kind::Complex as u8
+        || k == Kind::Io as u8
+        || k == Kind::Binding as u8
+        || k == Kind::Thread as u8
+        || k == Kind::Fiber as u8
+        || k == Kind::Enumerator as u8
+        || k == Kind::Time as u8
+        || k == Kind::Set as u8
+        || k == Kind::Data as u8
+}
+/// Inline payload tag of a typed object (0 = boxed or no payload).
+#[inline(always)]
+pub fn inline_tag(v: Value) -> usize {
+    (kbits(v) & 0x3f) as usize
+}
+/// `dup`/`clone` of a typed object's payload into a new object of class
+/// `cls` (`None`: not copyable).
+pub fn typed_dup(v: Value, cls: Value) -> Option<Value> {
+    if !is_typed_kind(kind_of_heap(v)) {
+        return None;
+    }
+    let t = inline_tag(v);
+    if t != 0 {
+        let f = INLINE_CLONE[t].load(std::sync::atomic::Ordering::Acquire);
+        if f != 0 {
+            let f: InlineClone = unsafe { std::mem::transmute(f) };
+            return Some(unsafe { f(v, cls) });
+        }
+        return None;
+    }
+    let p = rtyped(v).p.as_ref().and_then(|p| p.clone_payload())?;
+    Some(typed_new(cls, kind_of_heap_kind(v), p))
+}
 /// Typed payload access; `None` if `v` has no payload of type `T`.
 pub fn typed<T: Payload>(v: Value) -> Option<&'static mut T> {
     if !v.is_heap() {
         return None;
     }
-    match kind_of_heap(v) {
-        k if k == Kind::Regexp as u8
-            || k == Kind::MatchData as u8
-            || k == Kind::Method as u8
-            || k == Kind::Struct as u8
-            || k == Kind::Rational as u8
-            || k == Kind::Complex as u8
-            || k == Kind::Io as u8
-            || k == Kind::Binding as u8
-            || k == Kind::Thread as u8
-            || k == Kind::Fiber as u8
-            || k == Kind::Enumerator as u8
-            || k == Kind::Time as u8
-            || k == Kind::Set as u8
-            || k == Kind::Data as u8 => {}
-        _ => return None,
+    if !is_typed_kind(kind_of_heap(v)) {
+        return None;
+    }
+    let t = inline_tag(v);
+    if t != 0 {
+        if INLINE_TID[t].get() != Some(&std::any::TypeId::of::<T>()) {
+            return None;
+        }
+        remember_obj(v);
+        return Some(unsafe { &mut (*(v.as_ptr() as *mut RInline<T>)).p });
     }
     let p = rtyped(v).p.as_mut()?;
     let a: &mut dyn Any = &mut **p;
@@ -532,10 +660,13 @@ pub fn new_object_kind(class: Value, kind: Kind) -> Value {
 pub const ENC_UTF8: u64 = 0;
 pub const ENC_BINARY: u64 = 1;
 pub const ENC_ASCII: u64 = 2;
-/// Inline byte capacity for a new String of `n` bytes (0 = buffer).
+/// Inline byte capacity for a new String of `n` bytes (8 = buffer: the
+/// first inline word holds the shared offset of a copy-on-write String,
+/// buf.rs `is_shared`; never less than 8).
 #[inline(always)]
 fn str_icap(n: usize) -> usize {
-    if n <= str_inline_max() { (n + 7 & !7).max(8) } else { 0 }
+    // (+1: the hidden NUL byte after the capacity, buf.rs `term`)
+    if n <= str_inline_max() { (n + 8 & !7).max(8) } else { 8 }
 }
 /// yj8: Strings up to this many bytes keep them inside the object (one
 /// allocation; CRuby embeds up to ~640 B with variable-width slots). Was 64:
@@ -573,6 +704,42 @@ pub fn str_new_class(b: &[u8], enc: u64, class: Value) -> Value {
     rstr(v).s.extend_from_slice(b);
     v
 }
+/// yj9 `JDRUBY_COW=0`: substrings/dups always copy (no shared buffers).
+#[inline]
+pub fn cow_on() -> bool {
+    static V: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("JDRUBY_COW").as_deref() != Ok("0");
+            V.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+/// New plain String (class String, encoding `enc`) of bytes `[start, start
+/// + len)` of String `src`. Longer than the inline limit and `src` holding
+/// a buffer: both share it copy-on-write (buf.rs `share_into`), O(1).
+pub fn str_sub_shared(src: Value, start: usize, len: usize, enc: u64) -> Value {
+    str_sub_shared_class(src, start, len, enc, vm().c.string)
+}
+pub fn str_sub_shared_class(src: Value, start: usize, len: usize, enc: u64, class: Value) -> Value {
+    if len > str_inline_max() && cow_on() && !rstr(src).s.is_inline() {
+        let v = alloc_raw(owner_size::<u8>(8), Kind::String, class);
+        unsafe { rstr(v).s.init(8) };
+        set_kbits(v, enc);
+        // (the allocation may have collected: read `src` after it)
+        if rstr(src).s.share_into(&mut rstr(v).s, start, len) {
+            return v;
+        }
+        let s = &rstr(src).s;
+        let tmp = s[start..start + len].to_vec();
+        rstr(v).s.extend_from_slice(&tmp);
+        return v;
+    }
+    str_new_class(&rstr(src).s[start..start + len], enc, class)
+}
 pub fn str_new(b: &[u8]) -> Value {
     str_new_class(b, ENC_UTF8, vm().c.string)
 }
@@ -595,7 +762,32 @@ pub fn str_lossy(v: Value) -> String {
 /// Inline element capacity of a new Array for `n` elements (0 = buffer).
 #[inline(always)]
 fn ary_icap(n: usize) -> usize {
-    if n == 0 { ARY_EMPTY_ICAP } else if n <= ARY_INLINE_MAX { n } else { 0 }
+    // (yj9: never 0: the first inline word holds the shared offset of a
+    // copy-on-write Array, buf.rs `is_shared`)
+    if n == 0 { ARY_EMPTY_ICAP } else if n <= ARY_INLINE_MAX { n } else { 1 }
+}
+/// New Array of class `class` holding elements `[start, start + len)` of
+/// `src`. Above the inline limit, with `src` holding a buffer, both share it
+/// copy-on-write (buf.rs `share_into`): O(1), no copy.
+pub fn ary_sub_shared(src: Value, start: usize, len: usize, class: Value) -> Value {
+    if len > ARY_INLINE_MAX && cow_on() && !rary(src).v.is_inline() {
+        let a = alloc_raw(owner_size::<Value>(1), Kind::Array, class);
+        unsafe { rary(a).v.init(1) };
+        // (the allocation may have collected: read `src` after it)
+        if rary(src).v.share_into(&mut rary(a).v, start, len) {
+            ary_inherit(a, src);
+            return a;
+        }
+    }
+    // one copy, read after the allocation (it may collect and move `src`'s buffer)
+    let a = ary_with_capacity(len, class);
+    let d = &mut rary(a).v;
+    unsafe {
+        std::ptr::copy_nonoverlapping(rary(src).v.as_slice()[start..start + len].as_ptr(), d.as_mut_ptr_raw(), len);
+        d.set_len(len);
+    }
+    ary_inherit(a, src);
+    a
 }
 pub const ARY_EMPTY_ICAP: usize = 3;
 pub const ARY_INLINE_MAX: usize = 16;
@@ -605,6 +797,11 @@ pub fn ary_with_capacity(cap: usize, class: Value) -> Value {
     let icap = ary_icap(cap);
     let a = alloc_raw(owner_size::<Value>(icap), Kind::Array, class);
     unsafe { rary(a).v.init(icap) };
+    // yj11: an empty Array is both packed kinds (vacuously); the first
+    // stores keep the one they fit (buf.rs unpack_for)
+    if ary_strategies_on() {
+        jdruby_gc::fl_set(a, crate::buf::ARY_PACKED);
+    }
     if cap > icap {
         rary(a).v.reserve_exact(cap);
     }
@@ -619,7 +816,52 @@ pub fn ary_from_slice_class(s: &[Value], class: Value) -> Value {
         std::ptr::copy_nonoverlapping(s.as_ptr(), v.as_mut_ptr_raw(), s.len());
         v.set_len(s.len());
     }
+    ary_pack(a);
     a
+}
+/// yj11 `JDRUBY_ARRAY_STRATEGIES=0`: every Array stays GENERIC.
+#[inline]
+pub fn ary_strategies_on() -> bool {
+    static V: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("JDRUBY_ARRAY_STRATEGIES").as_deref() != Ok("0");
+            V.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+/// yj11: `a` holds a slice of `src`'s elements: it gets `src`'s strategy.
+#[inline]
+pub fn ary_inherit(a: Value, src: Value) {
+    let p = rary(src).v.packed();
+    let fl = unsafe { (*a.as_ptr()).flags } & crate::buf::ARY_PACKED;
+    if fl != p {
+        jdruby_gc::fl_clear(a, crate::buf::ARY_PACKED);
+        if p != 0 && !rary(a).v.is_empty() {
+            jdruby_gc::fl_set(a, p);
+        }
+    }
+}
+/// yj11: give a freshly built Array the packed strategy its elements fit
+/// (buf.rs ARY_PACK_FIX / ARY_PACK_FLO). Constructors only.
+#[inline]
+pub fn ary_pack(a: Value) {
+    let v = &rary(a).v;
+    if v.is_empty() || !ary_strategies_on() || v.is_shared() {
+        return;
+    }
+    let (mut fx, mut fl) = (true, true);
+    for x in v.iter() {
+        fx &= x.is_fixnum();
+        fl &= x.is_flonum();
+        if !fx && !fl {
+            return;
+        }
+    }
+    jdruby_gc::fl_set(a, if fx { crate::buf::ARY_PACK_FIX } else { crate::buf::ARY_PACK_FLO });
 }
 pub fn ary_from_slice(s: &[Value]) -> Value {
     ary_from_slice_class(s, vm().c.array)
@@ -650,9 +892,7 @@ pub fn ary_ref(v: Value) -> &'static AryVec {
 }
 #[inline]
 pub fn ary_set(a: Value, i: usize, x: Value) {
-    let v = &mut rary(a).v;
-    v[i] = x;
-    v.set_barrier(i, x);
+    rary(a).v.set_at(i, x);
 }
 /// Replaces all elements (sort!/replace/uniq!...).
 pub fn ary_replace(a: Value, v: Vec<Value>) {
@@ -667,9 +907,27 @@ pub fn ary_push(a: Value, x: Value) {
     rary(a).v.push(x);
 }
 pub fn hash_new_class(class: Value) -> Value {
-    let h = alloc_raw(std::mem::size_of::<RHash>(), Kind::Hash, class);
-    unsafe { std::ptr::write(&mut rhash(h).h, HashData::new()) };
+    // yj8: an empty Hash keeps room for a few entries inside the object
+    // (CRuby: ar_table in the slot): the first inserts make no INT_HBUF
+    // buffer (Rails: 0.8M entry buffers per server run). JDRUBY_HASH_ICAP=0: old.
+    let icap = hash_empty_icap();
+    let h = alloc_raw(std::mem::size_of::<RHash>() + icap * std::mem::size_of::<crate::hash::Entry>(), Kind::Hash, class);
+    unsafe {
+        std::ptr::write(&mut rhash(h).h, HashData::new());
+        rhash(h).h.init_inline(icap);
+    }
     h
+}
+#[inline(always)]
+fn hash_empty_icap() -> usize {
+    static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let v = V.load(std::sync::atomic::Ordering::Relaxed);
+    if v != usize::MAX {
+        return v;
+    }
+    let v = std::env::var("JDRUBY_HASH_ICAP").ok().and_then(|s| s.parse::<usize>().ok()).map_or(4, |n| n.min(crate::hash::HASH_INLINE_MAX));
+    V.store(v, std::sync::atomic::Ordering::Relaxed);
+    v
 }
 pub fn hash_new() -> Value {
     hash_new_class(vm().c.hash)
@@ -716,6 +974,9 @@ pub fn hash_with_capacity(n: usize) -> Value {
 /// `hash_with_capacity` for a given class (`dup` of a Hash subclass sizes
 /// the copy exactly: `hash_with_capacity_class(hash_len(src), cls)`).
 pub fn hash_with_capacity_class(n: usize, class: Value) -> Value {
+    if n == 0 {
+        return hash_new_class(class);
+    }
     let icap = if n <= crate::hash::HASH_INLINE_MAX { n } else { 0 };
     let h = alloc_raw(std::mem::size_of::<RHash>() + icap * std::mem::size_of::<crate::hash::Entry>(), Kind::Hash, class);
     unsafe {
@@ -896,12 +1157,25 @@ unsafe fn tr_env(o: *mut Header, v: &mut Visitor) {
 }
 unsafe fn tr_typed(o: *mut Header, v: &mut Visitor) {
     tr_basic(o, v);
+    let t = (((*o).flags >> FL_KIND_SHIFT) & 0x3f) as usize;
+    if t != 0 {
+        let f = INLINE_TRACE[t].load(std::sync::atomic::Ordering::Acquire);
+        if f != 0 {
+            let f: InlineTrace = std::mem::transmute(f);
+            f(o, v);
+        }
+        return;
+    }
     if let Some(p) = &mut (*(o as *mut RTyped)).p {
         p.trace(v);
     }
 }
 unsafe fn fin_typed(o: *mut Header) {
     fin_basic(o);
+    if (*o).flags >> FL_KIND_SHIFT & 0x3f != 0 {
+        // inline payload: nothing to drop
+        return;
+    }
     if let Some(p) = &(*(o as *mut RTyped)).p {
         let ext = p.external_size();
         if ext != 0 {
@@ -1017,7 +1291,10 @@ pub(crate) fn install_gc_hooks() {
         Kind::Set,
         Kind::Data,
     ] {
-        k(kd as u8, Some(tr_typed), Some(fin_typed));
+        // yj9: kinds whose payload types are all InlinePayload have nothing
+        // to drop: no finalizer, the sweep never reads their dead objects
+        let all_inline = inline_payload_on() && matches!(kd, Kind::Time | Kind::Rational | Kind::Complex | Kind::Method | Kind::MatchData);
+        k(kd as u8, Some(tr_typed), if all_inline { None } else { Some(fin_typed) });
     }
     install_move_hooks();
 }
@@ -1071,3 +1348,7 @@ fn install_move_hooks() {
         }
     }
 }
+
+/// RSTRUCT_SET on a Data instance from C (jdruby-capi rb_struct_aset; Data has no #[]=):
+/// set by core (struct_.rs init_data). Returns false when `obj` is not a struct payload.
+pub static mut STRUCT_SET_HOOK: Option<fn(Value, usize, Value) -> bool> = None;

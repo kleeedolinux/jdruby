@@ -4,7 +4,7 @@ bb0:
   %0 = def :f fn1
   ret %0
 
-fn1 Method "f" line=1 parent=fn0 (rest kwrest block ...) nregs=12
+fn1 Method "f" line=1 parent=fn0 (rest kwrest block ...) nregs=10
 bb0:
   poll
   line 1
@@ -13,11 +13,8 @@ bb0:
   %5 = 1
   push %4, %5
   %6 = %0
-  %7 = splat %6
-  concat %4, %7
-  %8 = %1
-  %9 = {}
-  merge %9, %8
-  %10 = %2
-  %11 = send %3.g(%4, %9) &%10 [fcall,splat,kw]
-  ret %11
+  concat %4, %6
+  %7 = %1
+  %8 = %2
+  %9 = send %3.g(%4, %7) &%8 [fcall,splat,kw]
+  ret %9

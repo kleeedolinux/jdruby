@@ -417,6 +417,15 @@ fn enc_for(i: &Io) -> u64 {
 fn mkstr(i: &Io, b: Vec<u8>) -> Value {
     str_from_vec(b, enc_for(i))
 }
+/// Character reads of an IO with an internal encoding return strings transcoded from the
+/// external one (CRuby io_enc_str / READ_CHAR_PENDING path; ruby/spec core/io/read_spec
+/// "with internal encoding"): `IO#read` (no length), gets/each_line/readlines.
+fn transcode_in(th: &mut Thread, int: Option<u64>, v: Value) -> R {
+    match int {
+        Some(e) if str_enc(v) != e && str_enc(v) != ENC_BINARY => call(th, v, intern("encode"), &[crate::string::enc_object(e)]),
+        _ => Ok(v),
+    }
+}
 
 // ---- line-reading arguments -----------------------------------------------------------------
 struct LineArgs {
@@ -493,7 +502,8 @@ fn next_line(th: &mut Thread, s: Value, la: &LineArgs) -> R<Option<Value>> {
             let l = chomp_line(l, la);
             let v = mkstr(i, l);
             gvar_set_lineno(i.lineno);
-            Ok(Some(v))
+            let int = i.int_enc;
+            Ok(Some(transcode_in(th, int, v)?))
         }
         Ok(None) => Ok(None),
         Err(e) => Err(sys_err(th, e, "")),
@@ -519,7 +529,16 @@ fn io_write(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     writable(th, s)?;
     let mut n = 0;
     for &v in a {
-        let st = to_s(th, v)?;
+        let mut st = to_s(th, v)?;
+        // CRuby do_writeconv: an IO with an external encoding writes Strings of another
+        // (non-binary) encoding transcoded into it (compat7: core/io/write_spec)
+        let ext = writable(th, s)?.ext_enc;
+        if let Some(e) = ext {
+            let se = str_enc(st);
+            if e != ENC_BINARY && se != e {
+                st = call_str(th, st, "encode", &[crate::string::enc_object(e)])?;
+            }
+        }
         let b = str_bytes(st).to_vec();
         n += b.len();
         let i = writable(th, s)?;
@@ -532,6 +551,16 @@ fn io_write(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn io_puts(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let out = crate::kernel::puts_bytes(th, a)?;
+    // CRuby rb_io_puts goes through #write: a redefined write (singleton, subclass) sees
+    // the output (ruby/spec core/io/puts_spec ScratchPad writers; compat7)
+    let w = intern("write");
+    let mine = find_method(class_of(s), w);
+    if mine.is_some() && mine != find_method(vm().c.io, w) {
+        if !out.is_empty() {
+            call(th, s, w, &[str_from_vec(out, ENC_UTF8)])?;
+        }
+        return Ok(Value::NIL);
+    }
     let i = writable(th, s)?;
     if let Err(e) = i.write_bytes(&out) {
         return Err(sys_err(th, e, ""));
@@ -559,6 +588,14 @@ fn io_print(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if !ors.is_nil() {
         parts.push(ors);
     }
+    let w = intern("write");
+    let mine = find_method(class_of(s), w);
+    if mine.is_some() && mine != find_method(vm().c.io, w) {
+        for p in parts {
+            call(th, s, w, &[p])?;
+        }
+        return Ok(Value::NIL);
+    }
     io_write(th, s, &parts, Value::NIL)?;
     Ok(Value::NIL)
 }
@@ -581,6 +618,16 @@ fn io_read(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         _ => None,
     };
     let outbuf = a.get(1).copied().filter(|v| !v.is_nil());
+    // CRuby io_setstrbuf: the buffer is converted (to_str) and checked for frozen before
+    // anything is read, also at EOF and for length 0 (puma test_null_io conformance)
+    let outbuf = match outbuf {
+        Some(o) => {
+            let o = expect_str(th, o)?;
+            check_frozen(th, o)?;
+            Some(o)
+        }
+        None => None,
+    };
     let i = readable(th, s)?;
     let r = match len {
         Some(n) => i.read_n_exact(n),
@@ -597,6 +644,20 @@ fn io_read(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
     }
     let enc = if len.is_some() { ENC_BINARY } else { enc_for(i) };
+    if len.is_none() {
+        // read-all is a character read: transcoded to the internal encoding if there is
+        // one, and an out buffer takes the result's encoding (CRuby io_read / read_all)
+        let int = i.int_enc;
+        let v = transcode_in(th, int, str_from_vec(b, enc))?;
+        if let Some(o) = outbuf {
+            let o = expect_str(th, o)?;
+            let bytes = rstr(v).s.to_vec();
+            str_replace_bytes(o, &bytes);
+            set_kbits(o, str_enc(v));
+            return Ok(o);
+        }
+        return Ok(v);
+    }
     if let Some(o) = outbuf {
         let o = expect_str(th, o)?;
         str_replace_bytes(o, &b);
@@ -1014,41 +1075,121 @@ fn mode_from_flags(f: i32) -> Mode {
     Mode { flags: f, r: acc == sys::O_RDONLY || acc == sys::O_RDWR, w: acc == sys::O_WRONLY || acc == sys::O_RDWR, bin: false, ext: None, int_: None, bom: false }
 }
 /// Mode from the positional mode arg plus `mode:`/`flags:`/`binmode:`/`encoding:` keywords.
+/// CRuby rb_io_extract_modeenc: the positional mode and `mode:` exclude each other; the
+/// mode is an Integer (or #to_int) or a String (#to_str, not empty); `b`/`t` in the mode vs
+/// `binmode:`/`textmode:`, and `:enc` in the mode vs the encoding keywords, are errors when
+/// given twice; `encoding:` is ignored (with a warning) next to `external_encoding:` /
+/// `internal_encoding:` (ruby/spec core/io/new_spec, open_spec).
 pub(crate) fn mode_arg(th: &mut Thread, m: Option<Value>, kw: Option<Value>, default: &str) -> R<Mode> {
-    let m = match m.filter(|v| !v.is_nil()) {
-        Some(v) => Some(v),
-        None => kw_get(th, kw, "mode")?.filter(|v| !v.is_nil()),
-    };
+    let pos = m.filter(|v| !v.is_nil());
+    let kwm = kw_get(th, kw, "mode")?.filter(|v| !v.is_nil());
+    if pos.is_some() && kwm.is_some() {
+        return Err(th.arg_error("mode specified twice"));
+    }
+    let m = pos.or(kwm);
+    let (mut mode_b, mut mode_t, mut mode_enc) = (false, false, false);
     let mut md = match m {
         None => parse_mode_str(th, default)?,
         Some(v) if is_integer(v) => mode_from_flags(expect_int(th, v)? as i32),
+        Some(v) if !is_string(v) && respond_to(v, intern("to_int"), true) && !respond_to(v, sym::TO_STR, true) => {
+            let n = call(th, v, intern("to_int"), &[])?;
+            mode_from_flags(expect_int(th, n)? as i32)
+        }
         Some(v) => {
             let s = expect_string(th, v)?;
+            if s.is_empty() {
+                return Err(th.arg_error("invalid access mode "));
+            }
+            let head = s.split(':').next().unwrap_or("");
+            mode_b = head.contains('b');
+            mode_t = head.contains('t');
+            mode_enc = s.contains(':');
             parse_mode_str(th, &s)?
         }
     };
     if let Some(f) = kw_get(th, kw, "flags")? {
         md.flags |= expect_int(th, f)? as i32;
     }
-    if kw_get(th, kw, "binmode")?.is_some_and(|v| v.truthy()) {
+    // a given textmode:/binmode: (even false) conflicts with t/b in the mode (CRuby order:
+    // textmode first, then binmode)
+    let (mut fl_t, mut fl_b) = (mode_t, mode_b);
+    if let Some(v) = kw_get(th, kw, "textmode")?.filter(|v| !v.is_nil()) {
+        if fl_t {
+            return Err(th.arg_error("textmode specified twice"));
+        }
+        if fl_b {
+            return Err(th.arg_error("both textmode and binmode specified"));
+        }
+        fl_t = v.truthy();
+    }
+    let mut kb = false;
+    if let Some(v) = kw_get(th, kw, "binmode")?.filter(|v| !v.is_nil()) {
+        if fl_b {
+            return Err(th.arg_error("binmode specified twice"));
+        }
+        if fl_t {
+            return Err(th.arg_error("both textmode and binmode specified"));
+        }
+        kb = v.truthy();
+        fl_b = kb;
+    }
+    let _ = fl_b;
+    if kb {
         md.bin = true;
         if md.ext.is_none() {
             md.ext = Some(ENC_BINARY);
         }
     }
-    for k in ["encoding", "external_encoding"] {
-        if let Some(e) = kw_get(th, kw, k)?.filter(|v| !v.is_nil()) {
-            let s = if is_string(e) { str_lossy(e) } else { let x = to_s(th, e)?; str_lossy(x) };
+    let enc_kw = kw_get(th, kw, "encoding")?.filter(|v| !v.is_nil());
+    let ext_kw = kw_get(th, kw, "external_encoding")?.filter(|v| !v.is_nil());
+    let int_kw = kw_get(th, kw, "internal_encoding")?.filter(|v| !v.is_nil());
+    if mode_enc && (enc_kw.is_some() || ext_kw.is_some() || int_kw.is_some()) {
+        return Err(th.arg_error("encoding specified twice"));
+    }
+    // an Encoding, a String or anything with #to_str
+    let enc_name = |th: &mut Thread, e: Value| -> R<String> {
+        if crate::string::enc_obj_index(e).is_some() {
+            let x = to_s(th, e)?;
+            return Ok(str_lossy(x));
+        }
+        let s = expect_str(th, e)?;
+        Ok(str_lossy(s))
+    };
+    if let Some(e) = enc_kw {
+        let s = enc_name(th, e)?;
+        if ext_kw.is_some() || int_kw.is_some() {
+            let which = if ext_kw.is_some() { "external" } else { "internal" };
+            let msg = format!("{}warning: Ignoring encoding parameter '{}': {}_encoding is used\n", warn_site(th), s, which);
+            call(th, vm().c.warning, intern("warn"), &[str_from(msg)])?;
+        } else {
             let mut it = s.split(':');
             let (bom, first) = split_bom(it.next().unwrap_or(""));
             md.bom = bom;
             md.ext = Some(enc_by_name(th, first)?);
-            if k == "encoding" {
-                if let Some(x) = it.next().filter(|x| !x.is_empty() && *x != "-") {
-                    md.int_ = Some(enc_by_name(th, x)?);
-                }
+            if let Some(x) = it.next().filter(|x| !x.is_empty() && *x != "-") {
+                md.int_ = Some(enc_by_name(th, x)?);
             }
         }
+    }
+    if let Some(e) = ext_kw {
+        let s = enc_name(th, e)?;
+        let (bom, first) = split_bom(&s);
+        md.bom = bom;
+        md.ext = Some(enc_by_name(th, first)?);
+    }
+    if let Some(e) = int_kw {
+        let s = enc_name(th, e)?;
+        if s != "-" {
+            md.int_ = Some(enc_by_name(th, &s)?);
+            // "wb" + internal_encoding: the binary external of "b" alone does not apply
+            if md.bin && enc_kw.is_none() && ext_kw.is_none() && !mode_enc && md.ext == Some(ENC_BINARY) {
+                md.ext = None;
+            }
+        }
+    }
+    // CRuby: newline: decorators make no sense on a binary stream
+    if md.bin && kw_get(th, kw, "newline")?.is_some_and(|v| !v.is_nil()) {
+        return Err(th.arg_error("newline decorator with binary mode"));
     }
     Ok(md)
 }
@@ -1105,15 +1246,37 @@ fn init_io_from(s: Value, fd: i32, md: &Mode, path: Option<String>) {
 fn io_alloc(_th: &mut Thread, c: Value) -> R {
     Ok(typed_new(c, Kind::Io, Io::blank(-1)))
 }
-fn io_initialize(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+/// "file:line: " of the Ruby caller, the prefix of rb_warn messages.
+fn warn_site(th: &Thread) -> String {
+    backtrace(th, 0).first().map(|l| format!("{}: ", l.split(":in ").next().unwrap_or(l))).unwrap_or_default()
+}
+/// CRuby rb_io_s_new: `IO.new { }` / `File.new { }` ignore the block, with a warning.
+fn new_block_warning(th: &mut Thread, s: Value, b: Value) -> R<()> {
+    if !b.is_nil() {
+        let c = class_name(obj_class(s));
+        let msg = format!("{}warning: {}::new() does not take block; use {}::open() instead\n", warn_site(th), c, c);
+        call(th, vm().c.warning, intern("warn"), &[str_from(msg)])?;
+    }
+    Ok(())
+}
+fn io_initialize(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     check_args(th, &a, 1, 2)?;
+    new_block_warning(th, s, b)?;
     let fd = expect_int(th, a[0])? as i32;
     let fl = unsafe { sys::fcntl(fd, sys::F_GETFL) };
     if fl < 0 {
         return Err(sys_err(th, sys::errno(), ""));
     }
-    let md = if a.get(1).is_some() || kw.is_some() { mode_arg(th, a.get(1).copied(), kw, "r")? } else { mode_from_flags(fl) };
+    // the requested access must be a subset of the descriptor's (CRuby: EINVAL)
+    let have = mode_from_flags(fl);
+    // no mode given (only path:/autoclose:/encoding: keywords): the descriptor's own access
+    // mode (CRuby rb_io_initialize: fmode from fcntl F_GETFL; compat7 core/io/path_spec)
+    let dflt = if have.r && have.w { "r+" } else if have.w { "w" } else { "r" };
+    let md = if a.get(1).is_some() || kw.is_some() { mode_arg(th, a.get(1).copied(), kw, dflt)? } else { mode_from_flags(fl) };
+    if (md.r && !have.r) || (md.w && !have.w) {
+        return Err(sys_err(th, 22, ""));
+    }
     init_io_from(s, fd, &md, None);
     if let Some(ac) = kw_get(th, kw, "autoclose")? {
         io(s).unwrap().autoclose = ac.truthy();
@@ -1123,10 +1286,11 @@ fn io_initialize(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
     Ok(Value::NIL)
 }
-fn file_initialize(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+fn file_initialize(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     check_args(th, &a, 1, 3)?;
     if is_integer(a[0]) {
+        new_block_warning(th, s, b)?;
         let mut a2 = a.clone();
         if let Some(k) = kw {
             a2.push(k);
@@ -1134,6 +1298,7 @@ fn file_initialize(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
         return io_initialize(th, s, &a2, Value::NIL);
     }
+    new_block_warning(th, s, b)?;
     let p = path_arg(th, a[0])?;
     let md = mode_arg(th, a.get(1).copied(), kw, "r")?;
     let perm = match a.get(2).copied().or(kw_get(th, kw, "perm")?) {
@@ -1170,20 +1335,37 @@ fn open_with_block(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
     let _g = root_scope();
     root(f);
     let r = yield1(th, b, f);
-    if io(f).is_some_and(|i| !i.closed) {
-        let cr = io_close(th, f, &[], Value::NIL);
-        if r.is_ok() {
-            cr?;
+    // CRuby rb_io_s_open: ensure { io.close } through method dispatch (a user #close runs);
+    // only an IOError "closed stream" from it is ignored; an exception from close replaces
+    // the block's (ruby/spec core/io/open_spec, core/file/open_spec)
+    let saved = if r.is_err() { Some(th.clear_pending()) } else { None };
+    if let Err(e) = call(th, f, intern("close"), &[]) {
+        let p = th.pending();
+        let closed_stream = is_exception(p) && is_a(p, vm().c.io_error) && {
+            let m = call(th, p, intern("message"), &[]).ok();
+            th.clear_pending();
+            m.is_some_and(|m| is_string(m) && str_lossy(m) == "closed stream")
+        };
+        if !closed_stream {
+            if p.is_heap() {
+                th.head.pending = p;
+            }
+            return Err(e);
         }
     }
-    r
+    match saved {
+        Some(p) => {
+            th.head.pending = p;
+            Err(Exc)
+        }
+        None => r,
+    }
 }
 /// Opens `path` (or "|cmd") for the IO.read/write family.
 fn open_for(th: &mut Thread, a0: Value, mode: &str, kw: Option<Value>) -> R<Value> {
+    // Ruby 4.0: IO.read/readlines/foreach/binread no longer run "|cmd" (a plain path:
+    // ENOENT, ruby/spec core/io/read_spec "raises Errno::ENOENT when path starts with a pipe")
     let p = path_arg(th, a0)?;
-    if let Some(cmd) = p.strip_prefix('|') {
-        return crate::process::popen_str(th, cmd, mode);
-    }
     let md = mode_arg(th, None, kw, mode)?;
     let fd = sys_open(th, &p, &md, 0o666)?;
     let f = new_io_fd(vm().c.file, fd, md.r, md.w, Some(p));
@@ -1201,11 +1383,21 @@ fn open_for(th: &mut Thread, a0: Value, mode: &str, kw: Option<Value>) -> R<Valu
 fn s_read(th: &mut Thread, _c: Value, a: &[Value], _b: Value, bin: bool) -> R {
     let (a, kw) = kwargs(th, a);
     check_args(th, &a, 1, 3)?;
+    // offset: nil = 0, negative = ArgumentError (CRuby rb_io_s_read)
+    let off = match a.get(2).copied().filter(|v| !v.is_nil()) {
+        Some(v) => {
+            let o = expect_int(th, v)?;
+            if o < 0 {
+                return Err(th.arg_error(format!("negative offset {} given", o)));
+            }
+            Some(o)
+        }
+        None => None,
+    };
     let f = open_for(th, a[0], if bin { "rb" } else { "r" }, kw)?;
     let _g = root_scope();
     root(f);
-    if let Some(&off) = a.get(2) {
-        let o = expect_int(th, off)?;
+    if let Some(o) = off {
         io_seek(th, f, &[fix(o)])?;
     }
     let len = a.get(1).copied().unwrap_or(Value::NIL);
@@ -1229,15 +1421,69 @@ fn s_write(th: &mut Thread, _c: Value, a: &[Value], _b: Value, bin: bool) -> R {
         (None, true) => "wb",
         (None, false) => "w",
     };
+    // Ruby 4.0: "|cmd" is a file name here too (no subprocess)
     let p = path_arg(th, a[0])?;
-    let f = if let Some(cmd) = p.strip_prefix('|') {
-        crate::process::popen_str(th, cmd, "w")?
+    // keyword options (encoding:, open_args:, newline: ...): open through File.open like
+    // CRuby rb_io_s_write (open_args replaces every other option; without it the default
+    // mode is WRONLY|CREAT (+TRUNC without an offset), binmode for binwrite)
+    let f = if let Some(k) = kw.filter(|&k| hash_len(k) > 0) {
+        let _g = root_scope();
+        let file = vm().c.file;
+        let pv = root(str_from(&p));
+        let oa = kw_get(th, Some(k), "open_args")?.filter(|v| !v.is_nil());
+        let (args, kwh) = if let Some(oa) = oa {
+            let oa = call(th, oa, intern("to_ary"), &[])?;
+            let mut v = vec![pv];
+            if !is_array(oa) {
+                return Err(th.type_error("no implicit conversion into Array"));
+            }
+            v.extend(ary(oa).to_vec());
+            let kwh = match v.last() {
+                Some(&h) if v.len() > 1 && is_hash(h) => {
+                    v.pop();
+                    Some(h)
+                }
+                _ => None,
+            };
+            (v, kwh)
+        } else {
+            let h = root(call(th, k, intern("dup"), &[])?);
+            if kw_get(th, Some(h), "mode")?.is_none_or(|m| m.is_nil()) {
+                let m = sys::O_WRONLY | sys::O_CREAT | if a.get(2).is_none() { sys::O_TRUNC } else { 0 };
+                hash_set(th, h, intern("mode"), fix(m as i64))?;
+            }
+            if bin {
+                hash_set(th, h, intern("binmode"), Value::TRUE)?;
+            }
+            (vec![pv], Some(h))
+        };
+        let mut args = args;
+        let haskw = kwh.is_some();
+        if let Some(h) = kwh {
+            args.push(h);
+        }
+        let f = root(call_kw(th, file, intern("open"), &args, Value::NIL, haskw)?);
+        if let Some(&off) = a.get(2) {
+            let o = expect_int(th, off)?;
+            io_seek(th, f, &[fix(o)])?;
+        }
+        let r = call(th, f, intern("write"), &[a[1]]);
+        io_close(th, f, &[], Value::NIL)?;
+        return r;
     } else {
         let mut md = mode_arg(th, None, kw, mode)?;
         if a.get(2).is_some() {
             md.flags |= sys::O_CREAT;
         }
-        let fd = sys_open(th, &p, &md, 0o666)?;
+        // perm: for a new file, as File.open (puma state_file: perm: 0640)
+        let perm = match kw {
+            Some(k) => match kw_get(th, Some(k), "perm")? {
+                Some(v) if !v.is_nil() => expect_int(th, v)? as u32,
+                _ => 0o666,
+            },
+            None => 0o666,
+        };
+        let fd = sys_open(th, &p, &md, perm)?;
         new_io_fd(vm().c.file, fd, md.r, md.w, Some(p))
     };
     let _g = root_scope();
@@ -1883,6 +2129,7 @@ fn glob_rec(base: &str, prefix: &str, segs: &[&[u8]], flags: i64, out: &mut Vec<
         // zero dirs, then each subdirectory; merged per entry in name order like CRuby's
         // glob_helper (a/b, a/b/2.rb, a/c.rb rather than a/b, a/c.rb, a/b/2.rb)
         let mut here = vec![];
+        let flags = flags | GLOB_MAGIC_SEEN;
         glob_rec(base, prefix, &segs[1..], flags, &mut here);
         let plen = if prefix.is_empty() { 0 } else if prefix.ends_with('/') { prefix.len() } else { prefix.len() + 1 };
         let comp = |r: &str| -> String { r.get(plen..).unwrap_or("").split('/').next().unwrap_or("").to_string() };
@@ -1927,23 +2174,28 @@ fn glob_rec(base: &str, prefix: &str, segs: &[&[u8]], flags: i64, out: &mut Vec<
         return;
     }
     let mut names = list_dir_typed(&full(prefix));
-    if flags & FNM_DOTMATCH != 0 {
+    // CRuby 3.1+: a magic segment starting with "." matches "." (never "..") in a directory
+    // reached through literal segments only (".*" -> ".", "sub/.*" -> "sub/.", but not
+    // "*/.*" or "**/.*"; ruby/spec core/dir/element_reference, compat7)
+    let explicit_dot = flags & GLOB_MAGIC_SEEN == 0 && seg.starts_with(b".");
+    if flags & FNM_DOTMATCH != 0 || explicit_dot {
         names.insert(0, (".".into(), Ent::Dir));
     }
+    let mflags = flags & !GLOB_MAGIC_SEEN;
     // a braced last segment kept by `glob` (after a `**`): its alternatives, matched per entry
     let alts: Vec<Vec<u8>> = if last && seg.contains(&b'{') { expand_braces(seg) } else { vec![seg.to_vec()] };
     for (n, k) in names {
         let ok = alts.iter().any(|seg| {
             let seg = seg.as_slice();
             if n == ".." || (n == "." && (flags & FNM_DOTMATCH == 0 || !last)) {
-                if !(n == "." && seg == b".") {
+                if !(n == "." && (seg == b"." || (explicit_dot && seg.starts_with(b".")))) {
                     return false;
                 }
             }
             if n.starts_with('.') && !seg.starts_with(b".") && flags & FNM_DOTMATCH == 0 {
                 return false;
             }
-            fnmatch_seg(seg, n.as_bytes(), (flags | FNM_DOTMATCH) & !FNM_PATHNAME, true)
+            fnmatch_seg(seg, n.as_bytes(), (mflags | FNM_DOTMATCH) & !FNM_PATHNAME, true)
         });
         if !ok {
             continue;
@@ -1952,10 +2204,12 @@ fn glob_rec(base: &str, prefix: &str, segs: &[&[u8]], flags: i64, out: &mut Vec<
         if last {
             out.push(p);
         } else if ent_is_dir(&full(&p), k) {
-            glob_rec(base, &p, &segs[1..], flags, out);
+            glob_rec(base, &p, &segs[1..], flags | GLOB_MAGIC_SEEN, out);
         }
     }
 }
+/// Internal glob_rec flag: a magic segment or `**` was matched above this directory.
+const GLOB_MAGIC_SEEN: i64 = 1 << 40;
 pub fn glob(pattern: &str, flags: i64, base: Option<&str>) -> Vec<String> {
     let mut out = vec![];
     // CRuby expands braces where it meets them: a braced last segment after `**` is matched
@@ -2414,6 +2668,10 @@ pub fn init() {
         ("reopen", -1, |th, s, a, _| {
             let (a, kw) = kwargs(th, a);
             check_args(th, &a, 1, 2)?;
+            // CRuby io_reopen(io, nfile): the receiver also takes nfile's class (its own
+            // singleton class is dropped: rspec-mocks partial_double "reopened file
+            // object") and its sync mode
+            let other = io(a[0]).map(|o| (o.sync, obj_class(a[0])));
             let (nfd, md, path) = if let Some(o) = io(a[0]) { let _ = o.flush(); (unsafe { sys::dup(o.fd) }, Mode { flags: 0, r: o.can_read, w: o.can_write, bin: o.binmode, ext: o.ext_enc, int_: None, bom: false }, o.path.clone()) } else {
                 let p = path_arg(th, a[0])?;
                 let cur = io(s).map(|i| if i.can_write && i.can_read { "r+" } else if i.can_write { "w" } else { "r" }).unwrap_or("r");
@@ -2430,9 +2688,21 @@ pub fn init() {
             } else {
                 init_io_from(s, nfd, &md, path);
             }
+            if let Some((sync, cls)) = other {
+                if let Some(i) = io(s) {
+                    i.sync = sync;
+                }
+                if hdr(s).class != cls {
+                    hdr(s).class = cls;
+                    wb(s, cls);
+                    jdruby_gc::fl_clear(s, FL_SINGLETON);
+                    vm().hier_serial += 1;
+                    vm().method_serial += 1;
+                }
+            }
             Ok(s)
         }),
-        ("inspect", 0, |_, s, _, _| { let i = io(s).unwrap(); let cn = class_name(obj_class(s)); let p = i.path.clone().unwrap_or_else(|| format!("fd {}", i.fd)); Ok(str_from(format!("#<{}:{}{}>", cn, p, if i.closed { " (closed)" } else { "" }))) }),
+        ("inspect", 0, |_, s, _, _| { let i = io(s).unwrap(); let cn = class_name(obj_class(s)); let s = match (&i.path, i.closed) { (Some(p), true) => format!("{} (closed)", p), (Some(p), false) => p.clone(), (None, true) => "(closed)".to_string(), (None, false) => format!("fd {}", i.fd) }; Ok(str_from(format!("#<{}:{}>", cn, s))) }),
         ("path", 0, |_, s, _, _| Ok(io(s).and_then(|i| i.path.clone()).filter(|p| !p.starts_with('<') || matches!(p.as_str(), "<STDIN>" | "<STDOUT>" | "<STDERR>")).map_or(Value::NIL, str_from))),
         ("to_path", 0, |_, s, _, _| Ok(io(s).and_then(|i| i.path.clone()).map_or(Value::NIL, str_from))),
     ] {
@@ -2695,21 +2965,55 @@ pub fn init() {
     def_s(dc, "glob", -1, |th, _, a, b| {
         let (a, kw) = kwargs(th, a);
         check_args(th, &a, 1, 2)?;
-        let mut flags = if a.len() > 1 { expect_int(th, a[1])? } else { 0 };
-        if let Some(f) = kw_get(th, kw, "flags")? { flags |= expect_int(th, f)?; }
-        let base = match kw_get(th, kw, "base")? { Some(v) if !v.is_nil() => Some(path_arg(th, v)?), _ => None };
-        let sort = kw_get(th, kw, "sort")?.is_none_or(|v| v.truthy());
+        // CRuby dir_s_glob: flags: wins over the positional flags (which is then ignored)
+        let flags = match kw_get(th, kw, "flags")? {
+            Some(f) => expect_int(th, f)?,
+            None => if a.len() > 1 { expect_int(th, a[1])? } else { 0 },
+        };
         let pats = if is_array(a[0]) { ary(a[0]).to_vec() } else { vec![a[0]] };
-        let mut res = vec![];
+        dir_glob(th, pats, flags, kw, b, false)
+    });
+    def_s(dc, "[]", -1, |th, _, a, _| {
+        let (a, kw) = kwargs(th, a);
+        dir_glob(th, a.to_vec(), 0, kw, Value::NIL, true)
+    });
+    fn dir_glob(th: &mut Thread, pats: Vec<Value>, flags: i64, kw: Option<Value>, b: Value, aref: bool) -> R {
+        let base = match kw_get(th, kw, "base")? { Some(v) if !v.is_nil() => Some(path_arg(th, v)?), _ => None };
+        // CRuby dir_glob_option_sort: only true or false
+        let sort = match kw_get(th, kw, "sort")? {
+            None => true,
+            Some(v) if v == Value::TRUE => true,
+            Some(v) if v == Value::FALSE => false,
+            Some(v) => {
+                let i = call_str(th, v, "inspect", &[])?;
+                return Err(th.arg_error(format!("expected true or false as sort: {}", str_lossy(i))));
+            }
+        };
+        let _g0 = root_scope();
+        let out = root(ary_new(vec![]));
         for p in pats {
-            let p = path_arg(th, p)?;
-            for pp in p.split('\0') {
-                let mut m = glob(pp, flags, base.as_deref());
-                if !sort { m.reverse(); }
-                res.extend(m);
+            // CRuby GlobPathValue: an ASCII-incompatible pattern encoding is an error
+            if is_string(p) && !crate::string::enc_info(str_enc(p)).ascii {
+                return Err(crate::string::compat_error(th, str_enc(p), ENC_ASCII));
+            }
+            // the results carry the pattern's encoding (core/dir/shared/glob "preserves the
+            // encoding of the path")
+            let enc = if is_string(p) { str_enc(p) } else { ENC_UTF8 };
+            let p = path_arg_raw(th, p)?;
+            if p.contains('\0') {
+                let _ = aref;
+                return Err(th.arg_error("nul-separated glob pattern is deprecated"));
+            }
+            let mut m = glob(&p, flags, base.as_deref());
+            if !sort { m.reverse(); }
+            for x in m {
+                let v = str_from(x);
+                if enc != ENC_UTF8 {
+                    set_kbits(v, (kbits(v) & !0xff) | enc);
+                }
+                ary_push(out, v);
             }
         }
-        let out = str_list(res);
         if b.truthy() {
             let _g = root_scope();
             root(out);
@@ -2719,7 +3023,6 @@ pub fn init() {
             return Ok(Value::NIL);
         }
         Ok(out)
-    });
-    def_s(dc, "[]", -1, |th, c, a, _| { let (a, kw) = kwargs(th, a); let pats = ary_new(a.clone()); let mut args = vec![pats]; if let Some(k) = kw { args.push(k); th.kw = true; } call(th, c, intern("glob"), &args) });
+    }
     def_s(dc, "tmpdir", 0, |_, _, _, _| Ok(str_from(std::env::var("TMPDIR").ok().filter(|d| std::path::Path::new(d).is_dir()).unwrap_or_else(|| "/tmp".into()))));
 }

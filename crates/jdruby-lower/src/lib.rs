@@ -58,6 +58,19 @@ pub static LAZY_EAGER: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// Defs shorter than this many source bytes stay eager (`JDRUBY_LAZY_MIN`,
 /// default 0): a tiny body costs less HIR than the module a lazy lowering
 /// creates when it is called.
+/// yj8: `f(...)` forwards the hidden `*`/`**` without copying them at the
+/// call site (`JDRUBY_FWD_DIRECT=0`: old Array+Splat / Hash+merge). Part of
+/// the HIR cache key (driver.rs hir_cache_key).
+pub fn fwd_direct() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_FWD_DIRECT").as_deref() != Ok("0"))
+}
+/// al1: `f(a, k: v)` passes keyword values flat + a marker Symbol, no Hash
+/// (runtime args.rs kwflat_names). JDRUBY_KWFLAT=0: always a Hash.
+pub fn kwflat_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_KWFLAT").as_deref() != Ok("0"))
+}
 pub fn lazy_min() -> usize {
     static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var("JDRUBY_LAZY_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -237,7 +250,9 @@ pub fn lower(source: &[u8], opts: &LowerOptions) -> Result<Program, Vec<Diagnost
     let caps = scope::analyze(&root);
     let mut l = lower::Lower::new(&opts.file, caps, opts.outer_scope.clone().unwrap_or_default());
     l.src = source;
-    l.lazy = opts.lazy && opts.outer_scope.as_ref().is_none_or(|s| s.is_empty());
+    // cg29: also under an eval binding: a def body never sees the outer
+    // locals (scope gate), so its slice lowers alone (the driver decides)
+    l.lazy = opts.lazy;
     l.record_defs = opts.record_defs;
     let kind = if opts.is_eval { FuncKind::Eval } else { FuncKind::Top };
     let data = if opts.is_main && !opts.is_eval { pr.data_offset() } else { None };

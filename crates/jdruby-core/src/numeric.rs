@@ -6,14 +6,32 @@ use num_integer::Integer as _;
 use num_traits::{One, Signed, ToPrimitive, Zero, Pow};
 
 // ---- Rational --------------------------------------------------------------------
+/// yj9: inline payload (obj.rs InlinePayload): numerator and denominator as
+/// Integer Values (fixnums for the common case: no allocation, no malloc).
+#[derive(Clone)]
 pub struct Rat {
-    pub num: BigInt,
-    pub den: BigInt,
+    n: Value,
+    d: Value,
+}
+impl Rat {
+    pub fn num(&self) -> BigInt {
+        big_of(self.n)
+    }
+    pub fn den(&self) -> BigInt {
+        big_of(self.d)
+    }
 }
 impl Payload for Rat {
-    fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(Rat { num: self.num.clone(), den: self.den.clone() }))
+    fn trace(&mut self, v: &mut jdruby_gc::Visitor) {
+        v.visit_slot(&mut self.n);
+        v.visit_slot(&mut self.d);
     }
+    fn clone_payload(&self) -> Option<Box<dyn Payload>> {
+        Some(Box::new(self.clone()))
+    }
+}
+impl InlinePayload for Rat {
+    const TAG: u8 = 2;
 }
 pub fn rat_make(n: BigInt, d: BigInt) -> Value {
     let (mut n, mut d) = (n, d);
@@ -26,7 +44,9 @@ pub fn rat_make(n: BigInt, d: BigInt) -> Value {
         n /= &g;
         d /= &g;
     }
-    freeze(typed_new(vm().c.rational, Kind::Rational, Box::new(Rat { num: n, den: d })))
+    // (a Bignum part stays live in a register / on the stack: conservative roots)
+    let (n, d) = (int_from_big(n), int_from_big(d));
+    freeze(inline_new(vm().c.rational, Kind::Rational, Rat { n, d }))
 }
 pub fn rational_new(th: &mut Thread, n: Value, d: Value) -> R {
     let (n, d) = (big_of(expect_integer(th, n)?), big_of(expect_integer(th, d)?));
@@ -39,11 +59,11 @@ fn rat_of(v: Value) -> Option<(BigInt, BigInt)> {
     if is_integer(v) {
         return Some((big_of(v), BigInt::one()));
     }
-    typed::<Rat>(v).map(|r| (r.num.clone(), r.den.clone()))
+    typed::<Rat>(v).map(|r| (r.num(), r.den()))
 }
 fn rat_to_f(v: Value) -> f64 {
     let r = typed::<Rat>(v).unwrap();
-    big_ratio_to_f64(&r.num, &r.den)
+    big_ratio_to_f64(&r.num(), &r.den())
 }
 /// n / d rounded to the nearest double (huge and tiny quotients included).
 pub fn big_ratio_to_f64(n: &BigInt, d: &BigInt) -> f64 {
@@ -227,8 +247,8 @@ fn i_pow(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if let Some(r) = typed::<Rat>(e) {
         // Integer ** Rational: an integral exponent stays exact, else the Float path
         // (a negative base then gives a Complex)
-        if r.den == BigInt::one() {
-            let n = int_from_big(r.num.clone());
+        if r.den() == BigInt::one() {
+            let n = int_from_big(r.num());
             let v = i_pow(th, s, &[n], Value::NIL)?;
             return Ok(if is_integer(v) { rat_make(big_of(v), BigInt::one()) } else { v });
         }
@@ -967,7 +987,7 @@ fn rat_round(th: &mut Thread, s: Value, a: &[Value], mode: char) -> R {
     let r = typed::<Rat>(s).unwrap();
     let p = Pow::pow(BigInt::from(10), nd.unsigned_abs() as u32);
     // x = num/den * 10^nd
-    let (n, d) = if nd >= 0 { (&r.num * &p, r.den.clone()) } else { (r.num.clone(), &r.den * &p) };
+    let (n, d) = if nd >= 0 { (&r.num() * &p, r.den()) } else { (r.num(), &r.den() * &p) };
     let (q, rem) = n.div_mod_floor(&d);
     let k = match mode {
         'f' => q,
@@ -1062,7 +1082,7 @@ fn num_to_q(th: &mut Thread, v: Value) -> R<Q> {
         return Ok(f_exact(float_val(v)));
     }
     if let Some(r) = typed::<Rat>(v) {
-        return Ok((r.num.clone(), r.den.clone()));
+        return Ok((r.num(), r.den()));
     }
     Err(th.type_error(format!("{} can't be coerced into Rational", class_name(obj_class(v)))))
 }
@@ -1836,8 +1856,8 @@ pub fn init() {
     // Rational
     let rat = c.rational;
     undef_method(singleton_class_of(rat).unwrap(), sym::NEW);
-    def(rat, "numerator", 0, |_, s, _, _| Ok(int_from_big(typed::<Rat>(s).unwrap().num.clone())));
-    def(rat, "denominator", 0, |_, s, _, _| Ok(int_from_big(typed::<Rat>(s).unwrap().den.clone())));
+    def(rat, "numerator", 0, |_, s, _, _| Ok(int_from_big(typed::<Rat>(s).unwrap().num())));
+    def(rat, "denominator", 0, |_, s, _, _| Ok(int_from_big(typed::<Rat>(s).unwrap().den())));
     def(rat, "+", 1, |th, s, a, _| rat_binop(th, s, a[0], '+'));
     def(rat, "-", 1, |th, s, a, _| rat_binop(th, s, a[0], '-'));
     def(rat, "*", 1, |th, s, a, _| rat_binop(th, s, a[0], '*'));
@@ -1849,16 +1869,16 @@ pub fn init() {
         let mut o = a[0];
         // an integral Rational exponent counts as an Integer
         if let Some(x) = typed::<Rat>(o) {
-            if x.den.is_one() {
-                o = int_from_big(x.num.clone());
+            if x.den().is_one() {
+                o = int_from_big(x.num());
             }
         }
         if is_integer(o) && !o.is_fixnum() {
-            if r.den.is_one() && (r.num.is_one() || (-r.num.clone()).is_one()) {
+            if r.den().is_one() && (r.num().is_one() || (-r.num()).is_one()) {
                 let odd = big_of(o).is_odd();
-                return Ok(rat_make(if r.num.is_negative() && odd { -BigInt::one() } else { BigInt::one() }, BigInt::one()));
+                return Ok(rat_make(if r.num().is_negative() && odd { -BigInt::one() } else { BigInt::one() }, BigInt::one()));
             }
-            if r.num.is_zero() {
+            if r.num().is_zero() {
                 if big_of(o).is_negative() {
                     return Err(th.raise(vm().c.zero_division_error, "divided by 0"));
                 }
@@ -1870,15 +1890,15 @@ pub fn init() {
             let neg = if is_float(o) {
                 None
             } else if let Some(x) = typed::<Rat>(o) {
-                Some(x.num.is_negative())
+                Some(x.num().is_negative())
             } else {
                 return coerce_bin(th, s, o, intern("**"), "Rational");
             };
-            if r.num.is_zero() && neg == Some(true) {
+            if r.num().is_zero() && neg == Some(true) {
                 return Err(th.raise(vm().c.zero_division_error, "divided by 0"));
             }
             // a negative base with a non-integral exponent gives a Complex (rb_float_pow)
-            if r.num.is_negative() && !(is_float(o) && float_val(o).fract() == 0.0) {
+            if r.num().is_negative() && !(is_float(o) && float_val(o).fract() == 0.0) {
                 let c = crate::complex::cpx_new(float_new(rat_to_f(s)), Value::fixnum(0));
                 return call(th, c, intern("**"), &[o]);
             }
@@ -1886,7 +1906,7 @@ pub fn init() {
         }
         {
             let e = o.as_fixnum();
-            let (n, d) = (Pow::pow(r.num.clone(), e.unsigned_abs() as u32), Pow::pow(r.den.clone(), e.unsigned_abs() as u32));
+            let (n, d) = (Pow::pow(r.num(), e.unsigned_abs() as u32), Pow::pow(r.den(), e.unsigned_abs() as u32));
             if e < 0 {
                 if n.is_zero() {
                     return Err(th.raise(vm().c.zero_division_error, "divided by 0"));
@@ -1896,7 +1916,7 @@ pub fn init() {
             Ok(rat_make(n, d))
         }
     });
-    def(rat, "-@", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(rat_make(-r.num.clone(), r.den.clone())) });
+    def(rat, "-@", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(rat_make(-r.num(), r.den())) });
     def(rat, "==", 1, n_eq);
     def(rat, "<=>", 1, |th, s, a, _| {
         let b = a[0];
@@ -1918,19 +1938,19 @@ pub fn init() {
         Ok(Value::NIL)
     });
     def(rat, "to_f", 0, |_, s, _, _| Ok(float_new(rat_to_f(s))));
-    def(rat, "to_i", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); let q = &r.num / &r.den; Ok(int_from_big(q)) });
+    def(rat, "to_i", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); let q = &r.num() / &r.den(); Ok(int_from_big(q)) });
     def(rat, "truncate", -1, |th, s, a, _| rat_round(th, s, a, 't'));
     def(rat, "floor", -1, |th, s, a, _| rat_round(th, s, a, 'f'));
     def(rat, "ceil", -1, |th, s, a, _| rat_round(th, s, a, 'c'));
     def(rat, "round", -1, |th, s, a, _| rat_round(th, s, a, 'r'));
     def(rat, "to_r", 0, |_, s, _, _| Ok(s));
-    def(rat, "zero?", 0, |_, s, _, _| Ok(bool_v(typed::<Rat>(s).unwrap().num.is_zero())));
-    def(rat, "negative?", 0, |_, s, _, _| Ok(bool_v(typed::<Rat>(s).unwrap().num.is_negative())));
-    def(rat, "positive?", 0, |_, s, _, _| Ok(bool_v(typed::<Rat>(s).unwrap().num.is_positive())));
-    def(rat, "abs", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(rat_make(r.num.abs(), r.den.clone())) });
-    def(rat, "to_s", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(str_from(format!("{}/{}", r.num, r.den))) });
-    def(rat, "inspect", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(str_from(format!("({}/{})", r.num, r.den))) });
-    def(rat, "hash", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(Value::fixnum((jdruby_runtime::fx::hash_bytes(format!("{}/{}", r.num, r.den).as_bytes()) >> 2) as i64)) });
+    def(rat, "zero?", 0, |_, s, _, _| Ok(bool_v(typed::<Rat>(s).unwrap().num().is_zero())));
+    def(rat, "negative?", 0, |_, s, _, _| Ok(bool_v(typed::<Rat>(s).unwrap().num().is_negative())));
+    def(rat, "positive?", 0, |_, s, _, _| Ok(bool_v(typed::<Rat>(s).unwrap().num().is_positive())));
+    def(rat, "abs", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(rat_make(r.num().abs(), r.den())) });
+    def(rat, "to_s", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(str_from(format!("{}/{}", r.num(), r.den()))) });
+    def(rat, "inspect", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(str_from(format!("({}/{})", r.num(), r.den()))) });
+    def(rat, "hash", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(Value::fixnum((jdruby_runtime::fx::hash_bytes(format!("{}/{}", r.num(), r.den()).as_bytes()) >> 2) as i64)) });
     def(rat, "eql?", 1, |_, s, a, _| Ok(bool_v(typed::<Rat>(a[0]).is_some() && rat_cmp(s, a[0]).is_some_and(|o| o.is_eq()))));
     def(rat, "coerce", 1, |th, s, a, _| {
         if is_integer(a[0]) {

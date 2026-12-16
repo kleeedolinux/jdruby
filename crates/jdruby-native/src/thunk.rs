@@ -388,6 +388,11 @@ pub fn reverse(name: &str, sig: &Sig, proc_v: Value) -> String {
     let mut g = G::new();
     let n = sig.args.len();
     let params: Vec<String> = sig.args.iter().enumerate().map(|(i, t)| format!("{}{} %p{i}", t.ll(), t.ext())).collect();
+    // compat7: a callback from a foreign OS thread (libvips, curl, pthreads) borrows the VM
+    // before it boxes anything (lib.rs foreign::enter, as the generic path's with_vm), and
+    // gives it back after unboxing the result
+    g.o(format!("%avend = getelementptr i64, ptr %av, i64 {}", n.max(1)));
+    g.o(format!("%fg = call i32 {}(ptr %avend)", f(h.cb_enter)));
     g.o(format!("%th = call ptr {}()", f(h.cur_thread)));
     for (i, t) in sig.args.iter().enumerate() {
         let v = boxv(&mut g, t, &format!("%p{i}"));
@@ -399,6 +404,7 @@ pub fn reverse(name: &str, sig: &Sig, proc_v: Value) -> String {
     g.o(format!("{r} = call i64 {}(ptr %th, i64 {}, i64 {n}, ptr %av)", f(h.cb_call), proc_v.0 as i64));
     let ret = match &sig.ret {
         Ty::Void => {
+            g.o(format!("call void {}(i32 %fg)", f(h.cb_leave)));
             g.o("ret void");
             "void".to_string()
         }
@@ -413,6 +419,7 @@ pub fn reverse(name: &str, sig: &Sig, proc_v: Value) -> String {
             g.o(format!("call void {}(ptr %th)", f(h.cb_error)));
             g.o(format!("br label %{l2}"));
             g.label(&l2);
+            g.o(format!("call void {}(i32 %fg)", f(h.cb_leave)));
             g.o(format!("ret {} {}", xs[0].1, xs[0].2));
             format!("{}{}", t.ext(), "").trim().to_string() + " " + &xs[0].1
         }

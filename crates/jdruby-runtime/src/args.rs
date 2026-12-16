@@ -1,6 +1,120 @@
 //! Ruby 4.0 argument binding for compiled methods/blocks (`jd_rt_bind_args`).
 use crate::*;
 
+thread_local! {
+    /// al1: (args ptr, len, source Array) of a call whose args are exactly a
+    /// cloned splat (call.rs send_flags); read and cleared by the next
+    /// `bind_args` with a rest param, matched by pointer. JDRUBY_SPLAT_REST=0 off.
+    pub static SPLAT_HINT: std::cell::Cell<(*const Value, usize, Value)> = const { std::cell::Cell::new((std::ptr::null(), 0, Value::NIL)) };
+}
+thread_local! {
+    static KWFLAT: std::cell::RefCell<std::collections::HashMap<u64, Option<&'static [Value]>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+/// al1: flat keyword marker. A literal-keyword call `f(a, k: v, j: w)` is
+/// lowered as args `[a, v, w, :"\x01k\x01j"]` with CALL_KWARGS (lower.rs
+/// args): the last arg is a static Symbol whose name is the key names, each
+/// preceded by 0x01. Returns the key Symbols (cached per marker).
+pub fn kwflat_names(v: Value) -> Option<&'static [Value]> {
+    if !v.is_static_sym() {
+        return None;
+    }
+    KWFLAT.with(|c| {
+        if let Some(r) = c.borrow().get(&v.0) {
+            return *r;
+        }
+        let b = sym_bytes(v);
+        let r: Option<&'static [Value]> = if b == [2u8] {
+            Some(&[])
+        } else if b.len() > 1 && b[0] == 1 {
+            let names: Vec<Value> = b[1..].split(|&x| x == 1).map(intern_bytes).collect();
+            Some(Box::leak(names.into_boxed_slice()))
+        } else {
+            None
+        };
+        c.borrow_mut().insert(v.0, r);
+        r
+    })
+}
+/// Is `args` a flat-keyword argument list (kw flag set by the caller)?
+/// Also the borrowed form `[.., h, :"\x02"]` (`f(**h)`: h passed as is,
+/// never written: readers copy it).
+#[inline]
+pub fn is_kwflat(args: &[Value]) -> bool {
+    match args.last() {
+        Some(&v) => v.is_static_sym() && kwflat_names(v).is_some() && (args.len() >= 2 || !kwflat_names(v).unwrap().is_empty()),
+        None => false,
+    }
+}
+/// The borrowed `**h` operand as a Hash (nil = none), CRuby's to_hash rules.
+pub fn kw_borrowed(th: &mut Thread, h: Value) -> R<Option<Value>> {
+    if h.is_nil() {
+        return Ok(None);
+    }
+    match check_hash(th, h)? {
+        Some(x) => Ok(Some(x)),
+        None => Err(th.type_error(format!("no implicit conversion of {} into Hash", class_name(obj_class(h))))),
+    }
+}
+/// The keyword Hash of flat keywords `args` (`[.., v1..vn, MARK]`), a new
+/// Hash; None for a borrowed empty/nil one (no keywords at all).
+pub fn kwflat_to_hash(th: &mut Thread, args: &[Value]) -> R<Option<Value>> {
+    let names = kwflat_names(args[args.len() - 1]).unwrap();
+    if names.is_empty() {
+        let src = match kw_borrowed(th, args[args.len() - 2])? {
+            Some(s) if hash_len(s) > 0 => s,
+            _ => return Ok(None),
+        };
+        let h = hash_with_capacity(hash_len(src));
+        for (k, v) in hash_pairs(src) {
+            hash_set(th, h, k, v)?;
+        }
+        return Ok(Some(h));
+    }
+    let vals = &args[args.len() - 1 - names.len()..args.len() - 1];
+    let h = hash_with_capacity(names.len());
+    for (k, v) in names.iter().zip(vals) {
+        hash_set(th, h, *k, *v)?;
+    }
+    Ok(Some(h))
+}
+/// `args` with the flat keywords replaced by their Hash (the old calling
+/// convention, for every callee but bind_args), and whether keywords remain.
+/// The Hash is rooted in the caller's innermost root_scope.
+pub fn kwflat_to_args(th: &mut Thread, args: &[Value]) -> R<(Vec<Value>, bool)> {
+    let n = kwflat_names(args[args.len() - 1]).unwrap().len();
+    let cut = if n == 0 { 2 } else { 1 + n };
+    let h = kwflat_to_hash(th, args)?;
+    let mut v = args[..args.len() - cut].to_vec();
+    if let Some(h) = h {
+        v.push(root(h));
+    }
+    Ok((v, h.is_some()))
+}
+pub fn splat_rest_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JDRUBY_SPLAT_REST").map_or(true, |v| v != "0"))
+}
+/// yj8: `JDRUBY_FWD_SHARED=0`: every `(...)` call gets its own empty `*`/`**`.
+fn fwd_shared() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_FWD_SHARED").as_deref() != Ok("0"))
+}
+/// Shared frozen empty Array (0) / Hash (1) of `(...)` methods (vm roots,
+/// pinned: never moved).
+pub fn fwd_empty(which: usize) -> Value {
+    static IX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let i = *IX.get_or_init(|| {
+        let a = freeze(ary_new(vec![]));
+        let h = freeze(hash_new());
+        jdruby_gc::pin_permanent(a);
+        jdruby_gc::pin_permanent(h);
+        let i = vm().roots.len();
+        add_root(a);
+        add_root(h);
+        i
+    });
+    vm().roots[i + which]
+}
 fn kw_list(names: &[Value]) -> String {
     names.iter().map(|n| format!(":{}", sym_str(*n))).collect::<Vec<_>>().join(", ")
 }
@@ -49,20 +163,44 @@ pub fn bind_args(th: &mut Thread, fr: *mut Frame, meta: &FuncMeta, args: &[Value
             return Ok(());
         }
     }
-    let mut pos: Vec<Value> = args.to_vec();
+    // al1: borrow the caller's args; copy only when padded or auto-splatted
+    let mut pos: std::borrow::Cow<[Value]> = std::borrow::Cow::Borrowed(args);
     let mut kwh: Option<Value> = None;
-    if kw && !pos.is_empty() && is_hash(*pos.last().unwrap()) {
+    // al1: flat keywords `[.., v1..vn, MARK]` (kwflat_names): read in place
+    // by name, no Hash; a callee without keyword params gets the Hash
+    let mut kwf: Option<(&'static [Value], &[Value])> = None;
+    let mut kwborrow = false;
+    if kw && is_kwflat(args) {
+        let names = kwflat_names(args[args.len() - 1]).unwrap();
+        if accepts_kw && ps.flags & PARAM_NO_KWARGS == 0 {
+            if names.is_empty() {
+                // `f(**h)`: h read in place (a **rest param copies it)
+                kwh = kw_borrowed(th, args[args.len() - 2])?;
+                kwborrow = true;
+                pos = std::borrow::Cow::Borrowed(&args[..args.len() - 2]);
+            } else {
+                let end = args.len() - 1 - names.len();
+                kwf = Some((names, &args[end..args.len() - 1]));
+                pos = std::borrow::Cow::Borrowed(&args[..end]);
+            }
+        } else {
+            let _g = root_scope();
+            let (v, k) = kwflat_to_args(th, args)?;
+            return bind_args(th, fr, meta, &v, k, locals);
+        }
+    }
+    if kw && kwf.is_none() && !kwborrow && !pos.is_empty() && is_hash(*pos.last().unwrap()) {
         let h = *pos.last().unwrap();
         if ps.flags & PARAM_NO_KWARGS != 0 {
             if hash_len(h) > 0 {
                 return Err(th.arg_error("no keywords accepted"));
             }
-            pos.pop();
+            pos = std::borrow::Cow::Borrowed(&args[..args.len() - 1]);
         } else if accepts_kw {
             kwh = Some(h);
-            pos.pop();
+            pos = std::borrow::Cow::Borrowed(&args[..args.len() - 1]);
         } else if hash_len(h) == 0 {
-            pos.pop();
+            pos = std::borrow::Cow::Borrowed(&args[..args.len() - 1]);
         }
     }
     let req = ps.req as usize;
@@ -72,7 +210,7 @@ pub fn bind_args(th: &mut Thread, fr: *mut Frame, meta: &FuncMeta, args: &[Value
     // block auto-splat
     if !strict && pos.len() == 1 && (ps.flags & PARAM_BLOCK_AUTOSPLAT != 0 || req + post + opt > 1 || has_rest && req + post > 0) {
         if let Some(a) = check_ary(th, pos[0])? {
-            pos = ary(a).clone();
+            pos = std::borrow::Cow::Owned(ary(a).clone());
             if accepts_kw && kwh.is_none() {
                 // a trailing hash in an auto-splatted array is positional in 3.x
             }
@@ -83,7 +221,7 @@ pub fn bind_args(th: &mut Thread, fr: *mut Frame, meta: &FuncMeta, args: &[Value
     if strict {
         if n < min || !has_rest && n > min + opt {
             let mut msg = arity_msg(n, min, if has_rest { -1 } else { (min + opt) as isize });
-            if ps.kw_required > 0 && kwh.is_none() {
+            if ps.kw_required > 0 && kwh.is_none() && kwf.is_none() {
                 let names: Vec<Value> = (0..ps.kw_required as usize).map(|i| Value(unsafe { *ps.kw_names.add(i) })).collect();
                 msg.pop();
                 msg.push_str(&format!("; required keyword{}: {})", if names.len() > 1 { "s" } else { "" }, kw_list_plain(&names)));
@@ -93,9 +231,9 @@ pub fn bind_args(th: &mut Thread, fr: *mut Frame, meta: &FuncMeta, args: &[Value
     } else {
         // procs: pad with nil / drop extras
         if n < min {
-            pos.resize(min, Value::NIL);
+            pos.to_mut().resize(min, Value::NIL);
         } else if !has_rest && n > min + opt {
-            pos.truncate(min + opt);
+            pos.to_mut().truncate(min + opt);
         }
     }
     let n = pos.len();
@@ -108,9 +246,23 @@ pub fn bind_args(th: &mut Thread, fr: *mut Frame, meta: &FuncMeta, args: &[Value
     }
     let rest_start = req + nopt;
     let rest_end = n - post;
+    // yj8: the hidden `*`/`**` of a `(...)` method are read only by
+    // forwarding (lower.rs args, zsuper): empty ones share one frozen object
+    let fwd = ps.flags & PARAM_FORWARD_ALL != 0 && fwd_shared();
     if has_rest {
-        let r = if rest_end > rest_start { pos[rest_start..rest_end].to_vec() } else { Vec::new() };
-        set(ps.rest_slot as usize, ary_new(r));
+        // al1: rest taken straight from a splatted Array (send_flags hint): a
+        // copy-on-write view, no element copy
+        let h = SPLAT_HINT.with(|c| c.replace((std::ptr::null(), 0, Value::NIL)));
+        let r = if let (std::borrow::Cow::Borrowed(_), true) = (&pos, h.0 == args.as_ptr() && rest_end > rest_start && rest_end <= h.1 && is_array(h.2) && ary_ref(h.2).len() == h.1 && ary_ref(h.2)[rest_start] == args[rest_start] && ary_ref(h.2)[rest_end - 1] == args[rest_end - 1]) {
+            ary_sub_shared(h.2, rest_start, rest_end - rest_start, vm().c.array)
+        } else if rest_end > rest_start {
+            ary_new(pos[rest_start..rest_end].to_vec())
+        } else if fwd {
+            fwd_empty(0)
+        } else {
+            ary_new(Vec::new())
+        };
+        set(ps.rest_slot as usize, r);
     }
     let post_slot = req + opt + has_rest as usize;
     for i in 0..post {
@@ -121,12 +273,22 @@ pub fn bind_args(th: &mut Thread, fr: *mut Frame, meta: &FuncMeta, args: &[Value
     if accepts_kw {
         let names: Vec<Value> = (0..ps.kw_count as usize).map(|i| Value(unsafe { *ps.kw_names.add(i) })).collect();
         let mut missing = Vec::new();
-        let rest_h = if ps.kwrest_slot >= 0 { Some(hash_new()) } else { None };
+        let empty_kw = kwh.map_or(kwf.is_none(), |h| hash_len(h) == 0);
+        let rest_h = if ps.kwrest_slot >= 0 { Some(if fwd && empty_kw { fwd_empty(1) } else { hash_new() }) } else { None };
+        // al1: a borrowed `**h` into `**rest` is a dup of h (CRuby 4: keeps
+        // compare_by_identity and the default/default_proc)
+        if let (true, Some(rh), Some(src)) = (kwborrow && !(fwd && empty_kw), rest_h, kwh) {
+            rhash(rh).h.cmp_id = rhash(src).h.cmp_id;
+            rhash(rh).h.default = rhash(src).h.default;
+            rhash(rh).h.default_proc = rhash(src).h.default_proc;
+            wb(rh, rhash(src).h.default);
+            wb(rh, rhash(src).h.default_proc);
+        }
         let mut used = 0usize;
         for (i, &name) in names.iter().enumerate() {
             let v = match kwh {
                 Some(h) => hash_get(th, h, name)?,
-                None => None,
+                None => kwf.and_then(|(nm, vals)| nm.iter().position(|&x| x == name).map(|j| vals[j])),
             };
             match v {
                 Some(v) => {
@@ -160,6 +322,25 @@ pub fn bind_args(th: &mut Thread, fr: *mut Frame, meta: &FuncMeta, args: &[Value
                     if !strict {
                         // procs ignore unknown keywords? No: Ruby raises for procs too.
                     }
+                    let parts: R<Vec<String>> = unknown.iter().map(|k| inspect_str(th, *k)).collect();
+                    let parts = parts?;
+                    return Err(th.arg_error(format!("unknown keyword{}: {}", if parts.len() > 1 { "s" } else { "" }, parts.join(", "))));
+                }
+            }
+        }
+        if let Some((nm, vals)) = kwf {
+            if used < nm.len() {
+                let mut unknown = Vec::new();
+                for (j, &k) in nm.iter().enumerate() {
+                    if names.contains(&k) {
+                        continue;
+                    }
+                    match rest_h {
+                        Some(rh) => hash_set(th, rh, k, vals[j])?,
+                        None => unknown.push(k),
+                    }
+                }
+                if !unknown.is_empty() {
                     let parts: R<Vec<String>> = unknown.iter().map(|k| inspect_str(th, *k)).collect();
                     let parts = parts?;
                     return Err(th.arg_error(format!("unknown keyword{}: {}", if parts.len() > 1 { "s" } else { "" }, parts.join(", "))));

@@ -123,35 +123,47 @@ pub fn set_hooks(h: Hooks) {
 pub struct IFunc {
     /// Must stay the first field: `&IFunc as *const FuncMeta` is the meta.
     pub meta: FuncMeta,
+    // cg29: fields ordered by size (8-byte, then 4-byte, then 1-byte) so
+    // repr(C) adds no padding: 216 B per IFunc instead of 232 (47k on Rails)
     magic: u64,
     module: *const Module,
-    fi: u32,
     /// Decoded ops (null until the first call; `release_code` frees those
     /// of run-once bodies when they return).
     code: std::sync::atomic::AtomicPtr<Code>,
-    /// Run-once bodies (top level, eval entry, class body): `REL_*`.
-    rel: std::sync::atomic::AtomicU8,
-    /// Activations of a `REL_ONCE` function now running.
-    active: AtomicU32,
-    /// Executions of cold send sites of its baseline code (`bl_op_cold`).
-    cold: AtomicU32,
     compiled: AtomicUsize,
-    calls: AtomicU32,
-    loops: AtomicU32,
-    /// 1 once a compile was attempted (success or failure).
-    tried: AtomicU32,
     // boxed on first use (cg26: 8 B instead of 24 in every IFunc; most never OSR)
     osr: UnsafeCell<Option<Box<Vec<(u32, usize)>>>>,
-    /// Deoptimisations of this function's compiled code (ADR-0003).
-    deopts: AtomicU32,
-    /// 1 once a recompile without typed speculation was requested.
-    respec: AtomicU32,
     /// Baseline-tier code of `code()` (`baseline.rs`): 0 = none yet,
     /// 1 = not compilable, else the address of a `baseline::BlFn`.
     bl: AtomicUsize,
     /// Baseline fast entry (a `JdFn` that builds the frame itself; 0 = none):
     /// baseline call sites call it directly instead of `tramp`.
     blx: AtomicUsize,
+    fi: u32,
+    /// Activations of a `REL_ONCE` function now running.
+    active: AtomicU32,
+    /// Executions of cold send sites of its baseline code (`bl_op_cold`).
+    cold: AtomicU32,
+    calls: AtomicU32,
+    loops: AtomicU32,
+    /// Deoptimisations of this function's compiled code (ADR-0003).
+    deopts: AtomicU32,
+    /// Run-once bodies (top level, eval entry, class body): `REL_*`.
+    rel: std::sync::atomic::AtomicU8,
+    /// 1 once a compile was attempted (success or failure).
+    tried: std::sync::atomic::AtomicU8,
+    /// Recompiles without typed speculation requested (saturates; < 3 allowed).
+    respec: std::sync::atomic::AtomicU8,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<IFunc>() <= std::mem::size_of::<FuncMeta>() + 88, "IFunc grew padding (cg29)");
+
+impl IFunc {
+    /// Counts a respec request: true while fewer than 3 were made.
+    fn respec_ok(&self) -> bool {
+        self.respec.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1))).unwrap_or(u8::MAX) < 3
+    }
 }
 unsafe impl Sync for IFunc {}
 unsafe impl Send for IFunc {}
@@ -174,9 +186,9 @@ pub struct Module {
     /// Deopt module of `opt` (the whole-program optimised compile).
     dopt: OnceLock<&'static Module>,
     /// Deopt modules of OSR compiles, by root function.
-    dosr: UnsafeCell<Vec<(u32, &'static Module)>>,
+    dosr: UnsafeCell<Option<Box<Vec<(u32, &'static Module)>>>>,
     /// Typed speculations of `opt` that failed (function, block, inst).
-    bans: UnsafeCell<Vec<(u32, u32, u32)>>,
+    bans: UnsafeCell<Option<Box<Vec<(u32, u32, u32)>>>>,
     /// Held by readers of other functions' bodies off the Ruby thread (the
     /// compiler thread's optimisers) and by `release_hir`.
     hir_lock: std::sync::Mutex<()>,
@@ -197,9 +209,11 @@ pub struct Module {
     /// cg26: a lazy-def module: (defining module, its `LazyDef`), to lower
     /// the program again (normally a `.defs` cache read) when a compile job
     /// needs bodies whose HIR was dropped after decoding (`drop_hir`).
-    refetch: OnceLock<(usize, jdruby_ir::LazyDef)>,
+    refetch: OnceLock<Box<(usize, jdruby_ir::LazyDef)>>,
     /// Some function of this module had its HIR dropped (`drop_hir`).
     hir_dropped: std::sync::atomic::AtomicBool,
+    /// `prog.symbols` was emptied (cg29 `sym_drop_on`); `restore_syms`.
+    syms_dropped: std::sync::atomic::AtomicBool,
 }
 
 /// Lowers lazy def `d` of a module (`Program::lazy`, cg24): a program whose
@@ -284,8 +298,8 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
         eval_env: Cell::new(NIL),
         lits: Cell::new(std::ptr::null()),
         dopt: OnceLock::new(),
-        dosr: UnsafeCell::new(vec![]),
-        bans: UnsafeCell::new(vec![]),
+        dosr: UnsafeCell::new(None),
+        bans: UnsafeCell::new(None),
         hir_lock: std::sync::Mutex::new(()),
         relower: OnceLock::new(),
         jitted: std::sync::atomic::AtomicBool::new(false),
@@ -293,6 +307,7 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
         alias,
         refetch: OnceLock::new(),
         hir_dropped: std::sync::atomic::AtomicBool::new(false),
+        syms_dropped: std::sync::atomic::AtomicBool::new(false),
     }));
     let once = once_bodies(&m.prog);
     let mp = m as *const Module;
@@ -404,10 +419,10 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
                 _ => 0,
             }),
             loops: AtomicU32::new(0),
-            tried: AtomicU32::new(0),
+            tried: std::sync::atomic::AtomicU8::new(0),
             osr: UnsafeCell::new(None),
             deopts: AtomicU32::new(0),
-            respec: AtomicU32::new(0),
+            respec: std::sync::atomic::AtomicU8::new(0),
             bl: AtomicUsize::new(0),
             blx: AtomicUsize::new(0),
         });
@@ -420,6 +435,12 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
         for f in m.prog.get_mut().funcs.iter_mut() {
             f.params.names = Vec::new();
         }
+    }
+    if sym_drop_on() {
+        // cg29: symbol names live on in the symbol table (`m.syms`); the
+        // strings come back from there for a compile (`restore_syms`)
+        m.prog.get_mut().symbols = Vec::new();
+        m.syms_dropped.store(true, Relaxed);
     }
     MODS.lock().unwrap_or_else(|e| e.into_inner()).push(mp as usize);
     // nearest lexical ancestor owning an env (= whose env is env.parent)
@@ -823,7 +844,7 @@ fn decode(m: &Module, fi: usize) -> Code {
                     Op::ConstScoped(*dst, *b, m.syms[name.0 as usize], Box::new(UnsafeCell::new([0; 3])))
                 }
                 Inst::Send { dst, recv, name, args, blk, flags } => {
-                    let nm = p.symbols[name.0 as usize].as_str();
+                    let nm = rt::sym::sym_str(m.syms[name.0 as usize]);
                     let plain = blk.is_none() && !flags.splat && !flags.kwargs;
                     if let (Some(k), true) = (op_kind(nm, args.len()), plain) {
                         Op::Bin(k, *dst, *recv, args[0])
@@ -1148,7 +1169,7 @@ unsafe fn resolve_stub(f: &'static IFunc) -> Result<(), String> {
     let p = hook(&d).map_err(|e| format!("jdruby: {name} ({}:{}) is lowered on its first call and failed: {e} (JDRUBY_LAZY_DEF=0 lowers everything at load)", m.prog.file, d.line))?;
     let e = p.entry.map(|e| e.0 as usize).ok_or("jdruby: lazy def without entry")?;
     let sub = load_with(p, Some(f));
-    let _ = sub.refetch.set((m as *const Module as usize, d.clone()));
+    let _ = sub.refetch.set(Box::new((m as *const Module as usize, d.clone())));
     let real = &sub.funcs[e];
     if lazy_check() {
         let (a, b) = (&f.meta.params, &real.meta.params);
@@ -1243,6 +1264,36 @@ fn drop_hir(f: &IFunc) {
     HIR_DROP_STATS[0].fetch_add(1, Relaxed);
 }
 
+// ---- symbol names drop (cg29) ---------------------------------------------
+//
+// A module's `prog.symbols` (its symbol names as Strings, 3.4 MB on the Rails
+// server) is only read by decode (`Inst::Send` names: read from the interned
+// `m.syms` instead) and by compile jobs: it is emptied at load and rebuilt
+// from `m.syms` before a module's first compile job. Not with lazy lowering
+// (its partial relowers reuse the names). `JDRUBY_SYM_DROP=0` keeps them.
+fn sym_drop_on() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_SYM_DROP").as_deref() != Ok("0") && !lazy_lower_on() && !lazy_check())
+}
+
+/// Gives `m` its symbol names back (see above). `m.jitted` is set: the
+/// compiler thread reads `m.prog` only from here on.
+fn restore_syms(m: &'static Module) {
+    if !m.syms_dropped.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let _r = REL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !m.syms_dropped.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let v: Vec<String> = m.syms.iter().map(|&s| rt::sym::sym_str(s).to_string()).collect();
+    // SAFETY: under hir_lock; no compile of this module ran before (the
+    // flag is cleared only here) and nothing else reads `symbols` meanwhile
+    drop(unsafe { m.prog.replace_symbols(v) });
+    m.syms_dropped.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Puts back the bodies `drop_hir` dropped in `m` (false: they cannot be
 /// lowered again; the module is not compiled). `m.jitted` is set: nothing
 /// is dropped from here on.
@@ -1254,12 +1305,12 @@ fn restore_dropped(m: &'static Module) -> bool {
     if !m.hir_dropped.load(std::sync::atomic::Ordering::SeqCst) {
         return true;
     }
-    let p = m.refetch.get().and_then(|(pm, d)| {
+    let p = m.refetch.get().and_then(|b| { let (pm, d) = &**b;
         // SAFETY: modules are leaked, never freed
         let pm = unsafe { &*(*pm as *const Module) };
         pm.lazy_hook.get().and_then(|h| h(d).ok())
     });
-    let Some(mut p) = p.filter(|p| p.funcs.len() == m.prog.funcs.len() && p.strings.len() == m.prog.strings.len() && p.symbols.len() == m.prog.symbols.len()) else {
+    let Some(mut p) = p.filter(|p| p.funcs.len() == m.prog.funcs.len() && p.strings.len() == m.prog.strings.len() && p.symbols.len() == m.syms.len()) else {
         HIR_DROP_STATS[2].fetch_add(1, Relaxed);
         return false;
     };
@@ -1415,7 +1466,7 @@ fn restore_lazy(f: &IFunc) -> bool {
                 .relower
                 .get()
                 .and_then(|r| r(part.clone()))
-                .filter(|p| p.funcs.len() == m.prog.funcs.len() && p.strings.len() == m.prog.strings.len() && p.symbols.len() == m.prog.symbols.len())
+                .filter(|p| p.funcs.len() == m.prog.funcs.len() && p.strings.len() == m.prog.strings.len() && p.symbols.len() == m.syms.len())
             else {
                 return false;
             };
@@ -1791,6 +1842,7 @@ fn submit(job: Job) {
     // the optimisers read every body of the module (lazy lowering, cg22)
     let jm = unsafe { &*job.f }.module();
     jm.jitted.store(true, std::sync::atomic::Ordering::SeqCst);
+    restore_syms(jm);
     if !restore_dropped(jm) {
         return;
     }
@@ -1915,6 +1967,7 @@ fn drain() {
         match d.r {
             Ok(fin) => {
                 let (fa, oa) = fin();
+                rt::cpx::tier2_installed();
                 let is_method = m.prog.funcs[f.fi as usize].kind == FuncKind::Method;
                 if is_method {
                     PROMOTED.lock().unwrap_or_else(|e| e.into_inner()).insert(f as *const IFunc as usize);
@@ -2747,7 +2800,7 @@ fn deopt_module(m: &'static Module, root: usize) -> &'static Module {
     if root == 0 {
         return m.dopt.get_or_init(|| mk(Program::clone(m.opt.get().expect("deopt without an optimised program"))));
     }
-    let tab = unsafe { &mut *m.dosr.get() };
+    let tab = unsafe { (&mut *m.dosr.get()).get_or_insert_with(Default::default) };
     if let Some(x) = tab.iter().find(|x| x.0 as usize == root - 1) {
         return x.1;
     }
@@ -2786,15 +2839,15 @@ pub unsafe extern "C" fn jd_guard_fail(meta: *const FuncMeta, pos: u64) {
     if root != 0 || m.is_deopt() {
         return;
     }
-    let bans = &mut *m.bans.get();
+    let bans = (&mut *m.bans.get()).get_or_insert_with(Default::default);
     if !bans.contains(&(f.fi, b, i)) {
         bans.push((f.fi, b, i));
     }
-    if f.respec.fetch_add(1, Relaxed) < 3 {
+    if f.respec_ok() {
         if tier_log() {
             eprintln!("jdruby tier: recompiling {} without the failing speculations {bans:?}", m.prog.funcs[f.fi as usize].name);
         }
-        submit(Job { f, osr: None, nospec: true, ban: bans.clone(), t0: std::time::Instant::now() });
+        submit(Job { f, osr: None, nospec: true, ban: (**bans).clone(), t0: std::time::Instant::now() });
     }
 }
 
@@ -2832,7 +2885,7 @@ pub unsafe extern "C" fn jd_deopt(
             };
             eprintln!("jdruby tier: deopt {} ({}:{}) at bb{b}:{i}: {r} (#{n})", m.prog.funcs[f.fi as usize].name, m.prog.file, (*fr).line);
         }
-        let bans = &mut *m.bans.get();
+        let bans = (&mut *m.bans.get()).get_or_insert_with(Default::default);
         if why == DEOPT_GUARD && root == 0 && !bans.contains(&(f.fi, b as u32, i as u32)) {
             bans.push((f.fi, b as u32, i as u32));
         }
@@ -2850,7 +2903,7 @@ pub unsafe extern "C" fn jd_deopt(
             }
             f.compiled.load(Relaxed)
         };
-        if why == DEOPT_ASSUME && !bans.contains(&noassume) && f.respec.fetch_add(1, Relaxed) < 3 {
+        if why == DEOPT_ASSUME && !bans.contains(&noassume) && f.respec_ok() {
             // an assumption of the unit broke (its invalid word / an
             // operator bit is set): recompile it as guarded code
             bans.push(noassume);
@@ -2858,13 +2911,13 @@ pub unsafe extern "C" fn jd_deopt(
             if tier_log() {
                 eprintln!("jdruby tier: recompiling {} as guarded code (assumption broken)", m.prog.funcs[f.fi as usize].name);
             }
-            submit(Job { f, osr: None, nospec: true, ban: bans.clone(), t0: std::time::Instant::now() });
-        } else if n == GUARD_LIMIT && why == DEOPT_GUARD && f.respec.fetch_add(1, Relaxed) < 3 {
+            submit(Job { f, osr: None, nospec: true, ban: (**bans).clone(), t0: std::time::Instant::now() });
+        } else if n == GUARD_LIMIT && why == DEOPT_GUARD && f.respec_ok() {
             // typed speculations keep failing: recompile without them
             if tier_log() {
                 eprintln!("jdruby tier: recompiling {} without the failing speculations {bans:?}", m.prog.funcs[f.fi as usize].name);
             }
-            submit(Job { f, osr: None, nospec: true, ban: bans.clone(), t0: std::time::Instant::now() });
+            submit(Job { f, osr: None, nospec: true, ban: (**bans).clone(), t0: std::time::Instant::now() });
         } else if n == DEOPT_LIMIT {
             let c = entry_code(f);
             f.compiled.store(0, Relaxed);
@@ -3385,6 +3438,9 @@ pub fn mem_report() -> String {
     // JDRUBY_MEM_TOP=n: the n files with the most never-called method HIR
     let top_n: usize = std::env::var("JDRUBY_MEM_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut top: Vec<(usize, String, usize, usize)> = vec![];
+    // hir split: Function structs, symbols, strings, blocks+insts, the rest
+    // (+ HIR of decoded functions, lazy stubs)
+    let mut split = [0usize; 7];
     for &mp in &mods {
         let m = unsafe { &*(mp as *const Module) };
         if m.is_deopt() {
@@ -3392,6 +3448,24 @@ pub fn mem_report() -> String {
         }
         nf += m.funcs.len();
         hir += prog_bytes(&m.prog);
+        {
+            use std::mem::size_of;
+            let p = &m.prog;
+            split[0] += p.funcs.capacity() * size_of::<jdruby_ir::Function>();
+            split[1] += p.symbols.capacity() * size_of::<String>() + p.symbols.iter().map(|s| s.capacity()).sum::<usize>();
+            split[2] += p.strings.capacity() * size_of::<Vec<u8>>() + p.strings.iter().map(|s| s.capacity()).sum::<usize>();
+            for (fi, f) in p.funcs.iter().enumerate() {
+                let b = f.blocks.capacity() * size_of::<jdruby_ir::Block>() + f.blocks.iter().map(|b| b.insts.capacity() * size_of::<Inst>()).sum::<usize>();
+                split[3] += b;
+                split[4] += func_bytes(f) - b.min(func_bytes(f));
+                if !m.funcs[fi].code.load(Relaxed).is_null() {
+                    split[5] += func_bytes(f); // decoded and still resident
+                }
+                if p.is_lazy_stub(fi as u32) {
+                    split[6] += 1;
+                }
+            }
+        }
         let before = never_kind[0];
         for (fi, f) in m.prog.funcs.iter().enumerate() {
             let i = match m.alias {
@@ -3435,12 +3509,23 @@ pub fn mem_report() -> String {
         if let Some(d) = m.dopt.get() {
             deopt += prog_bytes(&d.prog);
         }
-        for (_, d) in unsafe { &*m.dosr.get() } {
+        for (_, d) in unsafe { &*m.dosr.get() }.iter().flat_map(|v| v.iter()) {
             deopt += prog_bytes(&d.prog);
         }
     }
     let (bn, _, bb, bm) = baseline::stats();
     let mb = |x: usize| x as f64 / 1048576.0;
+    eprintln!(
+        "JDMEM hir_split fn_structs={:.1} ({}B each) symbols={:.1} strings={:.1} bodies={:.1} names_args={:.1} decoded_hir={:.1} stubs={}",
+        mb(split[0]),
+        std::mem::size_of::<jdruby_ir::Function>(),
+        mb(split[1]),
+        mb(split[2]),
+        mb(split[3]),
+        mb(split[4]),
+        mb(split[5]),
+        split[6]
+    );
     if top_n > 0 {
         top.sort_by(|a, b| b.0.cmp(&a.0));
         for (b, f, l, n) in top.iter().take(top_n) {

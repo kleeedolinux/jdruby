@@ -45,8 +45,14 @@ rt_fns! {
     jd_rt_send(P, V, V, I, P, V, I, P) -> V;
     /// (th, fr, argc, argv, blk, flags) — `super`; `CALL_ZSUPER` re-reads args.
     jd_rt_super(P, P, I, P, V, I) -> V;
+    /// cpx2: `jd_rt_super` with a per-site cache (tier 2; call.rs `super_site`).
+    jd_rt_super_cc(P, P, I, P, V, I, P) -> V;
     /// (th, fr, argc, argv, flags) — `yield` to the block of the home method.
     jd_rt_yield(P, P, I, P, I) -> V;
+    /// (th, proc) after a direct call of a block body returned UNDEF (cpx2
+    /// direct yield): the value of a `break`/`return`/`next` aimed at this
+    /// proc (pending throw cleared), else UNDEF (the exception propagates).
+    jd_rt_yield_ret(P, V) -> V;
     /// (th, fr, code: JdFn, meta: *const FuncMeta, env, is_lambda) -> Proc.
     /// Block literal / `->(){}`; captures self, cref and the home frame.
     jd_rt_make_proc(P, P, P, P, V, I) -> V;

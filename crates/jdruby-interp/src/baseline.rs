@@ -1123,8 +1123,32 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 ary_guard(&mut a, l);
                 a.test_ri(RDX, FL_FROZEN as i32); // rdx = flags
                 a.jcc(Cc::NE, l);
+                // yj11: a packed Array (runtime buf.rs ARY_PACK_FIX/FLO) takes
+                // inline only a value that keeps it packed
+                {
+                    let ok = a.label();
+                    let flo = a.label();
+                    a.test_ri(RDX, jdruby_runtime::buf::ARY_PACKED as i32);
+                    a.jcc(Cc::E, ok);
+                    a.load(R8, REGS, rd(*v));
+                    a.test_ri(RDX, jdruby_runtime::buf::ARY_PACK_FIX as i32);
+                    a.jcc(Cc::E, flo);
+                    a.test_ri(R8, FIXNUM_FLAG as i32);
+                    a.jcc(Cc::E, l);
+                    a.jmp(ok);
+                    a.bind(flo);
+                    a.and_ri(R8, 3);
+                    a.cmp_ri(R8, 2);
+                    a.jcc(Cc::NE, l);
+                    a.bind(ok);
+                }
                 a.sar_ri(RCX, 1);
                 a.load32(RDX, RAX, ARY_LEN_OFFSET as i32);
+                a.cmp_rr(RCX, RDX);
+                a.jcc(Cc::AE, l);
+                // yj9: index < cap too (a copy-on-write Array has cap 0:
+                // its stores go through the runtime, which copies first)
+                a.load32(RDX, RAX, ARY_CAP_OFFSET as i32);
                 a.cmp_rr(RCX, RDX);
                 a.jcc(Cc::AE, l);
                 a.load(RDX, RAX, ARY_PTR_OFFSET as i32);

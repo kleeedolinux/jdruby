@@ -1,38 +1,46 @@
-// rt25: sampled mimalloc live-set tracer (1/64 of addresses).
-// Usage: sudo bpftrace rt25_mi.bt <binary> > events.txt   (BIN via $1 is not
-// supported for probe paths, so the driver substitutes BINPATH with sed).
+// rt25: sampled mimalloc live-set tracer (1/64 of addresses), aggregated
+// in the kernel (no per-event output: nothing lost). At exit (SIGINT) prints
+// @sz[ptr] and @st[ptr] (stack) of every live sampled allocation.
+// BINPATH is substituted by rt25_mitrace.sh.
 uprobe:BINPATH:mi_malloc_aligned,
 uprobe:BINPATH:mi_zalloc_aligned,
 uprobe:BINPATH:mi_malloc
 {
-  @sz[tid] = arg0;
+  @rq[tid] = arg0;
 }
 uretprobe:BINPATH:mi_malloc_aligned,
 uretprobe:BINPATH:mi_zalloc_aligned,
 uretprobe:BINPATH:mi_malloc
-/@sz[tid] != 0 && ((retval >> 3) & 63) == 0/
+/(((uint64)retval * 0x9E3779B97F4A7C15) >> 58) == 0/
 {
-  printf("A %lx %d%s\n", retval, @sz[tid], ustack(10));
-  delete(@sz[tid]);
+  @sz[retval] = @rq[tid];
+  @st[retval] = ustack(9);
 }
 uprobe:BINPATH:mi_realloc_aligned
 {
-  @sz[tid] = arg1;
+  @rq[tid] = arg1;
   @old[tid] = arg0;
 }
 uretprobe:BINPATH:mi_realloc_aligned
 {
-  if (((@old[tid] >> 3) & 63) == 0) {
-    printf("F %lx\n", @old[tid]);
+  $o = @old[tid];
+  if (((($o * 0x9E3779B97F4A7C15) >> 58) == 0) && $o != retval) {
+    delete(@sz[$o]);
+    delete(@st[$o]);
   }
-  if (((retval >> 3) & 63) == 0) {
-    printf("A %lx %d%s\n", retval, @sz[tid], ustack(10));
+  if (((((uint64)retval) * 0x9E3779B97F4A7C15) >> 58) == 0) {
+    @sz[retval] = @rq[tid];
+    @st[retval] = ustack(9);
   }
-  delete(@sz[tid]);
-  delete(@old[tid]);
 }
 uprobe:BINPATH:mi_free
-/((arg0 >> 3) & 63) == 0/
+/(((uint64)arg0 * 0x9E3779B97F4A7C15) >> 58) == 0/
 {
-  printf("F %lx\n", arg0);
+  delete(@sz[arg0]);
+  delete(@st[arg0]);
+}
+END
+{
+  clear(@rq);
+  clear(@old);
 }

@@ -32,6 +32,7 @@ cert.sign(key, OpenSSL::Digest::SHA256.new)
   ssl_peer.accept
   t.join
   p ssl_client.ssl_version
+  p ssl_client.cipher
   sleep 0.1
   raw = IO.for_fd(client.fileno, autoclose: false)
   if ver == OpenSSL::SSL::TLS1_2_VERSION

@@ -24,7 +24,7 @@ if [ ! -f "$W/db0/development.sqlite3" ]; then
   cp "$APP"/storage/development.sqlite3* "$W/db0/"
 fi
 rm -f "$APP"/storage/development.sqlite3*; cp "$W/db0/"* "$APP/storage/"
-cp "$HOME/perf1/bench/rails/perf1_stop.rb" "$APP/config/initializers/zz_perf1_stop.rb"
+cp "$(dirname "$0")/rt25_stop.rb" "$APP/config/initializers/zz_perf1_stop.rb"
 CTL="$OUT/ctl"; rm -rf "$CTL"; mkdir -p "$CTL"; export PERF1_CTL="$CTL"
 ( cd "$APP" && exec "$RB" bin/rails server -p "$PORT" -b 127.0.0.1 ) > "$OUT/server.log" 2>&1 < /dev/null &
 SP=$!
@@ -44,7 +44,8 @@ snap warm
 timeout $((SECS + 60)) "$CLIENT" "$W/logs/load.rb" "$PORT" "$SECS" > "$OUT/load.log" 2>&1
 snap peak
 sleep "$IDLE"; snap idle
+touch "$CTL/gc"; for i in $(seq 1 300); do [ -f "$CTL/gc" ] || break; sleep 0.1; done; sleep 1; snap gc
 touch "$CTL/stop"; for i in $(seq 1 300); do kill -0 $SP 2>/dev/null || break; sleep 0.1; done
 kill -0 $SP 2>/dev/null && kill -9 $SP
-echo "result $IMPL${YJIT:+-yjit} $(tail -1 "$OUT/load.log") $(cat "$OUT/status.boot") | $(cat "$OUT/status.warm") | $(cat "$OUT/status.peak") | $(cat "$OUT/status.idle")"
+echo "result $IMPL${YJIT:+-yjit} $(tail -1 "$OUT/load.log") $(cat "$OUT/status.boot") | $(cat "$OUT/status.warm") | $(cat "$OUT/status.peak") | $(cat "$OUT/status.idle") | $(cat "$OUT/status.gc")"
 python3 "$(dirname "$0")/rt25_attr.py" "$OUT"

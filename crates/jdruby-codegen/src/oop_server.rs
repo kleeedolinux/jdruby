@@ -65,6 +65,17 @@ fn idle() -> Duration {
 }
 
 fn serve() {
+    // cg29: the server runs below the Ruby process's priority so that it
+    // only takes idle cycles when request threads saturate the cores
+    // (`JDRUBY_JIT_SERVER_NICE`, default 10, 0 = same priority)
+    let nice: i32 = std::env::var("JDRUBY_JIT_SERVER_NICE").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+    if nice != 0 {
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+            fn getpriority(which: i32, who: u32) -> i32;
+        }
+        unsafe { setpriority(0, 0, (getpriority(0, 0) + nice).min(19)) };
+    }
     let s = unsafe { UnixStream::from_raw_fd(0) };
     let mut out = unsafe { UnixStream::from_raw_fd(1) };
     let _ = s.set_read_timeout(Some(idle()));
@@ -302,7 +313,14 @@ pub fn compile(text: &str, cgl: u32, opt: u32, light: bool, dump: bool) -> Resul
     if let Some(o) = key.as_ref().and_then(cache::get) {
         return Ok(Reply::Object(o));
     }
+    let t0 = std::time::Instant::now();
     let r = compile_remote(text, cgl, opt, light, dump)?;
+    if log() && !text.is_empty() {
+        // cg29: one line per server job (cache misses only): what and how long
+        let names: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("define ")).filter_map(|l| l.split('@').nth(1)).map(|n| n.split('(').next().unwrap_or(n)).filter(|n| !n.starts_with("jd_")).take(4).collect();
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!("jdruby-cs-job pid={} t={:.3} ms={ms:.1} bytes={} cgl={cgl} opt={opt} light={light} key={} fns={}", unsafe { getpid() }, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0), text.len(), key.is_some(), names.join(","));
+    }
     if let (Some(k), Reply::Object(o)) = (&key, &r) {
         cache::put(k, o);
     }

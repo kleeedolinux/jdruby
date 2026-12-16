@@ -169,6 +169,11 @@ pub const ARY_INLINE_OFFSET: usize = OBJ_BASE_SIZE + 16;
 /// Proc (runtime `RProc`): captured env and self.
 pub const PROC_ENV_OFFSET: usize = OBJ_BASE_SIZE;
 pub const PROC_SELF_OFFSET: usize = OBJ_BASE_SIZE + 8;
+/// cpx2 direct yield (emit.rs Inst::Yield): code pointer (null for native procs),
+/// block of the home method, native function (null for compiled bodies).
+pub const PROC_CODE_OFFSET: usize = OBJ_BASE_SIZE + 16;
+pub const PROC_OUTER_BLK_OFFSET: usize = OBJ_BASE_SIZE + 56;
+pub const PROC_NATIVE_OFFSET: usize = OBJ_BASE_SIZE + 88;
 // (AOT objects and the precompiled library are keyed by the jdruby
 // executable's identity, driver.rs `exe_id`, so a layout change needs no
 // extra version check.)

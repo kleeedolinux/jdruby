@@ -359,19 +359,29 @@ pub fn define_method_impl(th: &mut Thread, cls: Value, a: &[Value], b: Value) ->
     method_added_hook(th, cls, name)?;
     Ok(name)
 }
+/// CRuby rb_class_modify_check: a singleton class is frozen with its object, and the error
+/// names the object (rspec-mocks "Cannot proxy frozen objects" relies on the FrozenError).
+fn modify_check(th: &mut Thread, s: Value) -> R<()> {
+    if cdata(s).singleton && !is_class_or_module(cdata(s).attached) && is_frozen(cdata(s).attached) {
+        return Err(raise_frozen(th, cdata(s).attached));
+    }
+    check_frozen(th, s)
+}
 fn m_define_method(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    modify_check(th, s)?;
     define_method_impl(th, s, a, b)
 }
 fn m_alias_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let new = expect_sym(th, a[0])?;
     let old = expect_sym(th, a[1])?;
-    check_frozen(th, s)?;
+    modify_check(th, s)?;
     alias_method(th, s, new, old)?;
     Ok(new)
 }
 fn m_remove_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     for &n in a {
         let n = expect_sym(th, n)?;
+        modify_check(th, s)?;
         if cdata(s).mtable.remove(&n.0).is_none() {
             return Err(raise_name_error(th, format!("method '{}' not defined in {}", sym_str(n), class_name(s)), n, s));
         }
@@ -383,7 +393,7 @@ fn m_remove_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 fn m_undef_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     for &n in a {
         let n = expect_sym(th, n)?;
-        check_frozen(th, s)?;
+        modify_check(th, s)?;
         if find_method(s, n).is_none() {
             // rb_print_undef: a singleton class of a class/module is named after it
             let shown = if cdata(s).singleton && is_class_or_module(cdata(s).attached) { cdata(s).attached } else { s };
@@ -444,6 +454,7 @@ fn set_visi(th: &mut Thread, s: Value, a: &[Value], v: Visi) -> R {
         }
         return Ok(Value::NIL);
     }
+    modify_check(th, s)?;
     for &n in a {
         let names = if is_array(n) { ary(n).clone() } else { vec![n] };
         for n in names {
@@ -563,8 +574,9 @@ fn m_const_set(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Err(raise_name_error(th, format!("wrong constant name {}", sym_str(n)), n, s));
     }
     check_frozen(th, s)?;
+    // cg29: CRuby warns "already initialized constant" here too (records the site)
+    jdruby_runtime::entry::const_redefine_warn(th, s, n)?;
     const_set(s, n, a[1]);
-    jdruby_runtime::entry::const_site_record(th, s, n);
     const_added_hook(th, s, n)?;
     Ok(a[1])
 }
@@ -678,6 +690,35 @@ fn m_constants(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         let mut al: Vec<u64> = cdata(m).autoload.keys().copied().filter(|k| !cdata(m).private_consts.contains(k) && !out.contains(&Value(*k))).collect();
         al.sort_unstable();
         out.extend(al.into_iter().map(Value));
+    }
+    // internal names (lowercase first letter: "fatal"-like hidden constants) are not listed
+    out.retain(|&k| !sym_bytes(k).first().is_some_and(|c| c.is_ascii_lowercase() || *c == b'_'));
+    Ok(ary_new(out))
+}
+/// Module.constants: with an argument Module#constants on Module; without, the constants
+/// visible at the call site (CRuby rb_mod_s_constants: each lexical scope's constants,
+/// then Object's with its ancestors) (compat7: core/module/constants_spec).
+fn m_s_constants(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    if !a.is_empty() || s != vm().c.module {
+        return m_constants(th, s, a, b);
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut c = cref_of(caller_frame(th));
+    while c.is_heap() && !rcref(c).parent.is_nil() {
+        let k = rcref(c).klass;
+        let l = m_constants(th, k, &[Value::FALSE], Value::NIL)?;
+        for &x in ary_ref(l).iter() {
+            if !out.contains(&x) {
+                out.push(x);
+            }
+        }
+        c = rcref(c).parent;
+    }
+    let l = m_constants(th, vm().c.object, &[Value::TRUE], Value::NIL)?;
+    for &x in ary_ref(l).iter() {
+        if !out.contains(&x) {
+            out.push(x);
+        }
     }
     Ok(ary_new(out))
 }
@@ -941,6 +982,9 @@ fn c_attached(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 pub fn init() {
     let c = &vm().c;
     let (m, cl) = (c.module, c.class);
+    // CRuby Init_class_hierarchy: BasicObject is a constant of itself too (a BasicObject
+    // subclass body can name BasicObject; BasicObject.constants includes it)
+    const_set(c.basic_object, intern("BasicObject"), c.basic_object);
     def(m, "name", 0, m_name);
     def(m, "set_temporary_name", 1, m_set_temporary_name);
     def(m, "to_s", 0, m_to_s);
@@ -1007,6 +1051,7 @@ pub fn init() {
     def(m, "const_set", 2, m_const_set);
     def(m, "const_defined?", -1, m_const_defined);
     def(m, "constants", -1, m_constants);
+    def_s(m, "constants", -1, m_s_constants);
     def(m, "const_missing", 1, m_const_missing);
     def_s(m, "nesting", 0, m_nesting);
     def(m, "const_source_location", -1, m_const_source_location);

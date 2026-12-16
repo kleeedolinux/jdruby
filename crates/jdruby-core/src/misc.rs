@@ -166,7 +166,7 @@ fn init_gc_surface(gc: Value) {
     def_s(gc, "auto_compact=", 1, |_, _, a, _| { gcs::set(&gcs::AUTO_COMPACT, a[0].truthy()); Ok(a[0]) });
     def_s(gc, "measure_total_time", 0, |_, _, _, _| Ok(bool_v(gcs::get(&gcs::MEASURE))));
     def_s(gc, "measure_total_time=", 1, |_, _, a, _| { gcs::set(&gcs::MEASURE, a[0].truthy()); Ok(a[0]) });
-    def_s(gc, "total_time", 0, |_, _, _, _| Ok(fix(jdruby_gc::stats().total_pause_ns as i64)));
+    def_s(gc, "total_time", 0, |_, _, _, _| Ok(fix(jdruby_gc::total_pause_ns() as i64)));
     def_s(gc, "compact", 0, |th, _, _, _| { jdruby_gc::collect(true); let h = hash_new(); for k in ["considered", "moved", "moved_up", "moved_down"] { hash_set(th, h, intern(k), hash_new())?; } Ok(h) });
     def_s(gc, "latest_gc_info", -1, |th, _, a, _| {
         let h = hash_new();
@@ -185,6 +185,12 @@ fn init_gc_surface(gc: Value) {
     });
     def_s(gc, "stat", -1, |th, _, a, _| {
         check_args(th, a, 0, 1)?;
+        // gcx3: the key Rails reads around every instrumented event, without the heap lock
+        if let Some(k) = a.first().copied() {
+            if k.is_static_sym() && sym_str(k) == "total_allocated_objects" {
+                return Ok(fix(jdruby_gc::total_allocated_objects() as i64));
+            }
+        }
         let pairs = gc_stat_pairs();
         match a.first().copied() {
             None | Some(Value::NIL) => {
@@ -197,7 +203,9 @@ fn init_gc_surface(gc: Value) {
                 Ok(h)
             }
             Some(k) if k.is_static_sym() || is_kind(k, Kind::Symbol) => {
-                let n = to_s_string(th, k)?;
+                // the symbol's name without a Ruby String: GC.stat(:key) allocates nothing,
+                // as in CRuby (sqlite3 test_step_does_not_allocate_when_done)
+                let n = sym_str(k);
                 match pairs.iter().find(|p| p.0 == n) {
                     Some(p) => Ok(fix(p.1)),
                     None => Err(th.arg_error(format!("unknown key: {}", n))),
@@ -390,13 +398,13 @@ pub fn init(args: &[String]) {
     crate::weakmap::init(); // ObjectSpace::WeakMap (weak keys and values)
     // Signal
     let sg = c.signal;
-    const SIGS: [(&str, i64); 31] = [("EXIT", 0), ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ILL", 4), ("TRAP", 5), ("ABRT", 6), ("IOT", 6), ("BUS", 7), ("FPE", 8), ("KILL", 9), ("USR1", 10), ("SEGV", 11), ("USR2", 12), ("PIPE", 13), ("ALRM", 14), ("TERM", 15), ("STKFLT", 16), ("CHLD", 17), ("CLD", 17), ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22), ("URG", 23), ("XCPU", 24), ("XFSZ", 25), ("VTALRM", 26), ("PROF", 27), ("WINCH", 28)];
-    def_mf(sg, "list", 0, |th, _, _, _| { let h = hash_new(); for (n, v) in SIGS { hash_set(th, h, str_from(n), fix(v))?; } for (n, v) in [("IO", 29), ("POLL", 29), ("PWR", 30), ("SYS", 31)] { hash_set(th, h, str_from(n), fix(v))?; } Ok(h) });
+    const SIGS: [(&str, i64); 35] = [("EXIT", 0), ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ILL", 4), ("TRAP", 5), ("ABRT", 6), ("IOT", 6), ("BUS", 7), ("FPE", 8), ("KILL", 9), ("USR1", 10), ("SEGV", 11), ("USR2", 12), ("PIPE", 13), ("ALRM", 14), ("TERM", 15), ("STKFLT", 16), ("CHLD", 17), ("CLD", 17), ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22), ("URG", 23), ("XCPU", 24), ("XFSZ", 25), ("VTALRM", 26), ("PROF", 27), ("WINCH", 28), ("IO", 29), ("POLL", 29), ("PWR", 30), ("SYS", 31)];
+    def_mf(sg, "list", 0, |th, _, _, _| { let h = hash_new(); for (n, v) in SIGS { hash_set(th, h, str_from(n), fix(v))?; } Ok(h) });
     def_mf(sg, "signame", 1, |th, _, a, _| { let n = expect_int(th, a[0])?; Ok(SIGS.iter().find(|x| x.1 == n).map_or(Value::NIL, |x| str_from(x.0))) });
     let trap: RFn = |th, _, a, b| {
         check_args(th, a, 1, 2)?;
         // signal.c trap_signm: Integer / Symbol / String (#to_str), "SIG" prefix optional
-        let all = |n: &str| SIGS.iter().map(|x| (x.0, x.1)).chain([("IO", 29), ("POLL", 29), ("PWR", 30), ("SYS", 31)]).find(|x| x.0 == n);
+        let all = |n: &str| SIGS.iter().map(|x| (x.0, x.1)).find(|x| x.0 == n);
         let (name, num): (String, i64) = if is_integer(a[0]) {
             let n = expect_int(th, a[0])?;
             if !(0..65).contains(&n) {
@@ -692,7 +700,7 @@ pub fn init(args: &[String]) {
     gvar_define("$~", Value::NIL, Some(|th| Ok(last_match(th))), Some(|th, v| { set_last_match(th, v); Ok(()) }));
     gvar_define("$_", Value::NIL, Some(|th| Ok(last_line(th))), Some(|th, v| { set_last_line(th, v); Ok(()) }));
     let o = c.object;
-    for (n, v) in [("RUBY_VERSION", "4.0.0"), ("RUBY_PLATFORM", "x86_64-linux"), ("RUBY_ENGINE", "ruby"), ("RUBY_RELEASE_DATE", "2025-12-25"), ("RUBY_COPYRIGHT", "jdruby - Copyright (C) 2026"), ("RUBY_DESCRIPTION", "jdruby 0.1.0 (ruby 4.0.0 compatible) [x86_64-linux]"), ("RUBY_ENGINE_VERSION", "4.0.0"), ("RUBY_REVISION", "jdruby"), ("JDRUBY_VERSION", "0.1.0")] {
+    for (n, v) in [("RUBY_VERSION", "4.0.0"), ("RUBY_PLATFORM", "x86_64-linux"), ("RUBY_ENGINE", "ruby"), ("RUBY_RELEASE_DATE", "2025-12-25"), ("RUBY_COPYRIGHT", "jdruby - Copyright (C) 2026"), ("RUBY_DESCRIPTION", "jdruby 0.1.0 (ruby 4.0.9 compatible) [x86_64-linux]"), ("RUBY_ENGINE_VERSION", "4.0.0"), ("RUBY_REVISION", "jdruby"), ("JDRUBY_VERSION", "0.1.0")] {
         const_set(o, intern(n), freeze(str_from(v)));
     }
     const_set(o, intern("RUBY_PATCHLEVEL"), Value::fixnum(0));

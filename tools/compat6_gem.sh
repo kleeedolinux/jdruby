@@ -29,5 +29,5 @@ run() {
   echo "$N $who rc=$rc: $(grep -aE '[0-9]+ (runs|tests), [0-9]+ assertions|[0-9]+ examples?, [0-9]+ failures?' "$L/$N.$who.log" | tail -1)"
   cd /; rm -rf "$W"
 }
-GEM_HOME=~/cmp1/gems GEM_PATH=~/cmp1/gems run cruby ~/cmp1/ruby/bin/ruby
-GEM_HOME=${JDHOME:-~/compat6w/gems} GEM_PATH=${JDHOME:-~/compat6w/gems} JDRUBY_LIB=${ROOT_LIB:-$ROOT/lib}:$HOME/jdruby/stdlib-4.0 run jdruby "$JD"
+GEM_HOME=~/cmp1/gems GEM_PATH=~/cmp1/gems run cruby ~/cmp1/ruby/bin/ruby ${CRX:-}
+GEM_HOME=${JDHOME:-~/compat6w/gems} GEM_PATH=${JDHOME:-$HOME/compat6w/gems}:$HOME/jdruby/stdlib-4.0/gems/4.0.0 JDRUBY_LIB=${ROOT_LIB:-$ROOT/lib}:$HOME/jdruby/stdlib-4.0 run jdruby "$JD"

@@ -664,6 +664,21 @@ pub unsafe extern "C" fn rb_jd_struct_define(name: *const c_char, members: Value
     }
     s
 }
+/// rb_data_define(super, "a", "b", NULL) (include/ruby/jd_inline.h): `super.define(:a, :b)`,
+/// super nil/0 = Data.
+#[no_mangle]
+pub unsafe extern "C" fn rb_jd_data_define(sup: Value, members: Value) -> Value {
+    let base = if sup.is_nil() || sup.bits() == 0 {
+        match const_get_own(vm().c.object, intern("Data")) {
+            Some(d) => d,
+            None => return Value::NIL,
+        }
+    } else {
+        sup
+    };
+    let a: Vec<Value> = ary_ref(members).iter().copied().collect();
+    ok(call(th(), base, intern("define"), &a))
+}
 #[no_mangle]
 pub unsafe extern "C" fn rb_struct_new_from(klass: Value, argc: c_int, argv: *const Value) -> Value {
     ok(call(th(), klass, intern("new"), vals(argv, argc)))
@@ -707,6 +722,19 @@ unsafe fn is_data_obj(s: Value) -> bool {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_struct_aset(s: Value, i: Value, v: Value) -> Value {
+    // RSTRUCT_SET on a Data instance (no #[]=): write the member slot (oj Data load). compat6
+    if i.is_fixnum() && is_data_obj(s) {
+        // CRuby rb_struct_aset -> rb_struct_modify: a frozen (initialized) Data raises
+        crate::object::rb_check_frozen(s);
+        let n = ary_ref(rb_struct_members(s)).len() as i64;
+        let k = i.as_fixnum();
+        let k = if k < 0 { k + n } else { k };
+        if let Some(h) = jdruby_runtime::obj::STRUCT_SET_HOOK {
+            if k >= 0 && h(s, k as usize, v) {
+                return v;
+            }
+        }
+    }
     ok(call(th(), s, intern("[]="), &[i, v]))
 }
 #[no_mangle]

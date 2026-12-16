@@ -426,9 +426,36 @@ pub fn sprintf(th: &mut Thread, f: &[u8], args: &[Value]) -> R<Vec<u8>> {
             }
             b's' | b'p' => {
                 let v = next_arg(th, named)?;
-                let sv = if conv == b's' && is_string(v) { v } else { Value::NIL };
+                // %s: the argument's to_s String (rb_obj_as_string) takes part in the
+                // encoding negotiation, also for non-String arguments
+                let sv = if conv == b's' && is_string(v) {
+                    v
+                } else if conv == b's' && v.is_heap() {
+                    let s = to_s(th, v)?;
+                    if is_string(s) { s } else { Value::NIL }
+                } else {
+                    Value::NIL
+                };
                 fmt_enc_check(th, &out, sv)?;
-                let mut s = if conv == b's' { to_s_string(th, v)? } else { inspect_str(th, v)? };
+                // a String argument that is binary or not valid UTF-8 goes in byte for byte,
+                // width and precision in bytes (CRuby rb_str_format appends the bytes; the
+                // String-based path below would replace them: puma's CommonLogger escapes them)
+                if !sv.is_nil() && (str_enc(sv) == ENC_BINARY || std::str::from_utf8(&rstr(sv).s).is_err()) {
+                    let mut b = rstr(sv).s.clone();
+                    if let Some(p) = prec {
+                        b.truncate(p);
+                    }
+                    let fill = w.saturating_sub(b.len());
+                    if !left {
+                        out.extend(std::iter::repeat_n(b' ', fill));
+                    }
+                    out.extend_from_slice(&b);
+                    if left {
+                        out.extend(std::iter::repeat_n(b' ', fill));
+                    }
+                    continue;
+                }
+                let mut s = if !sv.is_nil() { str_lossy(sv) } else if conv == b's' { to_s_string(th, v)? } else { inspect_str(th, v)? };
                 if let Some(p) = prec {
                     s = s.chars().take(p).collect();
                 }

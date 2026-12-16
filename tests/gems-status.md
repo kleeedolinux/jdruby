@@ -103,6 +103,30 @@ Run on the box with `tools/gemtest.sh <gem> [version]` (one gem) or
 | debug | 1.11.2 | ok (mkmf, after ruby/debug.h debug inspector in jdruby-capi debug.rs) | (loaded by Rails apps' Gemfile, require "debug/prelude") | not smoked | - | - |
 | pg | 1.7.1 | **fails**: extconf.rb finds no libpq (no headers/packages on the box, not installable here) | - | - | blocker: libpq | - |
 
+## Gem suites + fixes (compat6, 2026-12-16, final binary ~/compat6w/bin9)
+
+Private gem home `~/compat6w/gems` (copy of the shared home, extensions rebuilt with the
+frozen binary and its headers: `tools/compat6_home.sh <frozen dir> <gem...>`); the shared
+home is only read. Runners: `tools/compat6_gem.sh` / `tools/compat6_ladder.sh` (as
+compat2/compat5, private home, `CRX=` extra args for the CRuby side only),
+`tools/compat6_rspecmono.sh` (rspec/rspec monorepo at tag rspec-core-v3.13.7 in
+~/compat6w/src/rspec: the per-repo tags are gone upstream, the monorepo tags are
+`rspec-<component>-v3.13.x`), `tools/compat6_puma.sh` (puma v8.2.0 test files one by one),
+`tools/compat6_rspec.sh` (one gem's rspec suite). Every fix has a test under tests/stdlib,
+tests/lang, tests/openssl or tests/capi named compat6_*. Results: see the report table in the
+compat6 handback (chat #reports); summary below.
+
+| suite | CRuby 4.0.9 | JDRuby before | JDRuby (compat6) | causes fixed (test) |
+|---|---|---|---|---|
+| nio4r 2.7.5 | 112 ex, 0 F, 2 pending | hang (compat5) | 112 ex, 0 F, 2 pending | extension rebuilt against the new header; IO#read(n)/readpartial/read_nonblock no read-ahead (compat6_io_read_no_readahead); SSLContext min/max_version honoured, TLS reads never cross a record (openssl/compat6_tls12_idle) |
+| rspec-expectations | 2456 ex, 0 F | never run | 2456 ex, 0 F | clone copies singleton prepends + ivars and re-owns singleton methods (lang/compat6_clone_singleton_included); UTF-16/32 String#inspect (compat6_inspect_utf16) |
+| rspec-support / -mocks / -core | 0 / 2 / 34 F | never run | see report | `ruby -I a:b`, `--disable=gem`, `-e code -- args`, frozen singleton class checks, alias owner, vcall NameError through method_missing super, String#succ carry, IO#reopen(io) class+sync, uninitialized gvar warning, TracePoint vs stubbed Thread.current |
+| puma 8.2.0 (own tests) | see report | many files failed to load | see report | Timeout = CRuby's timeout.rb + interrupt checks; gems activate after -I; SignalException exit by signal, $! in at_exit; File.write perm:; SIGPWR; OS thread names; blocking socket writes in the scheduler; OpenSSL cipher names, client certificates + auto chain |
+
+`lib/jdruby/gems/specifications/default/` now lists 29 pure-Ruby CRuby default gems + date +
+stringio (tools/compat6_default_specs.rb): bundled gems depending on them (net-ftp,
+prime, ...) activate again under the new stdlib layout.
+
 ## Gem suites (compat5, 2026-12-16)
 
 Frozen final binary: ~/jdruby/compat5-bin4 (md5 fc0ab56b, `cargo build --release -p jdruby` of

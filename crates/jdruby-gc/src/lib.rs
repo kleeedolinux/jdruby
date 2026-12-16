@@ -204,9 +204,14 @@ impl Config {
         evac_bytes: 0,
         evac_sync_bytes: 0,
         evac_pct: 50,
-        // 1 (rt18): with 2, fresh `rails new` + `bundle install` read dangling
-        // Hash keys (JDRUBY_HASH_CHECK aborts 6 of 50 runs vs 0 of 50 with 1;
-        // cause not found). 2 stays opt-in for experiments (JDRUBY_GC_AGE=2).
+        // 1 here (the crate's unit tests are written for promotion at the
+        // second survival); the RUNTIME default is 2 (jdruby-runtime vm.rs,
+        // gcx3; `JDRUBY_GC_AGE=1` = old behaviour). rt18 saw dangling Hash
+        // keys with 2 on a much older tree (cause not found then); re-gated
+        // on gcx3's b8: rails-new x100 with JDRUBY_HASH_CHECK +
+        // JDRUBY_GC_CHECK_LARGE 0 bad, mailer x3000 0 bad, stress+verify
+        // conform green. Rails lane: GC time -10..27%, peak RSS -10 MB,
+        // binary_trees peak 97 -> 89 MB (bench/gc/README.md round 13).
         young_age: 1,
     };
 }
@@ -379,6 +384,7 @@ pub fn init(cfg: Config) {
     }
     if let Some(n) = std::env::var("JDRUBY_GC_AGING_CAP").ok().and_then(|s| s.parse::<usize>().ok()) {
         collect::AGING_CAP_N.store(n, Ordering::Relaxed);
+        collect::AGING_CAP_FIXED.store(true, Ordering::Relaxed);
     }
     if let Some(kb) = std::env::var("JDRUBY_GC_YOUNG_KB").ok().and_then(|s| s.parse::<usize>().ok()) {
         h.cfg.young_size = kb << 10;
@@ -446,6 +452,53 @@ pub unsafe fn alloc(size: usize, flags: u64, class: Value) -> *mut Header {
         }
     }
     heap::alloc_slow(size, flags, class)
+}
+
+/// Objects grown in place by `try_extend` (stats).
+pub static EXTENDED: AtomicU64 = AtomicU64::new(0);
+
+/// **In-place growth of the newest object** (gcx2): if `obj` (a block
+/// object of `old_size` bytes, as passed to `alloc`) is the last object
+/// bump-allocated by the calling thread in its current hole (or overflow
+/// block) and the hole has room, it now has `new_size` bytes (multiple of 8,
+/// `< LARGE_MIN`) and true is returned: nothing is copied, the added bytes
+/// read as zero (holes are zeroed when handed out). Otherwise nothing
+/// changes and the caller reallocates as before. A buffer that an append
+/// loop keeps growing is usually still the newest allocation, so growth
+/// costs no copy and leaves no dead buffer behind. Large objects grow with
+/// `grow_large`. Never collects.
+#[inline]
+pub unsafe fn try_extend(obj: *mut Header, old_size: usize, new_size: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let rec = thread::current();
+    let p = obj as usize;
+    if rec.is_null() || new_size & 7 != 0 || new_size <= old_size || new_size >= LARGE_MIN || old_size < 16 {
+        return false;
+    }
+    if !*ON.get_or_init(|| std::env::var("JDRUBY_GC_EXTEND").map_or(true, |v| v != "0")) {
+        return false;
+    }
+    let t = &mut (*rec).tlab;
+    let old_end = p + old_size;
+    let new_end = p + new_size;
+    let recorded = if old_end == t.cursor && new_end <= t.limit {
+        t.cursor = new_end;
+        t.recorded
+    } else if old_end == t.ov_cursor && new_end <= t.ov_limit {
+        t.ov_cursor = new_end;
+        t.ov_recorded
+    } else {
+        return false;
+    };
+    if p < recorded {
+        // its end bit was already recorded (a pause closed the region): move
+        // it; later closes derive nothing for the extension (no start there)
+        let b = block::block_of(p);
+        block::bm_clear(b, block::OFF_END_BM, block::granule(old_end - 8));
+        block::bm_set(b, block::OFF_END_BM, block::granule(new_end - 8));
+    }
+    EXTENDED.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// `alloc` with `JDRUBY_ALLOC_STATS` on (allocstats.rs).
@@ -1061,6 +1114,32 @@ pub fn adjust_external(delta: isize) {
     heap::EXTERNAL.fetch_add(delta, Ordering::Relaxed);
 }
 
+/// GC.stat(:total_allocated_objects) without the heap lock: objects of
+/// retired TLABs + exited threads + every live thread's open TLAB (read
+/// racily, as in `stats`). Same value as `stats().allocated_objects`.
+pub fn total_allocated_objects() -> u64 {
+    let g = lock(&thread::THREADS);
+    loop {
+        let s = heap::STAT_SEQ.load(Ordering::SeqCst);
+        if s & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let mut n = heap::STAT_ALLOC_OBJS.load(Ordering::Relaxed) + heap::FLUSHED_OBJECTS.load(Ordering::Relaxed);
+        for &r in g.list.iter() {
+            unsafe { n += core::ptr::read_volatile(&(*r).tlab.count) };
+        }
+        if heap::STAT_SEQ.load(Ordering::SeqCst) == s {
+            return n;
+        }
+    }
+}
+
+/// GC.total_time without the heap lock (`stats().total_pause_ns`).
+pub fn total_pause_ns() -> u64 {
+    heap::STAT_PAUSE_NS.load(Ordering::Relaxed)
+}
+
 pub fn stats() -> Stats {
     let rec = thread::current();
     let h = heap::lock_heap(rec);
@@ -1237,16 +1316,23 @@ pub fn census() -> String {
         let sw = collect::STACK_WORDS.load(Ordering::Relaxed);
         let ss = collect::STACK_SCANS.load(Ordering::Relaxed).max(1);
         cpu_line.push_str(&format!(
-            "JDGC stacks scans={} words={} words_per_scan={} old_block_skips={} suspended_cached_words={} unchanged_skipped={} young_limit_kb={} bg_swept={} bg_fin_skips={}\n",
+            "JDGC stacks scans={} words={} words_per_scan={} delta_skipped={} delta_visited={} old_block_skips={} suspended_cached_words={} unchanged_skipped={} young_limit_kb={} bg_swept={} bg_fin_skips={} slow_locked={} dense_acq={} ysweep_fast={} ysweep_full={} ysweep_redo={}\n",
             collect::STACK_SCANS.load(Ordering::Relaxed),
             sw,
             sw / ss,
+            collect::DELTA_SKIPPED.load(Ordering::Relaxed),
+            collect::DELTA_VISITED.load(Ordering::Relaxed),
             collect::OLD_BLOCK_SKIPS.load(Ordering::Relaxed),
             collect::RANGE_CACHED_WORDS.load(Ordering::Relaxed),
             collect::STACK_SKIPPED.load(Ordering::Relaxed),
             h.young_limit >> 10,
             collect::BG_SWEPT.load(Ordering::Relaxed),
-            collect::BG_FIN_SKIPS.load(Ordering::Relaxed)
+            collect::BG_FIN_SKIPS.load(Ordering::Relaxed),
+            heap::SLOW_LOCKED.load(Ordering::Relaxed),
+            heap::DENSE_ACQ.load(Ordering::Relaxed),
+            collect::YSWEEP_FAST.load(Ordering::Relaxed),
+            collect::YSWEEP_FULL.load(Ordering::Relaxed),
+            collect::YSWEEP_REDO.load(Ordering::Relaxed)
         ));
     }
     let lim = collect::PAUSE_LIMIT_NS.load(Ordering::Relaxed);

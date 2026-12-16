@@ -218,6 +218,11 @@ static mut CURRENT: *mut Coro = std::ptr::null_mut();
 static mut ROOT_SP: usize = 0;
 static mut ROOT_TOP: usize = 0;
 static mut ROOT_SAVED: Option<Saved> = None;
+/// Identity of the running coroutine (0 = the root stack). The C API keys its
+/// per-coroutine jump buffers on it (compat7).
+pub fn coro_current_id() -> usize {
+    unsafe { CURRENT as usize }
+}
 
 fn sp_of(c: *mut Coro) -> *mut usize {
     if c.is_null() { unsafe { &raw mut ROOT_SP } } else { unsafe { &raw mut (*c).sp } }

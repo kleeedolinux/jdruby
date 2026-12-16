@@ -38,6 +38,30 @@ All 1241 files of the main set load and pass under the reference: 18374 examples
 0 failures, 0 errors. Specs guarded out for 4.0 / linux by `ruby_version_is` /
 `platform_is` are not run by either side and not counted.
 
+## compat7 round (2026-12-16: c7f3 = ~/compat7w/bin3, c7f4 = ~/compat7w/bin4 final)
+
+Run by `tools/compat6_spec.sh <frozen dir> <tag>` (stage = the frozen binary + its lib, `-O0`).
+
+| set | c6d (compat6 bin10) | c7f3 | **c7f4 (final)** | target |
+|---|---|---|---|---|
+| main (18374) | 17929 (97.6%) | 17930 | **17948 (97.7%)** | >= 99% (not reached) |
+| widened (14250) | 12706 (89.2%) | 12792 | **12847 (90.2%)** | >= 95% (not reached) |
+
+Files fixed (each one has a compat7_* test; file results on a slot build, ref = 100%):
+core/io/inspect_spec + path_spec (IO.new(fd, path:) mode from the fd, closed IO inspect),
+core/fiber/storage_spec 30/30, core/dir/element_reference_spec 69/69 (Dir[] keywords,
+"." for explicit dot patterns, nul-separated error, pattern encoding), core/dir/glob_spec
+104: 6 F left, core/io/puts_spec (redefined #write, recursive arrays), core/kernel/puts_spec,
+library/stringio/puts_spec, core/marshal/load_spec 25 -> 14 failing (freeze:/proc on
+binary strings and _dump objects, String dedup, encoded Symbols, c/m type checks),
+core/marshal/dump_spec 18 -> 12 (Symbol encodings, Time zone/offset ivars, Thread::Queue/
+Mutex), core/time/_dump_spec + _load_spec (private), core/string/chilled_string_spec 17/17,
+core/kernel/eval_spec (Kernel.eval self), core/array/flatten_spec 34/34, core/kernel/
+singleton_methods_spec 85/85, core/module/constants_spec 11/11, core/basicobject (2 of 3),
+core/thread/backtrace_locations_spec 18/18 + backtrace_spec 13/13, core/process/setrlimit_spec
+40/40 + getrlimit_spec 9/9 (were stubs). Library/coverage, Process.daemon, IO#write encoding
+conversion, IO newline conversion: still open.
+
 ## compat5 round (2026-12-16: c5a = ~/jdruby/compat5-bin4 final)
 
 Runner: `tools/compat5_final.sh 4 c5a` (gate `tools/compat5_gate.sh`, which exports

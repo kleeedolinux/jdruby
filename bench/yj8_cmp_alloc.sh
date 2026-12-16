@@ -2,6 +2,7 @@
 # yj8: objects/request (GC.stat window) for jdruby vs CRuby vs YJIT, same mix.
 #   bash bench/yj8_cmp_alloc.sh BIN [secs]   (not a timing measurement)
 SLOT=~/jdruby/yj8
+export YJ8_N=${YJ8_N:-1}  # fixed request count (~/yj8w/apps/*/logs/load.rb: 10 x secs iterations per client thread)
 B=$1; S=${2:-10}
 mkdir -p ~/yj8w/bin3
 for i in jd cruby; do

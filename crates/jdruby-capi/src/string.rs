@@ -583,20 +583,35 @@ pub fn new_str(b: &[u8], enc: u64) -> Value {
 fn need_str(v: Value) -> Value {
     if is_string(v) { v } else { ok(expect_str(th(), v)) }
 }
-/// Sets the length without touching the bytes (C wrote them).
+/// Sets the length without touching the bytes before it (C wrote them) and writes the
+/// terminator at the new length (rb_str_set_len semantics; buf.rs keeps a hidden byte
+/// after the capacity, so n == capacity is in bounds).
 pub unsafe fn set_len_raw(s: Value, n: usize) {
+    set_len_keep(s, n);
+    *str_bytes(s).as_mut_ptr_raw().add(n) = 0;
+}
+/// Sets the length touching no byte at all (internal: growing while keeping the bytes C
+/// wrote beyond the length).
+unsafe fn set_len_keep(s: Value, n: usize) {
     let b = str_bytes(s);
+    b.unshare();
     assert!(n <= b.capacity());
     let g = b as *mut StrBuf as *mut u8;
     *(g.add(8) as *mut u32) = n as u32;
 }
-fn terminate(s: Value) -> *mut c_char {
+/// The byte pointer handed to C. Nothing is written (CRuby's RSTRING_PTR is a plain
+/// load): C extensions write into the capacity beyond the length and only set the length
+/// afterwards (pg's PG_RB_STR_ENSURE_CAPA re-reads RSTRING_PTR in between; Rails'
+/// postgresql array defaults came out as "\0\0.23,3.45}" when this re-terminated).
+/// Termination is the String layout's invariant (buf.rs, yj10: every owned StrBuf has a
+/// hidden byte after its capacity and buf[len] == 0 after every length change), so an
+/// owned String is always NUL-terminated here. A copy-on-write shared String (substring,
+/// dup) points into another owner's buffer and is NOT terminated at its end, as in CRuby;
+/// C asking for a C string ([`cstr_ptr`]) or a writable buffer (rb_str_modify & co)
+/// unshares it once.
+fn str_ptr(s: Value) -> *mut c_char {
     let b = str_bytes(s);
-    if b.capacity() <= b.len() {
-        b.reserve(1);
-    }
     let p = b.as_mut_ptr_raw();
-    unsafe { *p.add(b.len()) = 0 };
     // C keeps the byte pointer: neither the String nor its buffer moves
     jdruby_gc::pin_permanent(s);
     if let Some(buf) = b.buffer() {
@@ -604,9 +619,15 @@ fn terminate(s: Value) -> *mut c_char {
     }
     p as *mut c_char
 }
+/// StringValueCStr / rb_str_fill_terminator: a pointer whose byte at len is 0. A shared
+/// String gets its own (terminated) copy first; an owned one already is terminated.
+fn cstr_ptr(s: Value) -> *mut c_char {
+    str_bytes(s).unshare();
+    str_ptr(s)
+}
 #[no_mangle]
 pub unsafe extern "C" fn rb_jd_rstring_ptr(s: Value) -> *mut c_char {
-    terminate(s)
+    str_ptr(s)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_jd_rstring_len(s: Value) -> c_long {
@@ -817,14 +838,16 @@ pub unsafe extern "C" fn rb_str_replace(s: Value, o: Value) -> Value {
 pub unsafe extern "C" fn rb_str_resize(s: Value, n: c_long) -> Value {
     let n = n.max(0) as usize;
     let b = str_bytes(s);
+    // yj9: a copy-on-write String gets its own bytes first (cap 0 shared)
+    b.unshare();
     let cap = b.capacity();
     if n <= cap {
         set_len_raw(s, n);
     } else {
-        set_len_raw(s, cap);
+        // bytes C wrote between len and cap stay (CRuby keeps them too)
+        set_len_keep(s, cap);
         str_bytes(s).resize(n, 0);
     }
-    terminate(s);
     s
 }
 #[no_mangle]
@@ -834,29 +857,31 @@ pub unsafe extern "C" fn rb_str_set_len(s: Value, n: c_long) {
         raise(vm().c.argument_error, "probable buffer overflow");
     }
     set_len_raw(s, n);
-    terminate(s);
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_str_modify(s: Value) {
     ok(check_frozen(th(), s));
+    str_bytes(s).unshare();
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_str_modify_expand(s: Value, expand: c_long) {
     ok(check_frozen(th(), s));
     let b = str_bytes(s);
+    b.unshare();
     let len = b.len();
-    let need = len + expand.max(0) as usize + 1;
+    let need = len + expand.max(0) as usize;
     if need > b.capacity() {
-        // keep bytes C may have written beyond len
+        // keep bytes C may have written beyond len (the terminator byte at len included)
         let cap = b.capacity();
-        set_len_raw(s, cap);
+        set_len_keep(s, cap);
         str_bytes(s).reserve(need - cap);
-        set_len_raw(s, len);
+        set_len_keep(s, len);
     }
 }
+/// Bytes C may write without growing (the terminator lives in the hidden byte after it).
 #[no_mangle]
 pub unsafe extern "C" fn rb_str_capacity(s: Value) -> usize {
-    str_bytes(s).capacity().saturating_sub(1)
+    str_bytes(s).capacity()
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_str_freeze(s: Value) -> Value {
@@ -973,7 +998,7 @@ pub unsafe extern "C" fn rb_string_value(p: *mut Value) -> Value {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_string_value_ptr(p: *mut Value) -> *mut c_char {
-    terminate(rb_string_value(p))
+    str_ptr(rb_string_value(p))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_string_value_cstr(p: *mut Value) -> *mut c_char {
@@ -981,7 +1006,7 @@ pub unsafe extern "C" fn rb_string_value_cstr(p: *mut Value) -> *mut c_char {
     if str_bytes(s).contains(&0) {
         raise(vm().c.argument_error, "string contains null byte");
     }
-    terminate(s)
+    cstr_ptr(s)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_check_string_type(v: Value) -> Value {

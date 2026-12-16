@@ -906,6 +906,9 @@ struct FnCx<'m, 'a> {
     nspk: u32,
     /// The stack proc of the call being emitted (closed after the call).
     spk_live: Option<String>,
+    /// cpx2: the `&blk` value of the block-pass send being emitted on the
+    /// direct path (nil or a Proc, possibly a frame block: `blk_for_me`).
+    bp_live: Option<String>,
     // ---- typed block versions (see jdruby_opt::types) ----
     info: Option<jdruby_opt::types::FnInfo>,
     /// Emitting a specialised version.
@@ -1042,6 +1045,23 @@ fn stack_proc_emit() -> (bool, bool) {
     })
 }
 
+/// cpx2 `JDRUBY_YIELD_DIRECT=0` (read at emit time): `yield` always calls
+/// `jd_rt_yield`. Also off in stack-proc CHECK mode (the runtime path
+/// verifies the handler's generation stamp).
+fn yield_direct_emit() -> bool {
+    use std::sync::OnceLock;
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_YIELD_DIRECT").map_or(true, |v| v != "0") && !stack_proc_emit().1)
+}
+
+/// cpx2 `JDRUBY_BLOCKPASS_DIRECT=0` (read at emit time): sends with `&blk`
+/// always call `jd_rt_send`.
+fn blockpass_direct_emit() -> bool {
+    use std::sync::OnceLock;
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_BLOCKPASS_DIRECT").map_or(true, |v| v != "0") && stack_proc_emit().0 && !stack_proc_emit().1)
+}
+
 /// Register states inside a specialised version.
 const ST_UNK: u8 = 0;
 /// Tagged fixnum in `%r`.
@@ -1109,6 +1129,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
             nscratch: 0,
             nspk: 0,
             spk_live: None,
+            bp_live: None,
             info: if on { Some(info) } else { None },
             spec: false,
             st: vec![],
@@ -1667,6 +1688,99 @@ impl<'m, 'a> FnCx<'m, 'a> {
             }
         }
     }
+    /// cpx2 direct yield (docs/adr/0008): `yield a, b` without splat or
+    /// keywords calls the block body itself when the home method's block is
+    /// a compiled Proc (code pointer set, no native function) and the stack
+    /// has room: `code(th, proc.self, argc, argv, nil, proc)`, as
+    /// `call_proc_full` does, without jd_rt_yield -> yield_frame ->
+    /// call_proc_full (~100 instructions). An UNDEF result goes through
+    /// `jd_rt_yield_ret` (break/return/next aimed at the proc). Everything
+    /// else (no block, native proc, Symbol proc, stack exhausted) takes
+    /// `jd_rt_yield`. Returns the unchecked result.
+    fn yield_direct(&mut self, argc: usize, av: &str, fl: u64) -> String {
+        let lslow = self.label();
+        let lfast = self.label();
+        let lund = self.label();
+        let lj = self.label();
+        let here = self.label();
+        self.line(&format!("br label %{here}"));
+        self.start(&here);
+        // the block of the home method: `%blk` in a method, the enclosing
+        // proc's `outer_blk` in a block body (whose `%data` is that proc)
+        let blk = if matches!(self.f.kind, FuncKind::Method) {
+            "%blk".to_string()
+        } else {
+            let lb = self.label();
+            let dh = self.heap_test("%data");
+            self.line(&format!("br i1 {dh}, label %{lb}, label %{lslow}, !prof !2"));
+            self.start(&lb);
+            let dfl = self.load_field("%data", 0);
+            let dk = self.tmp();
+            self.line(&format!("{dk} = and i64 {dfl}, {}", abi::KIND_MASK));
+            let dp = self.tmp();
+            self.line(&format!("{dp} = icmp eq i64 {dk}, {}", abi::Kind::Proc as u64));
+            let lb2 = self.label();
+            self.line(&format!("br i1 {dp}, label %{lb2}, label %{lslow}, !prof !2"));
+            self.start(&lb2);
+            self.load_field("%data", abi::PROC_OUTER_BLK_OFFSET)
+        };
+        let h = self.heap_test(&blk);
+        let l1 = self.label();
+        self.line(&format!("br i1 {h}, label %{l1}, label %{lslow}, !prof !2"));
+        self.start(&l1);
+        let flg = self.load_field(&blk, 0);
+        let k = self.tmp();
+        self.line(&format!("{k} = and i64 {flg}, {}", abi::KIND_MASK));
+        let isp = self.tmp();
+        self.line(&format!("{isp} = icmp eq i64 {k}, {}", abi::Kind::Proc as u64));
+        let nat = self.load_field(&blk, abi::PROC_NATIVE_OFFSET);
+        let nn = self.tmp();
+        self.line(&format!("{nn} = icmp eq i64 {nat}, 0"));
+        let code = self.load_field(&blk, abi::PROC_CODE_OFFSET);
+        let hc = self.tmp();
+        self.line(&format!("{hc} = icmp ne i64 {code}, 0"));
+        let sp = self.tmp();
+        self.line(&format!("{sp} = call i64 @llvm.read_register.i64(metadata !3)"));
+        let lp = self.tmp();
+        self.line(&format!("{lp} = getelementptr inbounds i8, ptr %th, i64 {THREAD_STACK_LIMIT_OFFSET}"));
+        let lim = self.tmp();
+        self.line(&format!("{lim} = load i64, ptr {lp}"));
+        let sok = self.tmp();
+        self.line(&format!("{sok} = icmp uge i64 {sp}, {lim}"));
+        let ok = self.and_all(&[isp, nn, hc, sok]);
+        self.line(&format!("br i1 {ok}, label %{lfast}, label %{lslow}, !prof !2"));
+        self.start(&lfast);
+        let kp = self.tmp();
+        self.line(&format!("{kp} = getelementptr inbounds i8, ptr %th, i64 {THREAD_KW_OFFSET}"));
+        self.line(&format!("store i8 0, ptr {kp}"));
+        let ps = self.load_field(&blk, abi::PROC_SELF_OFFSET);
+        let cp = self.tmp();
+        self.line(&format!("{cp} = inttoptr i64 {code} to ptr"));
+        let d = self.tmp();
+        self.line(&format!("{d} = call i64 {cp}(ptr %th, i64 {ps}, i64 {argc}, ptr {av}, i64 {NIL}, i64 {blk})"));
+        let u = self.tmp();
+        self.line(&format!("{u} = icmp eq i64 {d}, {UNDEF}"));
+        let lfast_end = self.label();
+        self.line(&format!("br label %{lfast_end}"));
+        self.start(&lfast_end);
+        self.line(&format!("br i1 {u}, label %{lund}, label %{lj}, !prof !0"));
+        self.start(&lund);
+        let d2 = self.call("jd_rt_yield_ret", &["%th".into(), blk.clone()]);
+        let lund_end = self.label();
+        self.line(&format!("br label %{lund_end}"));
+        self.start(&lund_end);
+        self.line(&format!("br label %{lj}"));
+        self.start(&lslow);
+        let d3 = self.call("jd_rt_yield", &["%th".into(), "%fr".into(), argc.to_string(), av.to_string(), fl.to_string()]);
+        let lslow_end = self.label();
+        self.line(&format!("br label %{lslow_end}"));
+        self.start(&lslow_end);
+        self.line(&format!("br label %{lj}"));
+        self.start(&lj);
+        let v = self.tmp();
+        self.line(&format!("{v} = phi i64 [ {d}, %{lfast_end} ], [ {d2}, %{lund_end} ], [ {d3}, %{lslow_end} ]"));
+        v
+    }
     /// After the call a stack proc was passed to (normal and exception
     /// return alike, before `check`): CHECK mode closes it. Without CHECK
     /// nothing is needed: the slot simply dies with the frame (or is
@@ -1682,7 +1796,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
     /// receive it): inline test of the entry's `blk_ok` byte, else the
     /// runtime decides (`jd_rt_blk_pass`).
     fn blk_for_me(&mut self, me: &str, blk: &str) -> String {
-        if self.spk_live.as_deref() != Some(blk) {
+        if self.spk_live.as_deref() != Some(blk) && self.bp_live.as_deref() != Some(blk) {
             return blk.to_string();
         }
         let k = self.load_byte(me, abi::ME_KIND_OFFSET + 1);
@@ -2174,6 +2288,57 @@ impl<'m, 'a> FnCx<'m, 'a> {
     /// Inline `a[i]` / `a[i] = v` for plain Arrays and in-range fixnum
     /// indices (Array layout: jdruby-runtime buf.rs GcVec, element pointer at
     /// +24, u32 len at +32); everything else calls jd_rt_op_aref/aset.
+    /// yj11 (runtime buf.rs ARY_PACK_FIX = 1 << 26, ARY_PACK_FLO = 1 << 27,
+    /// both = empty Array): before an inline store of `val` into a mutable
+    /// Array with header flags `fl`, drop the packed bits `val` does not fit
+    /// (16-bit read-modify-write of flag bits 16..32, like jdruby_gc::fl_clear).
+    fn packed_adjust(&mut self, a: &str, fl: &str, val: &str) {
+        let isfx = self.tmp();
+        self.line(&format!("{isfx} = trunc i64 {val} to i1"));
+        let t = self.tmp();
+        self.line(&format!("{t} = and i64 {val}, 3"));
+        let isfl = self.tmp();
+        self.line(&format!("{isfl} = icmp eq i64 {t}, 2"));
+        let k1 = self.tmp();
+        self.line(&format!("{k1} = select i1 {isfl}, i64 {}, i64 0", 1u64 << 27));
+        let keep = self.tmp();
+        self.line(&format!("{keep} = select i1 {isfx}, i64 {}, i64 {k1}", 1u64 << 26));
+        let dr = self.tmp();
+        self.line(&format!("{dr} = xor i64 {keep}, -1"));
+        let pk = self.tmp();
+        self.line(&format!("{pk} = and i64 {fl}, {}", 3u64 << 26));
+        let d2 = self.tmp();
+        self.line(&format!("{d2} = and i64 {pk}, {dr}"));
+        // bits to drop, and not frozen
+        let fz = self.tmp();
+        self.line(&format!("{fz} = and i64 {fl}, {}", abi::FL_FROZEN));
+        let isp = self.tmp();
+        self.line(&format!("{isp} = icmp eq i64 {fz}, 0"));
+        let isp2 = self.tmp();
+        self.line(&format!("{isp2} = icmp ne i64 {d2}, 0"));
+        let c = self.and_all(&[isp, isp2]);
+        let ladj = self.label();
+        let lc = self.label();
+        self.line(&format!("br i1 {c}, label %{ladj}, label %{lc}, !prof !0"));
+        self.start(&ladj);
+        let sh = self.tmp();
+        self.line(&format!("{sh} = lshr i64 {d2}, 16"));
+        let d16 = self.tmp();
+        self.line(&format!("{d16} = trunc i64 {sh} to i16"));
+        let m16 = self.tmp();
+        self.line(&format!("{m16} = xor i16 {d16}, -1"));
+        let p8 = self.tmp();
+        self.line(&format!("{p8} = inttoptr i64 {a} to ptr"));
+        let q = self.tmp();
+        self.line(&format!("{q} = getelementptr inbounds i8, ptr {p8}, i64 2"));
+        let h = self.tmp();
+        self.line(&format!("{h} = load volatile i16, ptr {q}"));
+        let h2 = self.tmp();
+        self.line(&format!("{h2} = and i16 {h}, {m16}"));
+        self.line(&format!("store volatile i16 {h2}, ptr {q}"));
+        self.line(&format!("br label %{lc}"));
+        self.start(&lc);
+    }
     fn array_index(&mut self, a: &str, i: &str, v: Option<&str>) -> String {
         let lslow = self.label();
         let lj = self.label();
@@ -2185,12 +2350,24 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.line(&format!("br i1 {c}, label %{l0}, label %{lslow}, !prof !2"));
         self.start(&l0);
         let (p, len) = self.array_guard(a, &lslow);
-        if v.is_some() {
+        if let Some(val) = v {
             let fl = self.load_field(a, 0);
             let fz = self.tmp();
             self.line(&format!("{fz} = and i64 {fl}, {}", abi::FL_FROZEN));
             let nf = self.tmp();
             self.line(&format!("{nf} = icmp eq i64 {fz}, 0"));
+            self.packed_adjust(a, &fl, val);
+            // yj9: a copy-on-write (shared) Array has cap 0: stores go
+            // through jd_rt_op_aset, which copies first (runtime buf.rs)
+            let p8 = self.tmp();
+            self.line(&format!("{p8} = inttoptr i64 {a} to ptr"));
+            let cp = self.tmp();
+            self.line(&format!("{cp} = getelementptr inbounds i8, ptr {p8}, i64 {ARY_CAP_OFFSET}"));
+            let cap = self.tmp();
+            self.line(&format!("{cap} = load i32, ptr {cp}"));
+            let own = self.tmp();
+            self.line(&format!("{own} = icmp ne i32 {cap}, 0"));
+            let nf = self.and_all(&[nf, own]);
             let l = self.label();
             self.line(&format!("br i1 {nf}, label %{l}, label %{lslow}"));
             self.start(&l);
@@ -2274,6 +2451,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.line(&format!("{fz} = and i64 {fl}, {}", abi::FL_FROZEN));
         let nf = self.tmp();
         self.line(&format!("{nf} = icmp eq i64 {fz}, 0"));
+        self.packed_adjust(a, &fl, v);
         let p8 = self.tmp();
         self.line(&format!("{p8} = inttoptr i64 {a} to ptr"));
         let cp = self.tmp();
@@ -3154,6 +3332,49 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 self.dc_fcall = flags.fcall;
                 let v = if direct && !self.compact() {
                     self.direct_call(*name, &r, &cc, args.len(), &av, &b, &send_args)
+                } else if fl & (abi::CALL_SPLAT | abi::CALL_KWARGS) == 0 && !self.compact() && blockpass_direct_emit() {
+                    // cpx2: `f(a, &blk)` with blk nil or a Proc (all but a
+                    // few of the ~2.4k block-pass sends of a Rails request):
+                    // the cached direct call, as for a send without flags
+                    // (send_flags only converts the block; a frame block is
+                    // passed on only to entries that may receive it:
+                    // blk_for_me). Anything else: jd_rt_send.
+                    let isn = self.tmp();
+                    self.line(&format!("{isn} = icmp eq i64 {b}, {NIL}"));
+                    let lchk = self.label();
+                    let ld = self.label();
+                    let ls = self.label();
+                    let lj = self.label();
+                    self.line(&format!("br i1 {isn}, label %{ld}, label %{lchk}"));
+                    self.start(&lchk);
+                    let h = self.heap_test(&b);
+                    let lk = self.label();
+                    self.line(&format!("br i1 {h}, label %{lk}, label %{ls}, !prof !2"));
+                    self.start(&lk);
+                    let bf = self.load_field(&b, 0);
+                    let bk = self.tmp();
+                    self.line(&format!("{bk} = and i64 {bf}, {}", abi::KIND_MASK));
+                    let bp = self.tmp();
+                    self.line(&format!("{bp} = icmp eq i64 {bk}, {}", abi::Kind::Proc as u64));
+                    self.line(&format!("br i1 {bp}, label %{ld}, label %{ls}, !prof !2"));
+                    self.start(&ld);
+                    self.bp_live = Some(b.clone());
+                    let d1 = self.direct_call(*name, &r, &cc, args.len(), &av, &b, &send_args);
+                    self.bp_live = None;
+                    let ld_end = self.label();
+                    self.line(&format!("br label %{ld_end}"));
+                    self.start(&ld_end);
+                    self.line(&format!("br label %{lj}"));
+                    self.start(&ls);
+                    let d2 = self.call("jd_rt_send", &send_args);
+                    let ls_end = self.label();
+                    self.line(&format!("br label %{ls_end}"));
+                    self.start(&ls_end);
+                    self.line(&format!("br label %{lj}"));
+                    self.start(&lj);
+                    let v = self.tmp();
+                    self.line(&format!("{v} = phi i64 [ {d1}, %{ld_end} ], [ {d2}, %{ls_end} ]"));
+                    v
                 } else {
                     self.call("jd_rt_send", &send_args)
                 };
@@ -3175,7 +3396,8 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     args
                 };
                 let av = self.argv(args);
-                let v = self.call("jd_rt_super", &[th(), fr(), args.len().to_string(), av, b, fl.to_string()]);
+                let scc = self.new_cc();
+                let v = self.call("jd_rt_super_cc", &[th(), fr(), args.len().to_string(), av, b, fl.to_string(), scc]);
                 self.stack_proc_close();
                 self.check(&v);
                 self.set(*dst, &v);
@@ -3183,7 +3405,15 @@ impl<'m, 'a> FnCx<'m, 'a> {
             Inst::Yield { dst, args, flags } => {
                 let fl = Self::flags(flags);
                 let av = self.argv(args);
-                let v = self.call("jd_rt_yield", &[th(), fr(), args.len().to_string(), av, fl.to_string()]);
+                let v = if fl & (abi::CALL_SPLAT | abi::CALL_KWARGS | abi::CALL_BLOCK_PASS) == 0
+                    && self.cur_fr == "%fr"
+                    && matches!(self.f.kind, FuncKind::Method | FuncKind::Block)
+                    && yield_direct_emit()
+                {
+                    self.yield_direct(args.len(), &av, fl)
+                } else {
+                    self.call("jd_rt_yield", &[th(), fr(), args.len().to_string(), av, fl.to_string()])
+                };
                 self.check(&v);
                 self.set(*dst, &v);
             }

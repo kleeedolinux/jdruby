@@ -184,7 +184,25 @@ fn yield_pair(th: &mut Thread, b: Value, k: Value, v: Value) -> R {
     if is_proc(b) && rproc(b).lambda && proc_arity(b) == 2 {
         return yield_(th, b, &[k, v]);
     }
+    // yj8 (CRuby rb_block_pair_yield_optimizable): a non-lambda Ruby block
+    // needing more than one argument (|k, v|) gets k and v without the
+    // [k, v] Array (it would be auto-splatted). JDRUBY_PAIR_YIELD=0: old.
+    if pair_yield_ok(b) {
+        return yield_(th, b, &[k, v]);
+    }
     yield1(th, b, ary_new(vec![k, v]))
+}
+fn pair_yield_ok(b: Value) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("JDRUBY_PAIR_YIELD").as_deref() != Ok("0")) || !is_proc(b) {
+        return false;
+    }
+    let p = rproc(b);
+    if p.lambda || p.meta.is_null() || p.native.is_some() {
+        return false;
+    }
+    let ps = unsafe { &(*p.meta).params };
+    ps.req + ps.post + (ps.kw_required > 0) as u32 > 1
 }
 fn h_each(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "each", &[]);
@@ -293,7 +311,12 @@ fn h_merge_into(th: &mut Thread, dst: Value, srcs: &[Value], b: Value) -> R<()> 
     Ok(())
 }
 fn dup_hash(s: Value) -> Value {
-    let h = hash_new();
+    dup_hash_extra(s, 0)
+}
+/// yj8: copy of `s` sized for `extra` more entries (merge: no regrowth into
+/// a buffer after the copy; small results stay inline in the object).
+fn dup_hash_extra(s: Value, extra: usize) -> Value {
+    let h = hash_with_capacity(hash_len(s) + extra);
     hash_copy_into(h, s);
     rhash(h).h.default = rhash(s).h.default;
     rhash(h).h.default_proc = rhash(s).h.default_proc;
@@ -302,7 +325,8 @@ fn dup_hash(s: Value) -> Value {
     h
 }
 fn h_merge(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
-    let h = dup_hash(s);
+    let extra: usize = a.iter().map(|&o| if is_hash(o) { hash_len(o) } else { 0 }).sum();
+    let h = dup_hash_extra(s, extra);
     h_merge_into(th, h, a, b)?;
     Ok(h)
 }

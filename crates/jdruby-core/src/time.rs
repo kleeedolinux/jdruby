@@ -10,6 +10,7 @@ pub enum Mode {
     Local,
     Fixed(i64),
 }
+#[derive(Clone)]
 pub struct TimeData {
     pub sec: i64,
     pub nsec: i64,
@@ -17,35 +18,53 @@ pub struct TimeData {
     /// Mode::Local: the local zone fields once computed, keyed by `sec` (CRuby caches
     /// the broken-down time: a Time made by Time.local / #localtime keeps its offset
     /// after ENV["TZ"] changes; Time.at / Time.now compute it on first use)
-    pub loc: std::cell::RefCell<Option<(i64, (i64, String, bool))>>,
+    /// (key sec, utc offset, zone name id in ZONES, dst)
+    pub loc: std::cell::Cell<Option<(i64, i64, u32, bool)>>,
     /// the part below one nanosecond as num/den of a nanosecond (0 <= num < den; (0, 1) =
     /// none): Time.at(Rational) keeps it exactly like CRuby (Rails xmlschema(12))
     pub sub: (i64, i64),
 }
 impl Payload for TimeData {
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(TimeData { sec: self.sec, nsec: self.nsec, mode: self.mode, loc: self.loc.clone(), sub: self.sub }))
+        Some(Box::new(self.clone()))
     }
+}
+/// yj9: inline payload (no Box, no finalizer; zone names interned in ZONES).
+impl InlinePayload for TimeData {
+    const TAG: u8 = 1;
+}
+/// Interned local zone abbreviations ("UTC", "CET", ...): a handful per process.
+static ZONES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+fn zone_id(z: &str) -> u32 {
+    let mut t = ZONES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = t.iter().position(|x| x == z) {
+        return i as u32;
+    }
+    t.push(z.to_string());
+    (t.len() - 1) as u32
+}
+fn zone_name(i: u32) -> String {
+    ZONES.lock().unwrap_or_else(|e| e.into_inner())[i as usize].clone()
 }
 fn mk(cls: Value, sec: i64, nsec: i64, mode: Mode) -> Value {
     let (sec, nsec) = (sec + nsec.div_euclid(1_000_000_000), nsec.rem_euclid(1_000_000_000));
-    typed_new(cls, Kind::Time, Box::new(TimeData { sec, nsec, mode, loc: Default::default(), sub: (0, 1) }))
+    inline_new(cls, Kind::Time, TimeData { sec, nsec, mode, loc: Default::default(), sub: (0, 1) })
 }
 /// local zone fields of a Mode::Local time (cached, see TimeData::loc)
 fn loc(t: &TimeData) -> (i64, String, bool) {
-    if let Some((k, v)) = &*t.loc.borrow() {
-        if *k == t.sec {
-            return v.clone();
+    if let Some((k, off, z, dst)) = t.loc.get() {
+        if k == t.sec {
+            return (off, zone_name(z), dst);
         }
     }
     let v = local_info(t.sec);
-    *t.loc.borrow_mut() = Some((t.sec, v.clone()));
+    t.loc.set(Some((t.sec, v.0, zone_id(&v.1), v.2)));
     v
 }
 /// computes the local fields now (Time.local, #localtime), so they survive a TZ change
 fn fix_local(t: &TimeData) {
     if t.mode == Mode::Local {
-        *t.loc.borrow_mut() = None;
+        t.loc.set(None);
         loc(t);
     }
 }
@@ -1000,7 +1019,13 @@ pub fn init() {
     def(t, "-", 1, |th, s, a, _| {
         if let Some(o) = typed::<TimeData>(a[0]) {
             let x = td(s);
-            return Ok(float_new((x.sec - o.sec) as f64 + (x.nsec - o.nsec) as f64 / 1e9));
+            if x.sub.0 == 0 && o.sub.0 == 0 {
+                return Ok(float_new((x.sec - o.sec) as f64 + (x.nsec - o.nsec) as f64 / 1e9));
+            }
+            // sub-nanosecond parts: exact difference as num/den ns, then one division
+            let den = x.sub.1 as i128 * o.sub.1 as i128;
+            let ns = ((x.sec - o.sec) as i128 * 1_000_000_000 + (x.nsec - o.nsec) as i128) * den + x.sub.0 as i128 * o.sub.1 as i128 - o.sub.0 as i128 * x.sub.1 as i128;
+            return Ok(float_new(ns as f64 / (den as f64 * 1e9)));
         }
         plus(th, s, a[0], true)
     });
@@ -1141,7 +1166,7 @@ pub fn init() {
     // CRuby's marshal format (time.c time_mdump/time_mload): 8 bytes, two
     // little-endian u32 words with the UTC civil fields and microseconds;
     // nanoseconds below the microsecond and the zone are ivars of the string.
-    def(t, "_dump", -1, |_, s, _, _| {
+    def_private(t, "_dump", -1, |_, s, _, _| {
         let x = td(s);
         let c = civil_of(x.sec);
         let usec = x.nsec / 1000;
@@ -1155,12 +1180,23 @@ pub fn init() {
             ivar_set_raw(out, intern("nano_num"), fix(sub));
             ivar_set_raw(out, intern("nano_den"), fix(1));
         }
-        if let Mode::Fixed(o) = x.mode {
-            ivar_set_raw(out, intern("offset"), fix(o));
+        // time.c time_mdump: every non-UTC Time carries its offset, a Time with a zone name
+        // (local or UTC) the zone as a US-ASCII String (compat7: core/marshal/dump_spec)
+        if x.mode != Mode::Utc {
+            ivar_set_raw(out, intern("offset"), fix(offset_of(x)));
         }
+        let zv = match zone_of(x) {
+            Some(z) => {
+                let zs = str_from(z);
+                set_kbits(zs, (kbits(zs) & !0xff) | ENC_ASCII);
+                zs
+            }
+            None => Value::NIL,
+        };
+        ivar_set_raw(out, intern("zone"), zv);
         Ok(out)
     });
-    def_s(t, "_load", 1, |th, c, a, _| {
+    def_private(singleton_class_of(t).expect("singleton"), "_load", 1, |th, c, a, _| {
         if !is_string(a[0]) {
             return Err(th.type_error("marshaled time format differ"));
         }
@@ -1188,7 +1224,14 @@ pub fn init() {
             ns += nn.as_fixnum() / nd.as_fixnum();
         }
         let off = ivar_get(a[0], intern("offset"));
-        let mode = if utc { Mode::Utc } else if is_integer(off) { Mode::Fixed(off.as_fixnum()) } else { Mode::Local };
+        let zone = ivar_get(a[0], intern("zone"));
+        // a dumped local Time carries offset + zone (time_mdump): when they match this
+        // machine's local time at that instant it loads as a local Time again
+        let local_again = is_integer(off) && is_string(zone) && {
+            let (lo, lz, _) = local_info(sec);
+            lo == off.as_fixnum() && lz.as_bytes() == str_bytes(zone).as_slice()
+        };
+        let mode = if utc { Mode::Utc } else if local_again { Mode::Local } else if is_integer(off) { Mode::Fixed(off.as_fixnum()) } else { Mode::Local };
         Ok(mk(c, sec, ns, mode))
     });
 }
@@ -1197,7 +1240,37 @@ fn round(th: &mut Thread, s: Value, a: &[Value], kind: u8) -> R {
     let n = if a.is_empty() { 0 } else { expect_int(th, a[0])? };
     let x = td(s);
     if n >= 9 {
-        return Ok(mk(vm().c.time, x.sec, x.nsec, x.mode));
+        // digits below 1 ns round the kept sub-nanosecond Rational part (CRuby keeps it exact)
+        let (num, den) = x.sub;
+        let k = (n - 9) as u32;
+        if num == 0 || k >= 18 {
+            let v = mk(vm().c.time, x.sec, x.nsec, x.mode);
+            td(v).sub = x.sub;
+            return Ok(v);
+        }
+        let unit = 10i128.pow(k);
+        let scaled = num as i128 * unit;
+        let (q, r) = (scaled / den as i128, scaled % den as i128);
+        let q = match kind {
+            0 => if r * 2 >= den as i128 { q + 1 } else { q },
+            1 => q,
+            _ => if r > 0 { q + 1 } else { q },
+        };
+        let (mut sec, mut ns) = (x.sec, x.nsec);
+        let sub = if q >= unit {
+            ns += 1;
+            if ns >= 1_000_000_000 { ns -= 1_000_000_000; sec += 1; }
+            (0, 1)
+        } else if q == 0 {
+            (0, 1)
+        } else {
+            let (a, b) = (q as i64, unit as i64);
+            let g = { let (mut p, mut m) = (a, b); while m != 0 { let t = p % m; p = m; m = t; } p };
+            (a / g, b / g)
+        };
+        let v = mk(vm().c.time, sec, ns, x.mode);
+        td(v).sub = sub;
+        return Ok(v);
     }
     let unit = 10i64.pow((9 - n.max(0)) as u32);
     let rem = x.nsec % unit;
@@ -1205,9 +1278,10 @@ fn round(th: &mut Thread, s: Value, a: &[Value], kind: u8) -> R {
     let ns = match kind {
         0 => if rem * 2 >= unit { base + unit } else { base },
         1 => base,
-        _ => if rem > 0 { base + unit } else { base },
+        _ => if rem > 0 || x.sub.0 > 0 { base + unit } else { base },
     };
-    Ok(mk(vm().c.time, x.sec, ns, x.mode))
+    let (sec, ns) = if ns >= 1_000_000_000 { (x.sec + 1, ns - 1_000_000_000) } else { (x.sec, ns) };
+    Ok(mk(vm().c.time, sec, ns, x.mode))
 }
 
 fn xmlschema(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {

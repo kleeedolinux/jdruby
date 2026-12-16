@@ -447,6 +447,7 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
         }
     }
     let mb = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok()).map(|m| m << 20);
+    crate::cpx::init();
     crate::entry::vm_start();
     let d = jdruby_gc::Config::default();
     jdruby_gc::init(jdruby_gc::Config {
@@ -454,7 +455,7 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
         initial_heap: mb("JDRUBY_GC_HEAP_MB").unwrap_or(d.initial_heap),
         young_size: mb("JDRUBY_GC_YOUNG_MB").unwrap_or(d.young_size),
         old_growth_pct: std::env::var("JDRUBY_GC_OLD_GROWTH").ok().and_then(|s| s.parse().ok()).unwrap_or(d.old_growth_pct),
-        young_age: std::env::var("JDRUBY_GC_AGE").ok().and_then(|s| s.parse().ok()).unwrap_or(d.young_age),
+        young_age: std::env::var("JDRUBY_GC_AGE").ok().and_then(|s| s.parse().ok()).unwrap_or(2),
         ..d
     });
     if std::env::var_os("JDRUBY_SEGV_BT").is_some() {
@@ -631,6 +632,7 @@ fn stack_size_hint() -> usize {
 /// redefinition flags.
 pub fn finish_boot() {
     vm().booted = true;
+    crate::call::leaf_init();
     let th = main_thread();
     th.rooting = false;
     th.temps = RootList::new();
@@ -647,7 +649,9 @@ pub fn in_rust<T>(th: &mut Thread, f: impl FnOnce(&mut Thread) -> T) -> T {
     let mark = th.temps.len();
     let r = f(th);
     th.rooting = prev;
-    if !prev {
+    // cpx: most builtins push no temp: compare the length inline instead of
+    // calling RootList::truncate (20 instructions x ~50k builtin calls per Rails request)
+    if !prev && th.temps.len() != mark {
         th.temps.truncate(mark);
     }
     r
@@ -682,7 +686,18 @@ pub fn gvar_get(th: &mut Thread, name: Value) -> R {
             Some(f) => f(th),
             None => Ok(g.val),
         },
-        None => Ok(Value::NIL),
+        None => {
+            // CRuby rb_gvar_get on an undefined global: rb_warning (only with $VERBOSE true)
+            // (rspec-support StdErrSplitter spec: `true unless $undefined` must warn)
+            // (not for the runtime's hidden `$%...` globals, e.g. the /o regexp caches)
+            if gvar_raw("$VERBOSE") == Value::TRUE && !sym_str(name).contains('%') {
+                let site = backtrace(th, 0).first().map(|l| l.split(":in ").next().unwrap_or(l).to_string());
+                let pre = site.map(|s| format!("{}: ", s)).unwrap_or_default();
+                let msg = format!("{pre}warning: global variable '{}' not initialized\n", sym_str(name));
+                call(th, vm().c.warning, intern("warn"), &[str_from(msg)])?;
+            }
+            Ok(Value::NIL)
+        }
     }
 }
 pub fn gvar_set(th: &mut Thread, name: Value, val: Value) -> R {

@@ -12,6 +12,6 @@ export JDRUBY_LIB="$D/../../lib:$HOME/jdruby/stdlib-4.0"
 Y=""; [ "$IMPL" = yjit ] && Y="YJIT=1"
 I=jd; [ "$IMPL" != jd ] && I=cruby
 bash "$D/../../tools/quiet.sh" env "$@" $Y IMPL=$I W="$APP" JD="$BD/jdruby" PORT=$((25000 + RANDOM % 1000)) \
-  JDRUBY_GC_STATS=1 JDRUBY_MEM_STATS=1 JDRUBY_GC_MEMSNAP="$OUT/memsnap.req" OUT="$OUT" IDLE="${IDLE:-30}" timeout 400 bash "$D/rt25_run.sh" 20 20 2>&1 | grep -E "^result|^attr"
+  JDRUBY_GC_STATS=1 JDRUBY_MEM_STATS=1 JDRUBY_GC_MEMSNAP="$OUT/memsnap.req" OUT="$OUT" IDLE="${IDLE:-30}" timeout 400 bash "$D/rt25_run.sh" "${SECS:-20}" "${WARM:-20}" 2>&1 | grep -E "^result|^attr"
 grep -hE "JDGC phases|JDGC wall|JDGC pauses|JDGC census|JDGC old|^JDMEM" "$OUT/server.log" | cut -c1-400
 rm -rf "$APP"

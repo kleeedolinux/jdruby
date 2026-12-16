@@ -660,3 +660,109 @@ the clearing, buffer slots read without a fence and fresh buffers left unmarked
 (`JDRUBY_GC_CONC_CLEAR=1`: 2 of 24 alloc_churn runs lose header marks) and big
 deltas handed to the markers (`JDRUBY_GC_CONC_DELTA=1`: 0 of 24 since the buffer
 fix, not measured).
+
+## Round 12 (gcx2): measured against CRuby/YJIT; the allocate/reclaim path (ADR 0007)
+
+Scripts: `gcx2_base.sh` (stats + perf + CRuby/YJIT GC.stat windows),
+`gcx2_ab.sh` (interleaved env-variant A/B on one binary; one line per run).
+
+**Baseline (lane, one run each).** GC.stat over the 20 s load window:
+JDRuby 58.4 req/s, collector time 510 ms (0.44 ms/request; about 0.8 with
+the mutator-side lazy sweep), 102 collections, 29.3k objects/request;
+CRuby 43.4 req/s, 1032 ms (1.19 ms/request), 133 collections, 19.2k;
+CRuby+YJIT 63.6 req/s, 2538 ms (2.0 ms/request), 250 collections, 25.8k.
+perf self: `jdruby_gc` 8.25% of CPU (marking about 1.9%; `sweep_one` 2.33,
+`alloc_slow` 1.67, `prepare_hole` 0.77, `close_tlab` 0.71), mimalloc 5.6%.
+`sweep_one` annotate: 34% `finalize()` header reads of dead finalizable
+objects (3.3-3.7M finalized per run = about 1450 per request: every typed
+kind has a `Box<dyn Payload>` and a finalizer), 18% survivor header reads
+for aging. `alloc_slow` annotate: 75% heap mutex unlock (3.4M locked slow
+paths per run).
+
+**A/B on the Rails server (3 interleaved rounds unless noted; req/s is
+inside the lane noise of +-2% for every variant, so the phase times are the
+result):**
+
+| variant | lazy_sweep ms per run | locked slow paths | req/s |
+|---|---|---|---|
+| all off (`DENSE_LINES=0 YSWEEP=0`) | 1154 / 1214 / 1192 | (not counted) | 58.2 / 58.8 / 51.3 |
+| dense blocks only | 1026 / 1072 / 981 | | 59.2 / 58.0 / 56.8 |
+| young-line sweep only | 1199 / 1191 / 1199 | | 57.0 / 57.2 / 56.3 |
+| both | 1088 / 1127 / 1035 | 3.3-3.4M | 58.0 / 57.6 / 57.7 |
+| both, `DENSE_LINES=120` | 1104 / 1099 / 967 | | 58.1 / 58.4 / 56.6 |
+| + `JDRUBY_GC_THREADS=0` | 1100 / 1116 / 1054 | 3.3-3.6M | 58.8 / 57.2 / 57.0 |
+| + `JDRUBY_GC_LOCAL_HOLES=1` | 1142 / 1119 / 1116 | 0.24-0.25M | 57.6 / 58.4 / 57.1 |
+| + both of those | 1084 / 1088 / 1089 | 0.25M | 58.0 / 58.6 / 56.8 |
+| + un-aging list (2 rounds; old / unage off / on) | 1132, 1126 / 1018, 1027 / 978 | | 57.7, 57.6 / 57.2, 57.8 / 58.2 |
+
+Reading: the young-line sweep alone changed nothing (the sweep's time was
+header reads, not the walk over old objects); dense blocks -10%; the
+un-aging list another -5%: 1130 -> 980 ms per run (-13%, about 0.35% of
+CPU). Removing the sweeper thread or 93% of the heap-lock acquisitions
+does not show in req/s. None of the allocator-path changes moves the
+scoreboard: what is left of the sweep is the finalizer pass and the
+metadata of about 250k block sweeps per run.
+
+**Landed (default on, kill switches):** `JDRUBY_GC_DENSE_LINES` (64; 0 off),
+`JDRUBY_GC_YSWEEP` (1; 0 off; 2 = check against a full recompute),
+`JDRUBY_GC_UNAGE` (1; 0 off), `jdruby_gc::try_extend` (`JDRUBY_GC_EXTEND=0`
+off; not called by the runtime yet), prefetch of dead finalizable objects
+in the sweep. New census fields on the `JDGC stacks` line: `slow_locked`,
+`dense_acq`, `ysweep_fast`, `ysweep_full`, `ysweep_redo`. Unit test
+`try_extend_newest_object_in_place`.
+
+**What would move it (not in this crate):** typed payloads inline in the
+GC object without a finalizer (removes the finalizer pass, lets a wholly
+dead young block be reclaimed without reading its bitmaps, lets helper
+threads sweep everything, removes about 1450 mallocs + frees per request).
+
+## Round 13 (gcx3): aging cap, free-block retention, promotion age 2, pause anatomy
+
+Rails server, quiet lane, same binary per table (20 s windows).
+
+**Landed (default on, kill switches):** aging cap follows the young space
+(`JDRUBY_GC_AGING_SCALE=0` off); free blocks retained by measured
+free-list demand (`JDRUBY_GC_RETAIN_DEMAND=0` off); runtime default
+promotion age 2 (`JDRUBY_GC_AGE=1` = old; set in jdruby-runtime vm.rs, the
+crate's `Config::DEFAULT` stays 1 because the unit tests assume promotion
+at the second survival); lock-free `total_allocated_objects()` /
+`total_pause_ns()` for `GC.stat(:total_allocated_objects)` and
+`GC.total_time`; prefetch in the aging loop of the last young pause.
+
+| binary b10, 3 interleaved rounds | req/s | GC ms per window | peak RSS MB |
+|---|---|---|---|
+| default (age 2) | 60.0, 58.7 (r1 lost) | 476, 501 | 246, 254 |
+| `JDRUBY_GC_AGE=1` | 59.0, 58.0, 59.2 | 584, 490, 568 | 264, 276, 275 |
+| + `AGING_SCALE=0 RETAIN_DEMAND=0` (before this round) | 58.5, 59.6, 59.0 | 778, 638, 693 | 281, 282, 277 |
+
+Other variants (b8, 2 rounds): age 3 = age 2 within noise (507/491 ms,
+247/252 MB); `JDRUBY_GC_YOUNG_SCALE_KB=16384` doubles GC time (1032/1063
+ms) for no RSS gain (256/257 MB): rejected. bench.py 5 runs, default vs age
+2 (s / peak MB): binary_trees 0.410/97 -> 0.388/89, array_ops 0.374/113 =,
+hash_ops 0.795/86 =, string_build 0.240/77 -> 0.237/81.
+
+Age 2 gate (frozen b8 with `JDRUBY_GC_AGE=2`): conform 254 x3 tiers +
+stress/verify t1/t2, stdlib 161/161, Rails app x3 fails 0, mailer 0 bad of
+3000, rails-new 0 bad of 100 with `JDRUBY_HASH_CHECK` +
+`JDRUBY_GC_CHECK_LARGE` (the check rt18's age-2 attempt failed), app_flow 0
+crashes.
+
+**Pause anatomy** (`bench/gc/gcx3_trace.sh`, every young pause traced, off
+the lane): per young collection, the last pause is 1.4-2.0 ms = suspended
+stack ranges + thread stack 0.6-0.7, one header write per aging survivor
+(~20k) 0.4-0.5, weak callbacks 0.3 (seven runtime tables walked in full by
+every young collection: the tables' owners should keep a young-entries
+flag); plus ~1.9 root-scan pauses of 0.7-0.9 ms (first pause and failed
+termination attempts, each rescans the 26k-word thread stack). p99 stays
+1.3-1.4 ms in every variant above.
+
+**Negative result (in tree, default off):** `JDRUBY_GC_STACK_DELTA=1` /
+`JDRUBY_GC_RANGE_DELTA=1` remember the previous conservative scan of a
+stack and look up only changed words. A plain stack word costs ~4 ns
+(deep-recursion micro `bench/gc/gcx3_deep.rb`) to ~15 ns (Rails), the
+compare ~5 ns: Rails stack phase -5..10%, the micro +27%.
+
+**Not done:** pauses <= 100 us (needs precise frame liveness or a stack
+watermark so termination attempts do not rescan the whole stack),
+concurrent marking default on, GC heap <= 40 MB (floor with a ~25 MB
+nursery is about 50-55 MB).

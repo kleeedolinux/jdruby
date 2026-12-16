@@ -3,6 +3,7 @@ use crate::util::*;
 use jdruby_gc::Visitor;
 use jdruby_runtime::*;
 
+#[derive(Clone)]
 pub struct MethodObj {
     pub recv: Value,
     pub me: Value,
@@ -18,8 +19,31 @@ impl Payload for MethodObj {
         Some(Box::new(MethodObj { recv: self.recv, me: self.me, name: self.name, bound: self.bound }))
     }
 }
+impl InlinePayload for MethodObj {
+    const TAG: u8 = 5;
+}
 fn mo(v: Value) -> &'static mut MethodObj {
     typed::<MethodObj>(v).expect("method")
+}
+/// Method#owner / UnboundMethod#owner. An alias entry keeps the original's owner (super
+/// continues from there), but CRuby reports the class the alias was made in (`class P < G;
+/// alias pa gm; end` -> P): the class whose method table holds this alias entry.
+/// rspec-mocks any_instance restores a stubbed alias only when its owner is the class.
+fn method_owner(s: Value) -> Value {
+    let m = mo(s);
+    let me = m.me;
+    let o = rme(me).owner;
+    if rme(me).name != rme(me).orig_name {
+        let start = if m.bound { class_of(m.recv) } else { m.recv };
+        if is_class_or_module(start) {
+            for &c in ancestors(start) {
+                if cdata(c).mtable.get(&rme(me).name.0) == Some(&me) {
+                    return c;
+                }
+            }
+        }
+    }
+    o
 }
 pub fn method_entry_of(v: Value) -> Option<Value> {
     typed::<MethodObj>(v).map(|m| m.me)
@@ -40,7 +64,7 @@ pub fn find_method_at_caller(th: &Thread, cls: Value, name: Value) -> Option<Val
 }
 pub fn method_object(th: &mut Thread, recv: Value, name: Value, public_only: bool) -> R {
     match find_method_at_caller(th, class_of(recv), name) {
-        Some(me) if !public_only || rme(me).visi == Visi::Public => Ok(typed_new(vm().c.method, Kind::Method, Box::new(MethodObj { recv, me, name, bound: true }))),
+        Some(me) if !public_only || rme(me).visi == Visi::Public => Ok(inline_new(vm().c.method, Kind::Method, MethodObj { recv, me, name, bound: true })),
         _ => {
             if call(th, recv, sym::RESPOND_TO_MISSING, &[name, Value::TRUE])?.truthy() {
                 let me = me_new(class_of(recv), name, MeKind::Builtin, Visi::Public);
@@ -51,7 +75,7 @@ pub fn method_object(th: &mut Thread, recv: Value, name: Value, public_only: boo
                     v.extend_from_slice(a);
                     call_blk(th, s, sym::METHOD_MISSING, &v, b)
                 });
-                return Ok(typed_new(vm().c.method, Kind::Method, Box::new(MethodObj { recv, me, name, bound: true })));
+                return Ok(inline_new(vm().c.method, Kind::Method, MethodObj { recv, me, name, bound: true }));
             }
             let desc = recv_desc(recv);
             let e = exc_new(vm().c.name_error, &format!("undefined method '{}' for {}", sym_str(name), desc));
@@ -63,7 +87,7 @@ pub fn method_object(th: &mut Thread, recv: Value, name: Value, public_only: boo
 }
 pub fn unbound_method_object(th: &mut Thread, cls: Value, name: Value) -> R {
     match find_method_at_caller(th, cls, name) {
-        Some(me) => Ok(typed_new(vm().c.unbound_method, Kind::Method, Box::new(MethodObj { recv: cls, me, name, bound: false }))),
+        Some(me) => Ok(inline_new(vm().c.unbound_method, Kind::Method, MethodObj { recv: cls, me, name, bound: false })),
         None => {
             let kind = if cdata(cls).is_module { "module" } else { "class" };
             Err(raise_name_error(th, format!("undefined method '{}' for {} '{}'", sym_str(name), kind, class_name(cls)), name, cls))
@@ -499,6 +523,31 @@ fn sym_s(s: Value) -> Value {
     }
     v
 }
+/// Symbol#to_proc with CRuby's sym_proc_cache: a small direct-mapped cache (Array of
+/// [sym, proc] in the hidden global `$%sym_procs`), so `:x.to_proc.equal?(:x.to_proc)` and
+/// repeated `map(&:x)` allocate nothing (sqlite3/GC.stat allocation checks).
+fn sym_to_proc_cached(s: Value) -> Value {
+    const N: usize = 256;
+    let mut cache = gvar_raw("$%sym_procs");
+    if !is_array(cache) {
+        cache = ary_new(vec![Value::NIL; 2 * N]);
+        gvar_define("$%sym_procs", cache, None, None);
+    }
+    let i = ((s.0 >> 3) as usize).wrapping_mul(0x9e37_79b9) % N;
+    let a = ary(cache);
+    if a.len() == 2 * N && a[2 * i] == s && !a[2 * i + 1].is_nil() {
+        return a[2 * i + 1];
+    }
+    let p = sym_to_proc(s);
+    let a = ary(cache);
+    if a.len() == 2 * N {
+        a[2 * i] = s;
+        a[2 * i + 1] = p;
+        wb(cache, s);
+        wb(cache, p);
+    }
+    p
+}
 fn y_cmp(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if !a[0].is_static_sym() {
         return Ok(Value::NIL);
@@ -589,7 +638,7 @@ pub fn init() {
         def(k, "arity", 0, |_, s, _, _| Ok(Value::fixnum(me_arity(mo(s).me) as i64)));
         def(k, "name", 0, |_, s, _, _| Ok(mo(s).name));
         def(k, "original_name", 0, |_, s, _, _| Ok(rme(mo(s).me).orig_name));
-        def(k, "owner", 0, |_, s, _, _| Ok(rme(mo(s).me).owner));
+        def(k, "owner", 0, |_, s, _, _| Ok(method_owner(s)));
         def(k, "parameters", 0, m_parameters);
         def(k, "inspect", 0, m_inspect);
         def(k, "to_s", 0, m_inspect);
@@ -612,7 +661,7 @@ pub fn init() {
     def(m, "===", -1, m_call);
     def(m, "to_proc", 0, m_to_proc);
     def(m, "receiver", 0, |_, s, _, _| Ok(mo(s).recv));
-    def(m, "unbind", 0, |_, s, _, _| { let o = mo(s); Ok(typed_new(vm().c.unbound_method, Kind::Method, Box::new(MethodObj { recv: rme(o.me).owner, me: o.me, name: o.name, bound: false }))) });
+    def(m, "unbind", 0, |_, s, _, _| { let o = mo(s); Ok(inline_new(vm().c.unbound_method, Kind::Method, MethodObj { recv: rme(o.me).owner, me: o.me, name: o.name, bound: false })) });
     def(m, "curry", -1, |th, s, a, b| { let p = m_to_proc(th, s, &[], b)?; p_curry(th, p, a, b) });
     def(m, ">>", 1, |th, s, a, b| { let p = m_to_proc(th, s, &[], b)?; p_compose(th, p, a, true) });
     def(m, "<<", 1, |th, s, a, b| { let p = m_to_proc(th, s, &[], b)?; p_compose(th, p, a, false) });
@@ -620,7 +669,7 @@ pub fn init() {
         let o = mo(s);
         let _ = th;
         Ok(match find_method_after(class_of(o.recv), rme(o.me).owner, o.name) {
-            Some(me) => typed_new(vm().c.method, Kind::Method, Box::new(MethodObj { recv: o.recv, me, name: o.name, bound: true })),
+            Some(me) => inline_new(vm().c.method, Kind::Method, MethodObj { recv: o.recv, me, name: o.name, bound: true }),
             None => Value::NIL,
         })
     });
@@ -629,7 +678,7 @@ pub fn init() {
         let o = mo(s);
         let start = if is_class_or_module(o.recv) { o.recv } else { rme(o.me).owner };
         Ok(match find_method_after(start, rme(o.me).owner, o.name) {
-            Some(me) => typed_new(vm().c.unbound_method, Kind::Method, Box::new(MethodObj { recv: start, me, name: o.name, bound: false })),
+            Some(me) => inline_new(vm().c.unbound_method, Kind::Method, MethodObj { recv: start, me, name: o.name, bound: false }),
             None => Value::NIL,
         })
     });
@@ -639,7 +688,7 @@ pub fn init() {
         if !cdata(owner).is_module && !is_a(a[0], owner) {
             return Err(th.type_error(format!("bind argument must be an instance of {}", class_name(owner))));
         }
-        Ok(typed_new(vm().c.method, Kind::Method, Box::new(MethodObj { recv: a[0], me: o.me, name: o.name, bound: true })))
+        Ok(inline_new(vm().c.method, Kind::Method, MethodObj { recv: a[0], me: o.me, name: o.name, bound: true }))
     });
     def(u, "bind_call", -1, |th, s, a, b| {
         let kw = th.take_kw();
@@ -690,7 +739,7 @@ pub fn init() {
             Ok(v)
         }),
         ("to_sym", 0, |_, s, _, _| Ok(s)),
-        ("to_proc", 0, |_, s, _, _| Ok(sym_to_proc(s))),
+        ("to_proc", 0, |_, s, _, _| Ok(sym_to_proc_cached(s))),
         ("inspect", 0, |_, s, _, _| Ok(str_from(sym_inspect(s)))),
         ("length", 0, |_, s, _, _| Ok(usz(String::from_utf8_lossy(sym_bytes(s)).chars().count()))),
         ("size", 0, |_, s, _, _| Ok(usz(String::from_utf8_lossy(sym_bytes(s)).chars().count()))),

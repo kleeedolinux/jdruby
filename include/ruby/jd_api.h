@@ -639,6 +639,7 @@ struct timespec rb_time_timespec_interval(VALUE);
 VALUE rb_time_utc_offset(VALUE);
 void rb_thread_wait_for(struct timeval);
 VALUE rb_jd_struct_define(const char *, VALUE, VALUE);
+VALUE rb_jd_data_define(VALUE super, VALUE members);
 VALUE rb_struct_new_from(VALUE, int, const VALUE *);
 VALUE rb_struct_alloc(VALUE, VALUE);
 VALUE rb_struct_aref(VALUE, VALUE);

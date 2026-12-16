@@ -189,6 +189,11 @@ pub fn parse_with<'a>(source: &'a [u8], file: &str, o: &ParseOpts) -> Result<Par
         let _ = (pos, kw, blk);
         scopes.push(prism::Scope::default());
         options = options.scopes(scopes);
+    } else if o.partial {
+        // an eval always has a scope in CRuby (even on TOPLEVEL_BINDING): Prism then
+        // parses it as eval code, whose last statement is its value and not "void"
+        // (ERB#result without a binding warned "possibly useless use of a variable")
+        options = options.scopes(vec![prism::Scope::default()]);
     }
     let opts = Box::new(options.build());
     // SAFETY: `opts` is boxed (stable address) and outlives `result`, which is

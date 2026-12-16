@@ -11,6 +11,8 @@ fn direct_fn(me: Value) -> JdFn {
     match m.kind {
         MeKind::AttrReader => attr_reader_tramp,
         MeKind::AttrWriter => attr_writer_tramp,
+        // cpx: a leaf builtin's own trampoline (see `leaf_init`)
+        MeKind::Builtin if builtin_fast_on() && m.ic[0] != 0 => unsafe { std::mem::transmute::<usize, JdFn>(m.ic[0] as usize) },
         MeKind::Builtin if builtin_fast_on() => builtin_fast_tramp,
         MeKind::Compiled => {
             // lazy code install (yj3): a promoted function's entries still
@@ -82,7 +84,12 @@ pub unsafe extern "C" fn builtin_fast_tramp(th: *mut ThreadHead, self_: Value, a
         || !stack_ok(t)
         || trace_on(trace_ev::C_CALL | trace_ev::C_RETURN)
     {
+        crate::cpx::bump(crate::cpx::C::builtin_fast_fallback);
         return builtin_tramp(th, self_, argc, argv, blk, data);
+    }
+    crate::cpx::bump(crate::cpx::C::builtin_fast);
+    if crate::cpx::stats_on() {
+        crate::cpx::bcall(data);
     }
     let args = if argc == 0 { &[][..] } else { std::slice::from_raw_parts(argv, argc) };
     let mut fr = Frame {
@@ -101,6 +108,112 @@ pub unsafe extern "C" fn builtin_fast_tramp(th: *mut ThreadHead, self_: Value, a
     let r = in_rust(t, |t| rfn(t, self_, args, blk));
     t.head.frame = fr.prev;
     unr(r)
+}
+
+// ---- leaf builtins (cpx, docs/adr/0008) -----------------------------------------
+// ~15k of the ~41k builtin calls of a Rails request go to a handful of builtins
+// that read their receiver and return (Module#===, is_a?, class, block_given?,
+// String#to_s/empty?, Symbol#===, ...). Their call caches publish one of the
+// trampolines below instead of builtin_fast_tramp: no builtin frame, no rooting
+// switch, no stack / stack-proc checks: the Rust function is called directly.
+// A builtin may be listed in `leaf_init` only if, for the arguments its trampoline
+// lets through, it (1) never raises and never calls Ruby (a backtrace would lack
+// its frame), (2) does not look at the frame chain, (3) ignores its block, and
+// (4) allocates at most its result (rooting stays in compiled mode).
+// `JDRUBY_LEAF=0` turns the registration off.
+#[inline(always)]
+fn leaf_ok(t: &Thread, argc: usize, n: usize) -> bool {
+    !t.kw && argc == n && !trace_on(trace_ev::C_CALL | trace_ev::C_RETURN)
+}
+unsafe extern "C" fn leaf0_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
+    let t = Thread::from_head(th);
+    if !leaf_ok(t, argc, 0) {
+        return builtin_fast_tramp(th, self_, argc, argv, blk, data);
+    }
+    crate::cpx::bump(crate::cpx::C::builtin_leaf);
+    unr((rme(data).rfn.unwrap_unchecked())(t, self_, &[], Value::NIL))
+}
+unsafe extern "C" fn leaf1_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
+    let t = Thread::from_head(th);
+    if !leaf_ok(t, argc, 1) {
+        return builtin_fast_tramp(th, self_, argc, argv, blk, data);
+    }
+    crate::cpx::bump(crate::cpx::C::builtin_leaf);
+    unr((rme(data).rfn.unwrap_unchecked())(t, self_, std::slice::from_raw_parts(argv, 1), Value::NIL))
+}
+/// One argument that must be a class or module (is_a?, kind_of?, instance_of?
+/// raise TypeError otherwise: that goes through the framed path).
+unsafe extern "C" fn leaf1_mod_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
+    let t = Thread::from_head(th);
+    if !leaf_ok(t, argc, 1) || !is_class_or_module(*argv) {
+        return builtin_fast_tramp(th, self_, argc, argv, blk, data);
+    }
+    crate::cpx::bump(crate::cpx::C::builtin_leaf);
+    unr((rme(data).rfn.unwrap_unchecked())(t, self_, std::slice::from_raw_parts(argv, 1), Value::NIL))
+}
+/// Fixnum receiver and argument (Integer#=== with anything else may coerce).
+unsafe extern "C" fn leaf1_fix_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
+    let t = Thread::from_head(th);
+    if !leaf_ok(t, argc, 1) || !self_.is_fixnum() || !(*argv).is_fixnum() {
+        return builtin_fast_tramp(th, self_, argc, argv, blk, data);
+    }
+    crate::cpx::bump(crate::cpx::C::builtin_leaf);
+    unr((rme(data).rfn.unwrap_unchecked())(t, self_, std::slice::from_raw_parts(argv, 1), Value::NIL))
+}
+/// Kernel#block_given?: without a builtin frame the caller's frame is the top one.
+unsafe extern "C" fn leaf_block_given_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
+    let t = Thread::from_head(th);
+    if !leaf_ok(t, argc, 0) {
+        return builtin_fast_tramp(th, self_, argc, argv, blk, data);
+    }
+    crate::cpx::bump(crate::cpx::C::builtin_leaf);
+    if frame_block(t.head.frame).truthy() { Value::TRUE } else { Value::FALSE }
+}
+/// Marks the leaf builtins (end of core boot: later definitions of the same
+/// names, by Ruby code or extensions, are new method entries without the mark).
+/// The trampoline lives in `RMe::ic[0]`, which only attribute entries use otherwise.
+pub fn leaf_init() {
+    if std::env::var("JDRUBY_LEAF").as_deref() == Ok("0") {
+        return;
+    }
+    let c = &vm().c;
+    let set = |cls: Value, name: &str, arity: i32, f: JdFn| {
+        if !cls.is_heap() {
+            return;
+        }
+        if let Some(&me) = cdata(cls).mtable.get(&intern(name).0) {
+            let m = rme(me);
+            if m.kind == MeKind::Builtin && m.arity == arity && m.rfn.is_some() {
+                m.ic[0] = f as usize as u64;
+            }
+        }
+    };
+    set(c.module, "===", 1, leaf1_tramp);
+    set(c.basic_object, "equal?", 1, leaf1_tramp);
+    set(c.basic_object, "!", 0, leaf0_tramp);
+    for n in ["class", "nil?", "frozen?"] {
+        set(c.kernel, n, 0, leaf0_tramp);
+    }
+    for n in ["is_a?", "kind_of?", "instance_of?"] {
+        set(c.kernel, n, 1, leaf1_mod_tramp);
+    }
+    set(c.kernel, "block_given?", 0, leaf_block_given_tramp);
+    set(c.nil, "nil?", 0, leaf0_tramp);
+    for n in ["to_s", "to_str", "empty?", "length", "size", "bytesize"] {
+        set(c.string, n, 0, leaf0_tramp);
+    }
+    set(c.symbol, "===", 1, leaf1_tramp);
+    set(c.symbol, "to_sym", 0, leaf0_tramp);
+    set(c.integer, "===", 1, leaf1_fix_tramp);
+    set(c.integer, "to_i", 0, leaf0_tramp);
+    for cls in [c.array, c.hash] {
+        for n in ["empty?", "length", "size"] {
+            set(cls, n, 0, leaf0_tramp);
+        }
+    }
+    if let Some(sc) = singleton_class_of(c.thread) {
+        set(sc, "current", 0, leaf0_tramp);
+    }
 }
 
 #[inline(always)]
@@ -240,11 +353,73 @@ fn invoke_builtin_traced(th: &mut Thread, fr: *mut Frame, recv: Value, args: &[V
     r
 }
 
+/// cpx `JDRUBY_CPX_STATS`: what `invoke` is asked to call.
+#[cold]
+#[inline(never)]
+fn cpx_invoke_stats(m: &RMe, args: &[Value], kw: bool) {
+    use crate::cpx::{bump, C};
+    bump(match m.kind {
+        MeKind::Compiled => C::invoke_compiled,
+        MeKind::Builtin => C::invoke_builtin,
+        MeKind::AttrReader | MeKind::AttrWriter => C::invoke_attr,
+        _ => C::invoke_bmethod,
+    });
+    if !kw {
+        return;
+    }
+    bump(C::invoke_kw);
+    bump(match m.kind {
+        MeKind::Compiled if !m.meta.is_null() => {
+            let ps = unsafe { &(*m.meta).params };
+            if ps.kwrest_slot >= 0 {
+                C::kw_callee_compiled_rest
+            } else if ps.kw_count > 0 {
+                C::kw_callee_compiled_named
+            } else {
+                C::kw_callee_compiled_nokw
+            }
+        }
+        MeKind::Builtin => C::kw_callee_builtin,
+        _ => C::kw_callee_other,
+    });
+    if let Some(&h) = args.last() {
+        if is_hash(h) {
+            bump(match hash_len(h) {
+                0 | 1 => C::kw_hash_len_1,
+                2 => C::kw_hash_len_2,
+                3 => C::kw_hash_len_3,
+                _ => C::kw_hash_len_more,
+            });
+        }
+    }
+}
+
+fn invoke_install() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("JDRUBY_INVOKE_INSTALL").as_deref() != Ok("0"))
+}
+
 /// Calls method entry `me` on `recv`.
+/// al1: may `me` receive flat keywords (args.rs kwflat_names)?
+fn kwflat_callee(me: Value) -> bool {
+    let m = rme(me);
+    if !matches!(m.kind, MeKind::Compiled) || m.meta.is_null() {
+        return false;
+    }
+    let ps = unsafe { &(*m.meta).params };
+    (ps.kw_count > 0 || ps.kwrest_slot >= 0) && ps.flags & PARAM_NO_KWARGS == 0
+}
 pub fn invoke(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Value, kw: bool) -> R {
     // cg27: r2k_mark is a no-op without keywords; test kw here so the common
     // call does not pay the out-of-line call (1.1% of Rails CPU)
     if kw {
+        // al1: flat keywords reach only a compiled callee with keyword
+        // params (its prologue always runs bind_args); others get the Hash
+        if crate::args::is_kwflat(args) && !kwflat_callee(me) {
+            let _g = root_scope();
+            let (v, k) = crate::args::kwflat_to_args(th, args)?;
+            return invoke(th, recv, me, &v, blk, k);
+        }
         if let Some(v) = r2k_mark(args, kw, me) {
             let _g = root_scope();
             root_all(&v);
@@ -262,10 +437,18 @@ pub fn invoke(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Valu
     };
     let recv = recv_escape(recv, me);
     let m = rme(me);
+    if crate::cpx::stats_on() {
+        cpx_invoke_stats(m, args, kw);
+    }
     match m.kind {
         MeKind::Compiled => {
             th.kw = kw;
-            let f = m.func;
+            // cpx: entries only ever reached through invoke (super, Rust
+            // callers, flagged sends) never refill a call cache, so they
+            // stayed on the interpreter trampoline after their function was
+            // promoted (tramp + enter: ~57 instructions per call): install
+            // the promoted code here as direct_fn does (JDRUBY_INVOKE_INSTALL=0: off)
+            let f = if invoke_install() { direct_fn(me) } else { m.func };
             let r = in_compiled(th, |th| unsafe { f(th.head_ptr(), recv, args.len(), args.as_ptr(), blk, me) });
             if r.is_undef() {
                 crate::exc::fix_dead_break(th);
@@ -354,8 +537,13 @@ pub fn dispatch(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: 
     if !cache.is_null() && refs.is_nil() {
         let cc = unsafe { &mut *cache };
         if cc.words[0] == cls.0 && cc.words[1] == serial {
+            crate::cpx::bump(crate::cpx::C::dispatch_hit);
             return invoke(th, recv, Value(cc.words[2]), args, blk, kw);
         }
+    }
+    if crate::cpx::stats_on() {
+        use crate::cpx::{bump, C};
+        bump(if !refs.is_nil() { C::dispatch_refined } else if cache.is_null() { C::dispatch_nocache } else { C::dispatch_miss });
     }
     if crate::class::dstats_on() {
         let fr = th.head.frame;
@@ -424,14 +612,34 @@ pub fn frame_refs(fr: *mut Frame) -> Value {
     cref_refs(cref_of(fr))
 }
 
+/// (receiver bits, name bits, vcall) of the last miss handed to a user method_missing.
+static mut MM_REASON: (u64, u64, bool) = (0, 0, false);
+/// Was the last miss of `name` on `recv` that reached a user method_missing a vcall?
+/// (consumed by BasicObject#method_missing)
+pub fn mm_reason_vcall(recv: Value, name: Value) -> bool {
+    unsafe {
+        let r = MM_REASON;
+        MM_REASON = (0, 0, false);
+        r.0 == recv.0 && r.1 == name.0 && r.2
+    }
+}
 pub fn method_missing(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: Value, flags: u64, visi: Option<Visi>) -> R {
     let mm = find_method(class_of(recv), sym::METHOD_MISSING);
     match mm {
         Some(m) if rme(m).owner != vm().c.basic_object => {
+            // CRuby ec->method_missing_reason: BasicObject#method_missing reached through
+            // `super` from this user method_missing still knows the call was a vcall
+            // (NameError "undefined local variable or method"; rspec-core ExampleGroup)
+            unsafe { MM_REASON = (recv.0, name.0, flags & CALL_VCALL != 0) };
             let mut a = Vec::with_capacity(args.len() + 1);
             a.push(name);
             a.extend_from_slice(args);
             invoke(th, recv, m, &a, blk, flags & CALL_KWARGS != 0)
+        }
+        _ if flags & CALL_KWARGS != 0 && crate::args::is_kwflat(args) => {
+            let _g = root_scope();
+            let (v, _) = crate::args::kwflat_to_args(th, args)?;
+            Err(raise_no_method_args(th, recv, name, flags & CALL_VCALL != 0, visi, &v))
         }
         _ => Err(raise_no_method_args(th, recv, name, flags & CALL_VCALL != 0, visi, args)),
     }
@@ -439,6 +647,16 @@ pub fn method_missing(th: &mut Thread, recv: Value, name: Value, args: &[Value],
 
 /// Expands `CALL_SPLAT` and `CALL_BLOCK_PASS`, then dispatches.
 pub fn send_flags(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: Value, flags: u64, cache: *mut CallCache) -> R {
+    if flags & CALL_BLOCK_PASS != 0 && crate::cpx::stats_on() {
+        use crate::cpx::{bump, C};
+        bump(if blk.is_nil() { C::bp_nil } else if is_proc(blk) { C::bp_proc } else if blk.is_static_sym() { C::bp_symbol } else { C::bp_other });
+    }
+    if flags & CALL_SPLAT != 0 && args.len() == 1 && !is_array(args[0]) {
+        // al1: `f(*x)` passes x itself (lower.rs args): convert like Inst::Splat
+        let _g = root_scope();
+        let a0 = root(crate::entry::splat(th, args[0])?);
+        return send_flags(th, recv, name, &[a0], blk, flags, cache);
+    }
     let blk = if flags & CALL_BLOCK_PASS != 0 { to_block(th, blk)? } else { blk };
     if flags & CALL_SPLAT != 0 && !args.is_empty() && is_array(args[0]) {
         let mut v: Vec<Value> = ary_ref(args[0]).clone();
@@ -446,10 +664,20 @@ pub fn send_flags(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk
         // the elements live only in `v` if the callee mutates the array
         let _g = root_scope();
         root_all(&v);
+        let f0 = flags;
         let flags = r2k_splat(&mut v, flags);
-        root_all(&v);
+        if flags != f0 {
+            root_all(&v);
+        }
         let flags = fix_kw_flag(&v, flags);
         let (a, flags) = strip_empty_kw(&v, flags);
+        // al1: v == args[0]'s elements unchanged: a rest param may share args[0]
+        if args.len() == 1 && flags == f0 && crate::args::splat_rest_on() {
+            crate::args::SPLAT_HINT.with(|c| c.set((a.as_ptr(), a.len(), args[0])));
+            let r = dispatch(th, recv, name, a, blk, flags & !(CALL_SPLAT | CALL_BLOCK_PASS), cache);
+            crate::args::SPLAT_HINT.with(|c| c.set((std::ptr::null(), 0, Value::NIL)));
+            return r;
+        }
         return dispatch(th, recv, name, a, blk, flags & !(CALL_SPLAT | CALL_BLOCK_PASS), cache);
     }
     let flags = fix_kw_flag(args, flags);
@@ -460,7 +688,7 @@ pub fn send_flags(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk
 fn fix_kw_flag(args: &[Value], flags: u64) -> u64 {
     if flags & CALL_KWARGS != 0 {
         match args.last() {
-            Some(&h) if is_hash(h) => flags,
+            Some(&h) if is_hash(h) || crate::args::is_kwflat(args) => flags,
             _ => flags & !CALL_KWARGS,
         }
     } else {
@@ -472,6 +700,13 @@ fn strip_empty_kw(args: &[Value], flags: u64) -> (&[Value], u64) {
         if let Some(&h) = args.last() {
             if is_hash(h) && hash_len(h) == 0 {
                 return (&args[..args.len() - 1], flags & !CALL_KWARGS);
+            }
+            // al1: a borrowed empty/nil `**h` (args.rs is_kwflat) passes nothing
+            if args.len() >= 2 && h.is_static_sym() && crate::args::kwflat_names(h).is_some_and(|n| n.is_empty()) {
+                let b = args[args.len() - 2];
+                if b.is_nil() || is_hash(b) && hash_len(b) == 0 {
+                    return (&args[..args.len() - 2], flags & !CALL_KWARGS);
+                }
             }
         }
     }
@@ -869,6 +1104,7 @@ pub fn make_proc(fr: *mut Frame, code: JdFn, meta: *const FuncMeta, env: Value, 
     }
     let v = proc_alloc();
     fill_proc(v, fr, code, meta, env, lambda);
+    crate::cpx::bump(crate::cpx::C::heap_proc_made);
     if stack_proc_state() == 2 {
         if STACK_STATS.load(std::sync::atomic::Ordering::Relaxed) {
             HEAP_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1230,7 +1466,76 @@ fn recv_ok(me: Value) -> bool {
 /// Builds a stack proc in `slot` (a local of the caller) for a block literal.
 /// # Safety
 /// `slot` must stay valid and unmoved until `stack_proc_exit(v)`.
+#[inline]
 pub unsafe fn stack_proc_make(slot: *mut RProc, fr: *mut Frame, code: JdFn, meta: *const FuncMeta, env: Value) -> Value {
+    // cpx2: a frame block handler written field by field (every RProc field
+    // is stored once: no memset, no generic fill_proc, no cref walk when the
+    // creator's method entry / parent block carries the cref). ~6.7k per
+    // Rails request, was ~230 instructions each (docs/adr/0008).
+    // JDRUBY_STACK_PROC_LEAN=0, CHECK and STATS modes take the old path.
+    if fr.is_null() || !stack_proc_lean() || STACK_CHECK.load(std::sync::atomic::Ordering::Relaxed) || STACK_STATS.load(std::sync::atomic::Ordering::Relaxed) {
+        return stack_proc_make_slow(slot, fr, code, meta, env);
+    }
+    let f = &*fr;
+    let d = f.data;
+    let p = &mut *slot;
+    p.b.h.flags = Kind::Proc as u64 | FL_STACK;
+    p.b.h.class = vm().c.proc_;
+    p.env = env;
+    p.self_ = f.self_;
+    p.code = Some(code);
+    p.meta = meta;
+    p.creator = fr;
+    p.lambda = false;
+    p.from_method = false;
+    p.native = None;
+    p.extra = Value::NIL;
+    p.arity = -1;
+    p.creator_data = d;
+    p.creator_env = f.env;
+    if is_block_frame(f) {
+        let parent = rproc(d);
+        p.cref = if parent.cref.truthy() { parent.cref } else { cref_of(fr) };
+        p.outer_blk = parent.outer_blk;
+        p.home_me = parent.home_me;
+        p.home_meta = parent.home_meta;
+        p.depth = parent.depth + 1;
+        if parent.lambda {
+            p.home = fr;
+            p.home_lambda = d;
+        } else {
+            p.home = parent.home;
+            p.home_lambda = parent.home_lambda;
+        }
+    } else {
+        let is_me = is_internal(d, INT_ME);
+        p.cref = if is_me && rme(d).cref.truthy() { rme(d).cref } else { cref_of(fr) };
+        p.outer_blk = f.blk;
+        p.home = if is_me { fr } else { crate::binding::svar_home_of(fr) };
+        p.home_me = if is_me { d } else { Value::NIL };
+        p.home_lambda = Value::NIL;
+        p.home_meta = f.meta;
+        p.depth = 1;
+    }
+    // (blocks are made on the one running VM thread: a plain add, no lock prefix)
+    STACK_MADE.store(STACK_MADE.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1), std::sync::atomic::Ordering::Relaxed);
+    Value::from_ptr(slot as *mut Header)
+}
+/// cpx2 `JDRUBY_STACK_PROC_LEAN=0`: the old generic fill (memset + fill_proc).
+fn stack_proc_lean() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static V: AtomicU8 = AtomicU8::new(0);
+    match V.load(Relaxed) {
+        0 => {
+            let on = std::env::var("JDRUBY_STACK_PROC_LEAN").map_or(true, |v| v != "0");
+            V.store(1 + on as u8, Relaxed);
+            on
+        }
+        v => v == 2,
+    }
+}
+#[cold]
+unsafe fn stack_proc_make_slow(slot: *mut RProc, fr: *mut Frame, code: JdFn, meta: *const FuncMeta, env: Value) -> Value {
     std::ptr::write_bytes(slot as *mut u8, 0, std::mem::size_of::<RProc>());
     let h = slot as *mut Header;
     (*h).flags = Kind::Proc as u64 | FL_STACK;
@@ -1625,9 +1930,11 @@ pub fn call_proc_full(th: &mut Thread, p: Value, self_: Value, args: &[Value], b
         blk
     };
     if let Some(nf) = pr.native {
+        crate::cpx::bump(crate::cpx::C::call_proc_native);
         th.kw = kw;
         return in_rust(th, |th| nf(th, p, args, blk));
     }
+    crate::cpx::bump(crate::cpx::C::call_proc);
     let code = pr.code.unwrap();
     th.kw = kw;
     let r = in_compiled(th, |th| unsafe { code(th.head_ptr(), self_, args.len(), args.as_ptr(), blk, p) });
@@ -1724,8 +2031,10 @@ fn super_cached(cls: Value, me: Value, owner: Value, name: Value) -> Option<Valu
     // Ruby code runs on one OS thread at a time (scheduler), the GC only bumps the epoch
     let e = unsafe { &mut (*SUPER_CACHE.0.get())[i] };
     if e[0] == cls.0 && e[1] == me.0 && e[2] == ser && e[3] == ep {
+        crate::cpx::bump(crate::cpx::C::super_cache_hit);
         return Some(Value(e[4]));
     }
+    crate::cpx::bump(crate::cpx::C::super_cache_miss);
     let r = find_method_after(cls, owner, name);
     if let Some(m) = r {
         *e = [cls.0, me.0, ser, ep, m.0];
@@ -1755,6 +2064,106 @@ fn super_refined_after(cls: Value, owner: Value, name: Value, refs: Value) -> Op
     }
     None
 }
+fn super_fast_on() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("JDRUBY_SUPER_FAST").as_deref() != Ok("0"))
+}
+/// cpx: `super` without splat, keywords or `&blk`, while no refinement exists
+/// in the process: the cached next method is invoked with the caller's own
+/// argument slice (no root list push, no flag fixing). `None` = take
+/// [`super_call`] (not in a method, refinements, cache miss, method_missing).
+/// Only for callers whose `args` live in a scanned frame (compiled code).
+/// Kill switch `JDRUBY_SUPER_FAST=0`. ~5.5k supers per Rails request.
+#[inline]
+pub fn super_fast(th: &mut Thread, fr: *mut Frame, args: &[Value], blk: Value) -> Option<R> {
+    if refinements_on() || !super_fast_on() || !super_cache_on() {
+        return None;
+    }
+    let me = frame_me(fr);
+    if !is_internal(me, INT_ME) {
+        return None;
+    }
+    let self_ = unsafe { (*fr).self_ };
+    let cls = class_of(self_);
+    // the hit half of super_cached (a miss goes through super_call, which fills it)
+    let ep = SUPER_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let i = ((cls.0 >> 3) ^ (me.0 >> 4) ^ (me.0 >> 13)) as usize & (SUPER_N - 1);
+    let e = unsafe { &(*SUPER_CACHE.0.get())[i] };
+    if !(e[0] == cls.0 && e[1] == me.0 && e[2] == vm().method_serial && e[3] == ep) {
+        return None;
+    }
+    let next = Value(e[4]);
+    crate::cpx::bump(crate::cpx::C::super_plain);
+    crate::cpx::bump(crate::cpx::C::super_cache_hit);
+    let blk = if blk.is_nil() { frame_block(fr) } else { blk };
+    Some(invoke(th, self_, next, args, blk, false))
+}
+
+/// cpx2 `JDRUBY_SUPER_SITE=0`: tier-2 `super` sites ignore their site cache.
+fn super_site_on() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static V: AtomicU8 = AtomicU8::new(0);
+    match V.load(Relaxed) {
+        0 => {
+            let on = std::env::var("JDRUBY_SUPER_SITE").map_or(true, |v| v != "0");
+            V.store(1 + on as u8, Relaxed);
+            on
+        }
+        v => v == 2,
+    }
+}
+/// cpx2: plain `super` from tier-2 code with a per-site cache
+/// `[class of self, method serial + (super epoch << 32), current method
+/// entry, next method entry]` (the epoch changes at every collection, as
+/// for the global super cache: a freed class's address may be reused).
+/// A hit on a compiled next method calls its code directly: no hash probe,
+/// no `invoke` (docs/adr/0008: 393 -> ~60 instructions per super). The
+/// caller runs compiled code (rooting off), its `args` live in a scanned
+/// frame. `None` = take [`super_fast`] / [`super_call`].
+#[inline]
+pub fn super_site(th: &mut Thread, fr: *mut Frame, args: &[Value], blk: Value, cache: *mut CallCache) -> Option<R> {
+    if cache.is_null() || refinements_on() || !super_site_on() {
+        return None;
+    }
+    let f = unsafe { &*fr };
+    let me = if is_block_frame(f) {
+        rproc(f.data).home_me
+    } else {
+        f.data
+    };
+    let self_ = f.self_;
+    let cls = class_of(self_);
+    let key = vm().method_serial.wrapping_add(SUPER_EPOCH.load(std::sync::atomic::Ordering::Relaxed) << 32);
+    let cc = unsafe { &mut *cache };
+    if !(cc.words[0] == cls.0 && cc.words[1] == key && cc.words[2] == me.0) {
+        // fill from the global super cache (a miss there goes through
+        // super_call, which fills it; the site fills on the next call)
+        if !super_fast_on() || !super_cache_on() || !is_internal(me, INT_ME) {
+            return None;
+        }
+        let ep = SUPER_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+        let i = ((cls.0 >> 3) ^ (me.0 >> 4) ^ (me.0 >> 13)) as usize & (SUPER_N - 1);
+        let e = unsafe { &(*SUPER_CACHE.0.get())[i] };
+        if !(e[0] == cls.0 && e[1] == me.0 && e[2] == vm().method_serial && e[3] == ep) {
+            return None;
+        }
+        cc.words = [cls.0, key, me.0, e[4]];
+    }
+    let next = Value(cc.words[3]);
+    let blk = if blk.is_nil() { if is_block_frame(f) { rproc(f.data).outer_blk } else { f.blk } } else { blk };
+    let m = rme(next);
+    if m.kind != MeKind::Compiled || is_stack_proc(self_) || (is_stack_proc(blk) && !blk_ok(next)) || !stack_ok(th) {
+        return Some(invoke(th, self_, next, args, blk, false));
+    }
+    th.kw = false;
+    let code = direct_fn(next);
+    let r = unsafe { code(th.head_ptr(), self_, args.len(), args.as_ptr(), blk, next) };
+    if r.is_undef() {
+        crate::exc::fix_dead_break(th);
+    }
+    Some(chk(r))
+}
+
 pub fn super_call(th: &mut Thread, fr: *mut Frame, args: &[Value], blk: Value, flags: u64) -> R {
     let me = frame_me(fr);
     if !is_internal(me, INT_ME) {
@@ -1766,6 +2175,7 @@ pub fn super_call(th: &mut Thread, fr: *mut Frame, args: &[Value], blk: Value, f
     let blk = if blk.is_nil() && flags & CALL_BLOCK_PASS == 0 { frame_block(fr) } else { blk };
     let blk = if flags & CALL_BLOCK_PASS != 0 { to_block(th, blk)? } else { blk };
     let owner = rme(me).owner;
+    crate::cpx::bump(if flags & (CALL_SPLAT | CALL_BLOCK_PASS | CALL_KWARGS) == 0 { crate::cpx::C::super_plain } else { crate::cpx::C::super_flagged });
     // yj2: the splat case owns a Vec; plain args are borrowed (no copy per super)
     let spl: Vec<Value>;
     let (args_v, flags): (&[Value], u64) = if flags & CALL_SPLAT != 0 && !args.is_empty() && is_array(args[0]) {
@@ -1826,6 +2236,7 @@ pub fn yield_frame(th: &mut Thread, fr: *mut Frame, args: &[Value], flags: u64) 
     if blk.is_nil() {
         return Err(th.raise(vm().c.local_jump_error, "no block given (yield)"));
     }
+    crate::cpx::bump(if flags & (CALL_SPLAT | CALL_KWARGS) == 0 { crate::cpx::C::yield_plain } else { crate::cpx::C::yield_flagged });
     if flags & CALL_SPLAT != 0 && !args.is_empty() && is_array(args[0]) {
         let mut v = ary(args[0]).clone();
         v.extend_from_slice(&args[1..]);

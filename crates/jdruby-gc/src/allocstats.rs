@@ -53,6 +53,13 @@ struct St {
 }
 static ST: Mutex<Option<St>> = Mutex::new(None);
 
+fn kind_filter() -> Option<u8> {
+    static F: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let n = std::env::var("JDRUBY_ALLOC_STATS_KIND").ok()?;
+        (0..48usize).find(|&i| kind_name(i) == n).map(|i| i as u8)
+    })
+}
 /// Record one allocation at `p` (header written: kind bits readable).
 #[cold]
 pub(crate) unsafe fn record(p: *mut jdruby_abi::Header, size: usize) {
@@ -62,6 +69,17 @@ pub(crate) unsafe fn record(p: *mut jdruby_abi::Header, size: usize) {
     let kind = if kind == 23 { 32 + (((*p).flags >> 32) & 15) as u8 } else { kind };
     let mut g = ST.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(|| St { kinds: vec![Cnt::default(); 48], ..St::default() });
+    // yj8: JDRUBY_ALLOC_STATS_KIND=<kind name> (e.g. Array, Int/HBUF): the
+    // site tables count only that kind (the kind table counts everything)
+    if let Some(f) = kind_filter() {
+        if f != kind {
+            let k = &mut s.kinds[kind as usize];
+            k.n += 1;
+            k.bytes += size as u64;
+            s.recorded += 1;
+            return;
+        }
+    }
     let ix = match s.site_ix.get(&key) {
         Some(&i) => i,
         None => {

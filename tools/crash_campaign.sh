@@ -51,9 +51,20 @@ CMD="$(cmd_for)" || exit 2
 one() {
   local i="$1" W="$OUT/w$1"
   rm -rf "$W"; mkdir -p "$W"
-  # ports: a block of 100 per campaign process (concurrent campaigns differ)
-  ( export W RUN="$i" PORT=$((PBASE + i % 100)); cd "$W" && timeout -s KILL "$TMO" bash -c "$CMD" ) >"$W.log" 2>&1 </dev/null
+  # ports: a free port, locked box-wide (mkdir is atomic) so concurrent campaigns and
+  # other users' servers never share one: a shared port made old app_flow runs fail
+  # with EADDRINUSE or got /posts answered by a foreign app ("no jd css link").
+  local p lk="" k
+  for k in $(seq 0 400); do
+    p=$((PBASE + (i * 7 + k) % 4000))
+    if mkdir "/tmp/jd_portlock_$p" 2>/dev/null; then
+      if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then rmdir "/tmp/jd_portlock_$p"; continue; fi
+      lk="/tmp/jd_portlock_$p"; break
+    fi
+  done
+  ( export W RUN="$i" PORT="$p"; cd "$W" && timeout -s KILL "$TMO" bash -c "$CMD" ) >"$W.log" 2>&1 </dev/null
   local rc=$?
+  [ -n "$lk" ] && rmdir "$lk" 2>/dev/null
   local sig=""
   grep -qE 'SIGSEGV|SIGBUS|SIGABRT|fatal signal|panicked at|JDGC:|Segmentation|core dumped' "$W.log" && sig=1
   if [ $rc -ge 124 ] || [ -n "$sig" ] || { [ $rc -ne 0 ] && [ "$SC" != conform_stress ]; }; then
@@ -68,9 +79,25 @@ one() {
   fi
   rm -rf "$W" "$W.log"
 }
-PBASE=$((20000 + ($$ % 400) * 100))
+PBASE=$((20000 + ($$ % 10) * 4000))
 export -f one; export OUT CMD SC TMO PBASE
 seq "$N" | xargs -P "$P" -I{} bash -c 'one {}'
 bad=$(ls "$OUT"/fail*.log 2>/dev/null | wc -l)
 crashes=$(ls "$OUT"/crash* 2>/dev/null | wc -l)
 echo "$SC: $bad bad of $N, $crashes crashes (load $(cut -d' ' -f1-3 /proc/loadavg))"
+# per-cause summary: first failing step + its first error line (logs stay in $OUT/fail*.log, keep*/)
+if [ "$bad" -gt 0 ]; then
+  for f in "$OUT"/fail*.log; do
+    i="${f##*/fail}"; i="${i%.log}"
+    if [ -f "$OUT/crash$i" ]; then c="crash"
+    else
+      st="$(grep -am1 '^FAIL ' "$f" | sed 's/ rc=.*//; s/^FAIL //')"
+      er="$(grep -aA8 -m1 '^FAIL ' "$f" | grep -aoE 'no jd css link|posts [0-9]{3}|css [0-9]{3}|bad [1-9][0-9]*|Timeout::Error|ECONNREFUSED|ECONNRESET|EOFError|[A-Z][A-Za-z:]*Error' | head -1)"
+      sl="$OUT/keep$i/logs/server.log"
+      if grep -aq EADDRINUSE "$sl" 2>/dev/null; then er="$er (server: port in use)"
+      elif [ -f "$sl" ] && [ ! -s "$sl" ] && [ -n "$er" ]; then er="$er (server: no output yet, foreign answer?)"; fi
+      c="${st:-no FAIL step}: ${er:-?}"
+    fi
+    echo "$c|$i"
+  done | sort | awk -F'|' '{n[$1]++; r[$1]=r[$1]" "$2} END {for (k in n) printf "  cause %-60s %3d  runs:%s\n", k, n[k], r[k]}'
+fi

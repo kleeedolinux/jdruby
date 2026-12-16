@@ -13,10 +13,13 @@ class TracePoint
   @active = []
 
   FILE = __FILE__
+  # captured once: user code may stub or remove Thread.current while a TracePoint is on
+  # (rspec-support's specs do; CRuby's TracePoint is C and never calls Ruby methods)
+  THREAD_CURRENT = Thread.method(:current)
   DISPATCH = proc do |ev, path, line, mid, klass, slf, val, code_line|
     # events of this implementation file are not user events (CRuby's are C)
     next if path == FILE
-    th = Thread.current
+    th = THREAD_CURRENT.call
     # untargeted hooks first, each group most recently enabled first
     act = TracePoint.__active
     (act.reject(&:__targeted?) + act.select(&:__targeted?)).each do |tp|

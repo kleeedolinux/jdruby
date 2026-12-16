@@ -397,6 +397,39 @@ pub mod foreign {
             g = CV.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
+    /// Preemption flag saved by `enter` (callbacks holding the VM are serialized by STATE).
+    static PREV_PREEMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Split form of [`with_vm`] for the LLVM reverse thunks (compat7): called first thing
+    /// in the thunk; on a foreign thread it borrows the VM and registers this thread's stack
+    /// up to `top` (above the thunk's argument slots) with the GC. Returns whether
+    /// [`leave`] must give the VM back.
+    pub fn enter(top: *const u8) -> bool {
+        if !is_foreign() {
+            return false;
+        }
+        {
+            let mut g = MX.lock().unwrap_or_else(|e| e.into_inner());
+            while STATE.compare_exchange(FREE, BORROWED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                g = CV.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let th = jdruby_runtime::main_thread().head_ptr();
+        unsafe { jdruby_gc::register_thread(th, top) };
+        let prev = jdruby_runtime::PREEMPT_OFF.swap(true, Ordering::SeqCst);
+        PREV_PREEMPT.store(prev, Ordering::SeqCst);
+        true
+    }
+    pub fn leave(entered: bool) {
+        if !entered {
+            return;
+        }
+        jdruby_runtime::PREEMPT_OFF.store(PREV_PREEMPT.load(Ordering::SeqCst), Ordering::SeqCst);
+        let th = jdruby_runtime::main_thread().head_ptr();
+        unsafe { jdruby_gc::unregister_thread(th) };
+        let _g = MX.lock().unwrap_or_else(|e| e.into_inner());
+        STATE.store(FREE, Ordering::SeqCst);
+        CV.notify_all();
+    }
     /// Run `f` with the VM borrowed by this (foreign) thread.
     pub fn with_vm<T>(f: impl FnOnce() -> T) -> T {
         {
@@ -442,6 +475,14 @@ unsafe extern "C" fn h_cb_call(th: *mut ThreadHead, p: Value, argc: i64, argv: *
         }
     }
 }
+/// LLVM reverse thunk prologue: borrow the VM when called from a foreign OS thread
+/// (`top` = the end of the thunk's argument slots, the top of the GC-scanned range).
+unsafe extern "C" fn h_cb_enter(top: *const u8) -> i32 {
+    foreign::enter(top.wrapping_add(256)) as i32
+}
+unsafe extern "C" fn h_cb_leave(entered: i32) {
+    foreign::leave(entered != 0)
+}
 unsafe extern "C" fn h_cb_error(th: *mut ThreadHead) {
     save_cb_exc(Thread::from_head(th));
 }
@@ -479,6 +520,8 @@ pub struct Helpers {
     pub cur_thread: usize,
     pub cb_call: usize,
     pub cb_error: usize,
+    pub cb_enter: usize,
+    pub cb_leave: usize,
 }
 pub fn helpers() -> Helpers {
     Helpers {
@@ -506,6 +549,8 @@ pub fn helpers() -> Helpers {
         cur_thread: h_cur_thread as *const () as usize,
         cb_call: h_cb_call as *const () as usize,
         cb_error: h_cb_error as *const () as usize,
+        cb_enter: h_cb_enter as *const () as usize,
+        cb_leave: h_cb_leave as *const () as usize,
     }
 }
 

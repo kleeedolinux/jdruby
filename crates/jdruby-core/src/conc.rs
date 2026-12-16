@@ -134,6 +134,13 @@ fn t_new(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
     let _g = root_scope();
     let t = root(thread_obj(c));
     let data = root(ary_new(vec![t, b, ary_new(a.to_vec())]));
+    // a new Thread starts with a copy of the creating fiber's storage (CRuby
+    // thread_create_core: storage = rb_fiber_storage_get dup; compat7)
+    let cur = fiber_storage();
+    if hash_len(cur) > 0 {
+        let d = call_str(th, cur, "dup", &[])?;
+        set(t, "__fstore", d);
+    }
     let ctx = sched_spawn(vm().c.object, thread_body, data);
     *sched_locals(ctx) = t;
     set(t, "__ctx", ctx);
@@ -849,7 +856,16 @@ pub fn init() {
     def(tc, "thread_variable?", 1, |th, s, a, _| { let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(Value::FALSE); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(bool_v(hash_get(th, h, k)?.is_some())) });
     def(tc, "thread_variables", 0, |th, s, _, _| { let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(ary_new(vec![])); } call_str(th, h, "keys", &[]) });
     def(tc, "name", 0, |_, s, _, _| Ok(iv(s, "__name")));
-    def(tc, "name=", 1, |_, s, a, _| { set(s, "__name", a[0]); Ok(a[0]) });
+    def(tc, "name=", 1, |_, s, a, _| {
+        set(s, "__name", a[0]);
+        // the OS thread name (/proc/self/task/*/comm) while this thread runs (compat6)
+        let b: Vec<u8> = if is_string(a[0]) { str_bytes(a[0]).to_vec() } else { vec![] };
+        // (not for the main thread: CRuby leaves the process's main OS thread name alone)
+        if !ctx_of(s).is_nil() {
+            jdruby_runtime::sched::sched_set_os_name(ctx_of(s), &b);
+        }
+        Ok(a[0])
+    });
     def(tc, "report_on_exception", 0, |_, s, _, _| { let v = iv(s, "__report"); Ok(bool_v(v.is_nil() || v.truthy())) });
     def(tc, "report_on_exception=", 1, |_, s, a, _| { set(s, "__report", a[0]); Ok(a[0]) });
     def(tc, "abort_on_exception", 0, |_, s, _, _| Ok(bool_v(iv(s, "__abort").truthy())));
@@ -874,8 +890,11 @@ pub fn init() {
     def(tg, "enclosed?", 0, |_, s, _, _| Ok(bool_v(iv(s, "__enclosed").truthy())));
     def(tg, "enclose", 0, |_, s, _, _| { set(s, "__enclosed", Value::TRUE); Ok(s) });
     def(tg, "list", 0, |th, s, _, _| { let all = call(th, vm().c.thread, intern("list"), &[])?; let out = ary_new(vec![]); for t in ary_ref(all).to_vec() { let g = call(th, t, intern("group"), &[])?; if g == s { ary_push(out, t); } } Ok(out) });
-    def(tc, "backtrace", -1, |th, s, _, _| {
-        let lines = if s == current() {
+    // Thread#backtrace / #backtrace_locations(start = 0, length = nil | range) (CRuby
+    // rb_thread_backtrace_m / _locations_m; for the current thread the first entry is the
+    // call itself) (compat7: core/thread/backtrace{,_locations}_spec)
+    fn thread_bt(th: &mut Thread, s: Value, a: &[Value], locs: bool) -> R {
+        let lines: Vec<String> = if s == current() {
             jdruby_runtime::exc::backtrace(th, 0)
         } else if s == main_thread_obj() {
             vec![]
@@ -886,8 +905,21 @@ pub fn init() {
             }
             jdruby_runtime::exc::backtrace_from(jdruby_runtime::fiber::coro_saved_frame(ctx), 0)
         };
-        Ok(ary_new(lines.iter().map(|l| str_from(l)).collect()))
-    });
+        let r = if a.is_empty() { Some((0, usize::MAX)) } else { crate::kernel::caller_range(th, a, lines.len())? };
+        let Some((start, n)) = r else { return Ok(Value::NIL) };
+        if start > lines.len() {
+            return Ok(Value::NIL);
+        }
+        let _g = root_scope();
+        let out = root(ary_new(vec![]));
+        for l in lines.iter().skip(start).take(n) {
+            let v = if locs { crate::kernel::location_new(l) } else { str_from(l) };
+            ary_push(out, v);
+        }
+        Ok(out)
+    }
+    def(tc, "backtrace", -1, |th, s, a, _| thread_bt(th, s, a, false));
+    def(tc, "backtrace_locations", -1, |th, s, a, _| thread_bt(th, s, a, true));
     def(tc, "native_thread_id", 0, |_, s, _, _| Ok(fix(if s == main_thread_obj() { std::process::id() as i64 } else { 0 })));
     def(tc, "inspect", 0, |_, s, _, _| Ok(str_from(t_inspect_str(s))));
     def(tc, "to_s", 0, |_, s, _, _| Ok(str_from(t_inspect_str(s))));
@@ -1059,8 +1091,17 @@ pub fn init() {
     def(fib, "raise", -1, f_raise);
     def(fib, "kill", 0, f_kill);
     def_s(fib, "current", 0, |_, _, _, _| Ok(fiber_current()));
-    def_s(fib, "[]", 1, |th, _, a, _| { let h = fiber_storage(); Ok(hash_get(th, h, a[0])?.unwrap_or(Value::NIL)) });
-    def_s(fib, "[]=", 2, |th, _, a, _| { let h = fiber_storage(); hash_set(th, h, a[0], a[1])?; Ok(a[1]) });
+    def_s(fib, "[]", 1, |th, _, a, _| { let k = storage_key(th, a[0])?; let h = fiber_storage(); Ok(hash_get(th, h, k)?.unwrap_or(Value::NIL)) });
+    def_s(fib, "[]=", 2, |th, _, a, _| {
+        let k = storage_key(th, a[0])?;
+        let h = fiber_storage();
+        if a[1].is_nil() {
+            call_str(th, h, "delete", &[k])?;
+        } else {
+            hash_set(th, h, k, a[1])?;
+        }
+        Ok(a[1])
+    });
     def_s(fib, "current_scheduler", 0, |_, _, _, _| Ok(current_scheduler()));
     def_s(fib, "scheduler", 0, |_, _, _, _| Ok(iv(current(), "__scheduler")));
     def_s(fib, "blocking?", 0, |_, _, _, _| Ok(if fiber_blocking(fiber_current()) { fix(1) } else { Value::FALSE }));
@@ -1105,7 +1146,24 @@ pub fn init() {
     def(fib, "transfer", -1, f_transfer);
     def(fib, "alive?", 0, |_, s, _, _| Ok(bool_v(s == root_fiber() || coro_alive(s))));
     def(fib, "blocking?", 0, |_, s, _, _| Ok(bool_v(fiber_blocking(s))));
-    def(fib, "storage", 0, |_, _, _, _| Ok(fiber_storage()));
+    def(fib, "storage", 0, |th, s, _, _| {
+        if s != fiber_current() {
+            return Err(th.arg_error("Fiber storage can only be accessed from the Fiber it belongs to"));
+        }
+        Ok(fiber_storage())
+    });
+    def(fib, "storage=", 1, |th, s, a, _| {
+        if s != fiber_current() {
+            return Err(th.arg_error("Fiber storage can only be accessed from the Fiber it belongs to"));
+        }
+        if crate::kernel::warning_enabled("experimental") {
+            crate::kernel::warn_at_caller(th, "Fiber#storage= is experimental and may be removed in the future!", false)?;
+        }
+        check_storage(th, a[0])?;
+        let h = if a[0].is_nil() { hash_new() } else { a[0] };
+        fiber_storage_replace(h);
+        Ok(a[0])
+    });
     // a root fiber (main thread's or a Thread's, no coroutine of its own) is "resumed"
     def(fib, "inspect", 0, |_, s, _, _| {
         let st = if s == root_fiber() || coro_payload(s).is_none() { "resumed" } else { match coro_state(s) { Some(CoroState::Created) => "created", Some(CoroState::Running) => "resumed", Some(CoroState::Suspended) => "suspended", _ => "terminated" } };
@@ -1270,7 +1328,43 @@ fn tlocals(t: Value) -> Value {
 }
 /// A new Fiber's storage: a copy of the creating fiber's (Fiber.new storage: true, the
 /// default), or the given Hash.
+/// Fiber storage keys (CRuby fiber_storage_validate_key / rb_to_symbol): a Symbol, or a
+/// String / #to_str converted to a Symbol; anything else TypeError (compat7).
+fn storage_key(th: &mut Thread, k: Value) -> R {
+    if is_symbol(k) {
+        return Ok(k);
+    }
+    if !is_string(k) && !respond_to(k, intern("to_str"), true) {
+        let i = call_str(th, k, "inspect", &[])?;
+        return Err(th.type_error(format!("{} is not a symbol nor a string", str_lossy(i))));
+    }
+    let s = expect_str(th, k)?;
+    Ok(intern(&str_lossy(s)))
+}
+/// CRuby fiber_storage_validate: nil, or an unfrozen Hash with Symbol keys.
+fn check_storage(th: &mut Thread, v: Value) -> R<()> {
+    if v.is_nil() {
+        return Ok(());
+    }
+    if !is_hash(v) {
+        return Err(th.type_error("storage must be a hash"));
+    }
+    if is_frozen(v) {
+        return Err(th.raise(vm().c.frozen_error, "storage must not be frozen"));
+    }
+    let keys = call_str(th, v, "keys", &[])?;
+    for &k in ary_ref(keys).iter() {
+        if !is_symbol(k) {
+            let cn = class_name(obj_class(k));
+            return Err(th.type_error(format!("wrong argument type {} (expected Symbol)", cn)));
+        }
+    }
+    Ok(())
+}
 pub fn fiber_inherit_storage(th: &mut Thread, f: Value, given: Option<Value>) -> R<()> {
+    if let Some(g) = given.filter(|&g| g != Value::TRUE && g != Value::FALSE) {
+        check_storage(th, g)?;
+    }
     let h = match given {
         Some(h) if is_hash(h) => h,
         Some(v) if v.is_nil() || v == Value::FALSE => return Ok(()),
@@ -1284,6 +1378,17 @@ pub fn fiber_inherit_storage(th: &mut Thread, f: Value, given: Option<Value>) ->
     };
     set(f, "__fstore", h);
     Ok(())
+}
+/// Fiber#storage=: the running fiber's storage becomes `h` (same places as fiber_storage).
+fn fiber_storage_replace(h: Value) {
+    let c = coro_current();
+    if c.is_nil() || coro_payload(c).is_none() {
+        gvar_define("$%root_fiber_storage", h, None, None);
+    } else if sched_current() == c {
+        set(current(), "__fstore", h);
+    } else {
+        set(c, "__fstore", h);
+    }
 }
 /// Fiber storage (Fiber[] / Fiber[]=): one Hash per coroutine (root: a global).
 fn fiber_storage() -> Value {

@@ -202,11 +202,13 @@ pub fn substr(v: Value, start: i64, len: i64) -> Option<Value> {
         return None;
     }
     let len = len.min(n - start);
+    // yj9: copy-on-write substring (shares the buffer of a long source)
     if ascii {
-        return Some(new_like(v, b[start as usize..(start + len) as usize].to_vec()));
+        return Some(str_sub_shared(v, start as usize, len as usize, str_enc(v)));
     }
     let offs = char_offsets_enc(b, str_enc(v));
-    Some(new_like(v, b[offs[start as usize]..offs[(start + len) as usize]].to_vec()))
+    let (from, to) = (offs[start as usize], offs[(start + len) as usize]);
+    Some(str_sub_shared(v, from, to - from, str_enc(v)))
 }
 fn byte_to_char_index(v: Value, byte: usize) -> usize {
     let b = &rstr(v).s;
@@ -248,8 +250,14 @@ fn s_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if let Some(&src) = a.first() {
         let src = expect_str(th, src)?;
         modify(th, s)?;
-        let b = rstr(src).s.clone();
-        str_replace_bytes(s, &b);
+        // al1: String.new(long) / SafeBuffer.new(long) on a fresh String
+        // shares src's buffer copy-on-write (ActionView: 4 KB per call)
+        let (n, d) = (rstr(src).s.len(), &rstr(s).s);
+        let fresh = d.is_empty() && d.is_inline() && d.capacity() >= 8;
+        if !(fresh && n > str_inline_max() && cow_on() && src != s && rstr(src).s.share_into(&mut rstr(s).s, 0, n)) {
+            let b = rstr(src).s.clone();
+            str_replace_bytes(s, &b);
+        }
         set_kbits(s, str_enc(src));
     }
     if let Some(e) = kw_get(th, kw, "encoding")? {
@@ -570,15 +578,35 @@ pub fn enc_msg_name(e: u64) -> String {
 }
 /// String interpolation ("a#{b}c"): parts joined with CRuby's encoding negotiation
 /// (installed as jdruby_runtime::STR_CONCAT_IMPL).
+fn interp_sym_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_INTERP_SYM").as_deref() != Ok("0"))
+}
+/// Symbol#to_s is still the builtin (not redefined / overridden by a module).
+fn sym_to_s_builtin() -> bool {
+    match find_method(vm().c.symbol, sym::TO_S) {
+        Some(me) => matches!(rme(me).kind, MeKind::Builtin) && rme(me).owner == vm().c.symbol,
+        None => false,
+    }
+}
 pub fn interp_concat(th: &mut Thread, parts: &[Value]) -> R {
     let mut out: Vec<u8> = Vec::new();
     let mut enc: Option<u64> = None;
+    // al1: up-front size (String parts exactly, others estimated)
+    out.reserve(parts.iter().map(|&p| if is_string(p) { rstr(p).s.len() } else { 8 }).sum());
     for &p in parts {
-        let s = to_s(th, p)?;
-        let se = str_enc(s);
+        // al1: a Symbol part reads its name in place (CRuby rb_sym2str: no
+        // String per part) while Symbol#to_s is the builtin. JDRUBY_INTERP_SYM=0: old.
+        let (sb, se): (&[u8], u64) = if p.is_static_sym() && interp_sym_on() && sym_to_s_builtin() {
+            let b = sym_bytes(p);
+            (b, if b.is_ascii() { ENC_ASCII } else { sym_enc(p).unwrap_or(ENC_UTF8) })
+        } else {
+            let s = to_s(th, p)?;
+            (&rstr(s).s[..], str_enc(s))
+        };
         let e = match enc {
             None => se,
-            Some(e) => match enc_compat_bytes(e, &out, se, &rstr(s).s) {
+            Some(e) => match enc_compat_bytes(e, &out, se, sb) {
                 Some(x) => x,
                 None => return Err(compat_error(th, e, se)),
             },
@@ -586,7 +614,7 @@ pub fn interp_concat(th: &mut Thread, parts: &[Value]) -> R {
         // rb_str_concat_literals: a US-ASCII result takes the next part's encoding
         let e = if e == ENC_ASCII && se != ENC_ASCII && enc.is_some() && enc_info(se).ascii { se } else { e };
         enc = Some(e);
-        out.extend_from_slice(&rstr(s).s);
+        out.extend_from_slice(sb);
     }
     Ok(str_from_vec(out, enc.unwrap_or(ENC_UTF8)))
 }
@@ -953,25 +981,25 @@ fn s_crypt(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(str_from_vec(out, ENC_BINARY))
 }
 fn s_byteslice(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let b = bytes(s).clone();
+    // (CRuby str_byte_substr: the length after the argument conversions)
     let (st, len) = if a.len() == 2 {
         (expect_int(th, a[0])?, expect_int(th, a[1])?)
     } else if is_range(a[0]) {
-        match range_beg_len(th, a[0], b.len())? {
+        match range_beg_len(th, a[0], bytes(s).len())? {
             Some((x, l)) => (x as i64, l as i64),
             None => return Ok(Value::NIL),
         }
     } else {
         (expect_int(th, a[0])?, 1)
     };
-    let n = b.len() as i64;
+    let n = bytes(s).len() as i64;
     let st = if st < 0 { st + n } else { st };
     let single = a.len() == 1 && !is_range(a[0]);
     if st < 0 || st > n || len < 0 || single && st == n {
         return Ok(Value::NIL);
     }
     let e = (st + len).min(n);
-    Ok(new_like(s, b[st as usize..e as usize].to_vec()))
+    Ok(str_sub_shared(s, st as usize, (e - st) as usize, str_enc(s)))
 }
 fn s_getbyte(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let i = expect_int(th, a[0])?;
@@ -1190,9 +1218,11 @@ fn s_scan(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
             Some(m) => m,
             None => break,
         };
-        last = m;
-        let regs = md_regs(m).clone();
+        let regs = md_regs(m).to_vec();
         let (ms, me) = regs[0].unwrap();
+        // a String pattern: $~ is a pattern-less MatchData ('#<MatchData: x>' like CRuby)
+        let m = if is_string(a[0]) && regs.len() == 1 { crate::regexp::md_for_str(freeze(src), ms, &bytes(a[0]).clone()) } else { m };
+        last = m;
         let item = if regs.len() == 1 {
             new_like(s, bytes(src)[ms..me].to_vec())
         } else {
@@ -1320,9 +1350,24 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
             return Err(th.arg_error("invalid byte sequence in UTF-8"));
         }
     }
-    // cg28: the subject is matched as one frozen string (shared when `s` is frozen
-    // already, as make_md does) and read through its buffer, no second copy
-    let srcv = if is_frozen(s) && md_direct_on() { s } else { freeze(new_like(s, bytes(s).clone())) };
+    // cg28: the subject is copied once into a frozen string (CRuby: $~.string is a
+    // new frozen copy even for a frozen receiver) and read through its buffer
+    // al1: a Regexp pattern searches the receiver first: no match = no copy
+    // (CRuby allocates nothing but the dup); a match reads the MatchData's
+    // frozen subject (make_md's copy-on-write share), so no second copy.
+    // A frozen receiver keeps the private copy ($~.string is a new object).
+    // JDRUBY_SUB_LAZY_SRC=0: old.
+    let mut first_m: Option<Value> = None;
+    let srcv = match &pat {
+        Pat::Re(re) if sub_lazy_src() && !is_frozen(s) => match re_search(th, *re, s, 0, true)? {
+            None => return Ok(None),
+            Some(m) => {
+                first_m = Some(m);
+                typed::<crate::regexp::Md>(m).unwrap().str
+            }
+        },
+        _ => freeze(new_like(s, bytes(s).clone())),
+    };
     let src: &[u8] = &bytes(srcv)[..];
     let mut out = Vec::new();
     let se = str_enc(s);
@@ -1361,8 +1406,8 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
                 }
                 None => break,
             },
-            Pat::Re(re) => match re_search(th, *re, srcv, pos, true)? {
-                Some(m) => (md_regs(m).clone(), crate::regexp::md_names_ref(m), m),
+            Pat::Re(re) => match if let Some(m) = first_m.take() { Some(m) } else { re_search(th, *re, srcv, pos, true)? } {
+                Some(m) => (md_regs(m).to_vec(), crate::regexp::md_names_ref(m), m),
                 None => break,
             },
         };
@@ -1436,6 +1481,10 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
         buf_append_enc(th, &mut out, &mut enc, &src[last..], se)?;
     }
     Ok(Some((out, enc)))
+}
+fn sub_lazy_src() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_SUB_LAZY_SRC").as_deref() != Ok("0"))
 }
 fn s_sub(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     Ok(match sub_impl(th, s, a, b, false)? {
@@ -1603,7 +1652,7 @@ fn s_split(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
                     break;
                 }
             };
-            let regs = md_regs(m).clone();
+            let regs = md_regs(m).to_vec();
             let (ms, me) = regs[0].unwrap();
             if me == ms {
                 if ms >= src.len() {
@@ -2332,15 +2381,30 @@ pub fn succ_bytes(b: &[u8]) -> Vec<u8> {
         v.insert(0, 1);
         return v;
     }
+    // CRuby str_succ: the carry crosses non-alnum separators only into an alnum of the
+    // same kind (digit into digit, letter into letter): "1.9.9" -> "2.0.0", "a_z" -> "b_a",
+    // but "a_9" -> "a_10", "1.z" -> "1.aa" (rspec-core "Collision_9".next == "Collision_10")
     let mut i = v.len();
-    let mut last_alnum = 0;
+    let mut last: Option<usize> = None;
+    let mut sep = false;
     while i > 0 {
         i -= 1;
         let c = v[i];
         if !c.is_ascii_alphanumeric() {
+            if last.is_some() {
+                sep = true;
+            }
             continue;
         }
-        last_alnum = i;
+        if sep {
+            if let Some(l) = last {
+                let lc = v[l];
+                if (lc.is_ascii_alphabetic() && c.is_ascii_digit()) || (lc.is_ascii_digit() && c.is_ascii_alphabetic()) {
+                    break;
+                }
+            }
+        }
+        sep = false;
         match c {
             b'z' => v[i] = b'a',
             b'Z' => v[i] = b'A',
@@ -2350,16 +2414,16 @@ pub fn succ_bytes(b: &[u8]) -> Vec<u8> {
                 return v;
             }
         }
-        // carry: continue to the next alnum on the left
-        if !v[..i].iter().any(|c| c.is_ascii_alphanumeric()) {
-            let ins = match c {
-                b'z' => b'a',
-                b'Z' => b'A',
-                _ => b'1',
-            };
-            v.insert(last_alnum, ins);
-            return v;
-        }
+        last = Some(i);
+    }
+    // the carry is left over: a new most significant "digit" before the last wrapped one
+    if let Some(l) = last {
+        let ins = match v[l] {
+            b'a' => b'a',
+            b'A' => b'A',
+            _ => b'1',
+        };
+        v.insert(l, ins);
     }
     v
 }
@@ -2993,7 +3057,9 @@ fn whatwg_enc(enc: u64) -> Option<&'static encoding_rs::Encoding> {
         return None;
     }
     let label = match info.name {
-        "US-ASCII" | "ASCII-8BIT" | "ISO-8859-1" | "UTF-7" | "UTF-16" | "UTF-32" => return None,
+        // Windows-1258: CRuby has no transcoder (ConverterNotFoundError; its combining
+        // sequences are not round-trippable through WHATWG's table either)
+        "US-ASCII" | "ASCII-8BIT" | "ISO-8859-1" | "UTF-7" | "UTF-16" | "UTF-32" | "Windows-1258" => return None,
         n if n.starts_with("ISO-2022") || n.starts_with("UTF-") => return None,
         "Windows-31J" | "Shift_JIS" | "SJIS-DoCoMo" | "SJIS-KDDI" | "SJIS-SoftBank" => "shift_jis",
         "EUC-JP" | "eucJP-ms" | "CP51932" | "EUC-JIS-2004" => "euc-jp",
@@ -3115,6 +3181,12 @@ fn encode_cp(cp: u32, enc: u64, out: &mut Vec<u8>) -> Option<bool> {
         n @ ("UTF-32LE" | "UTF-32BE") => out.extend_from_slice(&if n.ends_with("LE") { cp.to_le_bytes() } else { cp.to_be_bytes() }),
         _ => {
             let e = whatwg_enc(enc)?;
+            // WHATWG's Shift_JIS / EUC-JP encoders fold U+00A5 YEN SIGN and U+203E OVERLINE
+            // onto 0x5C / 0x7E; CRuby's tables have no mapping for them (nokogiri html5
+            // encoding round trips turned "¥" into "\\")
+            if (cp == 0xA5 || cp == 0x203E) && (e == encoding_rs::SHIFT_JIS || e == encoding_rs::EUC_JP) {
+                return Some(false);
+            }
             let c = char::from_u32(cp)?;
             let mut buf = [0u8; 4];
             let (r, _, unmappable) = e.encode(c.encode_utf8(&mut buf));

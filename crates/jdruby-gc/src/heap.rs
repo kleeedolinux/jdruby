@@ -32,6 +32,8 @@ pub struct Heap {
     pub blocks: Vec<usize>,
     pub free: Vec<usize>,
     pub recyclable: Vec<usize>,
+    /// partial blocks below the sparse threshold (`LS_DENSE`, gcx2)
+    pub dense: Vec<usize>,
     pub young_large: Vec<usize>,
     pub large_bytes: usize,
     pub young_alloc: usize,
@@ -76,8 +78,15 @@ pub struct Heap {
     /// `young_large_alloc` as of the last full-cycle slice (large-allocation
     /// assist, collect.rs `on_slow_path`).
     pub assist_large0: usize,
+    /// `young_large_alloc` as of the last slice of the running young
+    /// collection (gcx4: large-allocation assist of young slices).
+    pub assist_large_y0: usize,
     /// A sweep list was set up since the last `trim_free` (collect.rs).
     pub trim_pending: bool,
+    /// gcx3: wholly free blocks handed to the allocator since the last trim,
+    /// and the decayed maximum of that (`retain_blocks`).
+    pub free_taken: usize,
+    pub free_demand: usize,
     /// Sum of used lines over all blocks as of their last sweep.
     pub used_lines: isize,
     pub cycle: crate::collect::Cycle,
@@ -89,6 +98,10 @@ pub struct Heap {
     /// them or a card entry still names them (else they wait for it, or for
     /// a full cycle, which clears this list and sweeps them normally).
     pub retired: Vec<usize>,
+    /// gcx2: small aged survivors of the last young collection whose mark
+    /// bitmap bit is still set (the pending sweep must see them as live);
+    /// `collect::unage_pending` clears the bits once every block is swept.
+    pub aged_pending: Vec<usize>,
     /// Old large buffers replaced while a full cycle marks: already marked
     /// (black) by it, so it would keep them to the next cycle; its
     /// termination unmarks the unpinned ones, so its sweep frees them.
@@ -149,6 +162,7 @@ impl Heap {
             blocks: Vec::new(),
             free: Vec::new(),
             recyclable: Vec::new(),
+            dense: Vec::new(),
             young_large: Vec::new(),
             large_bytes: 0,
             young_alloc: 0,
@@ -173,13 +187,17 @@ impl Heap {
             sweep_live_lines: 0,
             cycle_live_large: 0,
             assist_large0: 0,
+            assist_large_y0: 0,
             trim_pending: false,
+            free_taken: 0,
+            free_demand: 0,
             used_lines: 0,
             cycle: crate::collect::Cycle::Idle,
             cycle_start_alloc: 0,
             next_slice: 0,
             pinned: Vec::new(),
             retired: Vec::new(),
+            aged_pending: Vec::new(),
             retired_cycle: Vec::new(),
             pauses: Vec::new(),
             pauses_cpu: Vec::new(),
@@ -254,6 +272,8 @@ pub struct PageSet {
 }
 
 pub const PAGE_SHIFT: usize = 20;
+/// Times a granule entered a `PageSet` (see `PageSet::add`).
+pub static PAGES_GEN: AtomicU64 = AtomicU64::new(0);
 
 impl PageSet {
     pub const fn new() -> PageSet {
@@ -316,6 +336,11 @@ impl PageSet {
         }
         self.lo = self.lo.min(k);
         self.hi = self.hi.max(k);
+        if self.counts[i] == 0 {
+            // a granule (re)enters the set: stack words classified "not a
+            // heap granule" (collect.rs `scan_words_delta`) are stale
+            PAGES_GEN.fetch_add(1, Ordering::Relaxed);
+        }
         self.counts[i] += 1;
     }
     fn remove(&mut self, k: usize) {
@@ -362,6 +387,14 @@ pub static INDEX_WAIT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 pub static INDEX_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static EXTERNAL: AtomicIsize = AtomicIsize::new(0);
 pub static FLUSHED_OBJECTS: AtomicU64 = AtomicU64::new(0);
+/// gcx3: copies of `stats.allocated_objects` / `stats.total_pause_ns` for the
+/// lock-free readers `total_allocated_objects` / `total_pause_ns` (lib.rs):
+/// Rails reads GC.stat(:total_allocated_objects) and GC.total_time around
+/// every instrumented event (thousands per second); `stats()` takes the heap
+/// lock and clones the whole struct.
+pub static STAT_ALLOC_OBJS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
+pub static STAT_SEQ: AtomicU64 = AtomicU64::new(0);
 pub static GLOBAL_REMSET: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Take the heap lock; while waiting, the thread counts as stopped.
@@ -552,6 +585,20 @@ pub(crate) unsafe fn grow(h: &mut Heap) -> bool {
     true
 }
 
+/// gcx2: free lines below which a partial block is "dense" (`LS_DENSE`):
+/// `JDRUBY_GC_DENSE_LINES` (0 = off: every partial block is recyclable).
+pub fn dense_lines() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("JDRUBY_GC_DENSE_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(DENSE_LINES_DEFAULT).min(USABLE_LINES)
+    })
+}
+pub const DENSE_LINES_DEFAULT: usize = 64;
+/// Dense blocks handed to the allocator (stats).
+pub static DENSE_ACQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Allocation slow paths that took the heap lock / holes handed out (stats).
+pub static SLOW_LOCKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// A block for the small path (recyclable first) or a wholly free one.
 /// Sweeps pending blocks before growing the heap.
 unsafe fn acquire_block(h: &mut Heap, want_free: bool) -> usize {
@@ -574,17 +621,29 @@ unsafe fn acquire_block(h: &mut Heap, want_free: bool) -> usize {
         }
         if b.is_none() {
             b = pop_list(&mut h.free, LS_FREE);
+            if b.is_some() {
+                h.free_taken += 1;
+            }
         }
         if b.is_none() {
             if let Some(nb) = h.sweep.pop() {
                 crate::collect::sweep_block_now(h, nb);
                 continue;
             }
-            if grow(h) {
-                continue;
+            // gcx2: dense blocks (small holes) only before the heap grows
+            if !want_free {
+                b = pop_list(&mut h.dense, LS_DENSE);
+                if b.is_some() {
+                    DENSE_ACQ.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            if want_free {
-                b = pop_list(&mut h.recyclable, LS_RECYCLABLE);
+            if b.is_none() {
+                if grow(h) {
+                    continue;
+                }
+                if want_free {
+                    b = pop_list(&mut h.recyclable, LS_RECYCLABLE).or_else(|| pop_list(&mut h.dense, LS_DENSE));
+                }
             }
         }
         if let Some(b) = b {
@@ -708,8 +767,13 @@ pub fn retire(h: &mut Heap, t: *mut Tlab) {
         close_tlab(t);
         let t = &mut *t;
         h.stats.allocated_bytes += (t.cursor - t.hole_start) as u64 + (t.ov_cursor - t.ov_start) as u64 + t.acc_bytes as u64;
+        // seqlock (odd while the count moves from the TLAB to the total):
+        // retire runs under the heap lock, the lock-free reader retries
+        STAT_SEQ.fetch_add(1, Ordering::SeqCst);
         h.stats.allocated_objects += t.count;
+        STAT_ALLOC_OBJS.store(h.stats.allocated_objects, Ordering::Relaxed);
         *t = Tlab::default();
+        STAT_SEQ.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -805,6 +869,7 @@ pub unsafe fn alloc_slow(size: usize, flags: u64, class: Value) -> *mut Header {
         }
     }
     drain_unmaps(rec);
+    SLOW_LOCKED.fetch_add(1, Ordering::Relaxed);
     let mut g = lock_heap(rec);
     if (*t).acc_bytes != 0 {
         g.stats.allocated_bytes += core::mem::take(&mut (*t).acc_bytes) as u64;

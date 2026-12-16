@@ -183,7 +183,7 @@ fn der_list_ints(th: &mut Thread, v: Value) -> R<(i64, i64)> {
 /// JDTLS.new(fd, hostname, verify, roots(Array of DER | nil), alpn(Array | nil)) -> handle
 /// roots nil: the Mozilla roots of webpki-roots
 fn t_new(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-    check_args(th, a, 5, 7)?;
+    check_args(th, a, 5, 8)?;
     let fd = expect_int(th, a[0])? as i32;
     let host = if a[1].is_nil() { "localhost".to_string() } else { expect_string(th, a[1])? };
     let verify = a[2].truthy();
@@ -203,9 +203,19 @@ fn t_new(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
         // 6th arg: verify_hostname (default true)
         let check_name = !a.get(5).is_some_and(|v| !v.truthy());
         let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().map_err(|e| ssl_error(th, e.to_string()))?;
-        builder.dangerous().with_custom_certificate_verifier(Arc::new(OsslVerify { inner, check_name, trusted: extra })).with_no_client_auth()
+        builder.dangerous().with_custom_certificate_verifier(Arc::new(OsslVerify { inner, check_name, trusted: extra }))
     } else {
-        builder.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(provider))).with_no_client_auth()
+        builder.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+    };
+    // 8th arg: [chain DERs, PKCS#8 key DER] from SSLContext#cert/#key = client certificate
+    let cfg = match a.get(7).copied().filter(|v| !v.is_nil()) {
+        Some(cc) if is_array(cc) && ary_ref(cc).len() == 2 && is_string(ary_ref(cc)[1]) => {
+            let (c0, k0) = (ary_ref(cc)[0], ary_ref(cc)[1]);
+            let chain: Vec<_> = der_list(th, c0)?.into_iter().map(rustls::pki_types::CertificateDer::from).collect();
+            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(str_bytes(k0).to_vec()));
+            cfg.with_client_auth_cert(chain, key).map_err(|e| ssl_error(th, format!("SSL_CTX_use_PrivateKey: {}", e)))?
+        }
+        _ => cfg.with_no_client_auth(),
     };
     let mut cfg = cfg;
     cfg.alpn_protocols = alpn;

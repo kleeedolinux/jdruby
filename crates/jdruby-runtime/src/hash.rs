@@ -170,6 +170,24 @@ impl HashData {
             self.cap = cap as u32;
             return;
         }
+        // gcx2 try_extend (yj8 wiring): the newest object of this thread grows
+        // in place: the entry buffer, or the Hash itself for inline entries
+        if !cur.is_null() {
+            let old_bytes = BUF_DATA + self.cap as usize * std::mem::size_of::<Entry>();
+            if unsafe { *((cur as *mut u8).add(16) as *const u64) } == self.cap as u64 && unsafe { jdruby_gc::try_extend(cur, old_bytes, bytes) } {
+                unsafe { *((cur as *mut u8).add(16) as *mut u64) = cap as u64 };
+                self.cap = cap as u32;
+                return;
+            }
+        } else if !self.ent.is_null() && self.ent == self.inline_ptr() {
+            let base = HD_OFFSET + std::mem::size_of::<HashData>();
+            let old_bytes = base + self.cap as usize * std::mem::size_of::<Entry>();
+            let new_bytes = base + cap * std::mem::size_of::<Entry>();
+            if new_bytes < 4096 && unsafe { jdruby_gc::try_extend(self.owner(), old_bytes, new_bytes) } {
+                self.cap = cap as u32;
+                return;
+            }
+        }
         let b = unsafe { jdruby_gc::alloc(bytes, Kind::Internal as u64 | (INT_HBUF << jdruby_abi::FL_KIND_SHIFT), Value::FALSE) };
         let data = unsafe {
             *((b as *mut u8).add(16) as *mut u64) = cap as u64;
@@ -210,7 +228,8 @@ impl HashData {
         }
         // a large index grows in place when JDGC reserved room: refill + rechain
         let cur = self.idx_buf();
-        if !cur.is_null() && unsafe { jdruby_gc::grow_large(cur, BUF_DATA + nb * 4) } {
+        let ext = !cur.is_null() && unsafe { *((cur as *mut u8).add(16) as *const u64) } == self.mask as u64 + 1 && unsafe { jdruby_gc::try_extend(cur, BUF_DATA + (self.mask as usize + 1) * 4, BUF_DATA + nb * 4) };
+        if ext || !cur.is_null() && unsafe { jdruby_gc::grow_large(cur, BUF_DATA + nb * 4) } {
             let bk = self.idx;
             unsafe {
                 *((cur as *mut u8).add(16) as *mut u64) = nb as u64;

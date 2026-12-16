@@ -30,7 +30,7 @@ if (outf = ENV["YJ8_ALLOC"]) && (d = ENV["PERF1_CTL"])
       by_site["#{file}:#{ObjectSpace.allocation_sourceline(o)} #{ObjectSpace.allocation_class_path(o)}##{ObjectSpace.allocation_method_id(o)}"] += 1
     end
     File.open(outf, "w") do |io|
-      io.puts "window allocated #{a1 - a0} traced_live #{seen}"
+      io.puts "window allocated #{a1 - a0} traced_live #{seen} traced_bytes #{bytes.values.sum}"
       by_class.sort_by { -_2 }.first(25).each { |k, c| io.puts format("  %-28s %9d %11d", k, c, bytes[k]) }
       io.puts "sites:"
       by_site.sort_by { -_2 }.first(40).each { |k, c| io.puts format("  %9d %s", c, k) }

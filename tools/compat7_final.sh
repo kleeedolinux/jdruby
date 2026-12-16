@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# compat7: every final run on ONE frozen dir (tools/compat7_freeze.sh N): gate, crash campaign
+# app_flow 300, ruby/spec main + widened, Rails 12 components (sqlite3) + activerecord PG with
+# CRuby columns, rspec, puma, nio4r, gem ladder. Logs ~/compat7w/logs/final-<N>/.
+#   nohup bash tools/compat7_final.sh <N> > /dev/null 2>&1 &
+N=$1
+F=~/compat7w/bin$N
+L=~/compat7w/logs/final-$N; mkdir -p $L
+T=$F/tools
+export JDHOME=$HOME/compat7w/gems GEMLOG=$L/gems
+# compat6 runners with compat7 paths (logs/home only; sources stay read-only under ~/compat6w)
+for s in home puma rspecmono rspec ladder gem; do
+  sed -e 's#compat6w/logs#compat7w/logs/final-'"$N"'#g' -e 's#H=~/compat6w/gems#H=~/compat7w/gems#' -e 's#mkdir -p ~/compat6w$#mkdir -p ~/compat7w#' $T/compat6_$s.sh > $T/c7f_$s.sh
+done
+sed -i 's#compat6_gem.sh#c7f_gem.sh#g' $T/c7f_ladder.sh
+{
+  echo "binary: $(md5sum $F/jdruby)"
+  (cd $F && bash tools/compat6_gate.sh $F) > $L/gate.log 2>&1
+  echo "gate done $(date)"
+  (cd $F && OUT=$F/campaign JD=$F/jdruby bash tools/crash_campaign.sh app_flow 300 12) > $L/campaign.log 2>&1
+  echo "campaign done $(date)"
+} > $L/progress.txt 2>&1 &
+(bash $T/compat6_spec.sh $F c7f$N > $L/spec.log 2>&1; echo "spec done $(date)" >> $L/progress2.txt) &
+(
+  JD=$F/jdruby TMO=400 bash $T/gem_rails_all.sh c7f$N activesupport activemodel activejob actionview actionpack actionmailer actioncable activerecord railties activestorage actiontext actionmailbox > $L/rails_launch.txt 2>&1
+  # gem_rails_all runs detached: wait for its totals
+  for i in $(seq 1 1440); do grep -q "^ALL DONE\|^done" ~/jdruby/rails-suite-c7f$N/totals.txt 2>/dev/null && break; sleep 30; done
+  (cd $F && bash tools/compat5_rails_cruby.sh c7f$N) > $L/rails_cruby.txt 2>&1
+  bash $T/compat7_rails_pg.sh $F c7f$N > $L/rails_pg.log 2>&1
+  echo "rails done $(date)" >> $L/progress3.txt
+) &
+(
+  bash $T/c7f_home.sh $F nio4r puma > $L/home.txt 2>&1
+  for i in 1 2 3; do B=$F/jdruby LIB=$F/lib TL=6 bash $T/c7f_rspec.sh nio4r spec 2>&1 | grep -E "^==|examples"; done > $L/nio4r.txt 2>&1
+  B=$F/jdruby LIB=$F/lib TMO=600 bash $T/c7f_puma.sh > $L/puma.txt 2>&1
+  B=$F/jdruby LIB=$F/lib bash $T/c7f_rspecmono.sh > $L/rspec.txt 2>&1
+  cd $F && {
+    SEED=7 TMO=1500 CRX="-I$HOME/cmp1/gems/gems/nokogiri-1.19.7-x86_64-linux-gnu/lib" bash $T/c7f_ladder.sh $F/jdruby nokogiri
+    SEED=7 TMO=1500 bash $T/c7f_ladder.sh $F/jdruby sqlite3 oj msgpack bcrypt dry-types rake minitest
+  } > $L/ladder.txt 2>&1
+  echo "gems done $(date)" >> $L/progress4.txt
+) &
+wait
+echo FINAL_DONE > $L/done

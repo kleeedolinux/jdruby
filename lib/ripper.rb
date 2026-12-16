@@ -25,6 +25,38 @@ rescue LoadError
   false
 end
 if jd_prism_ripper
+  # CRuby's Ripper (bison) has already dispatched the parser events of everything reduced
+  # before a syntax error when it reports it; Prism's translation only reports the error.
+  # Visit Prism's error-recovered tree too, so event-based parsers see the code before the
+  # error (actionview RipperTracker on `<%= render layout: "x" do %>`); #parse stays nil.
+  module JDRubyRipperErrorEvents
+    def parse
+      r = super
+      if r.nil? && error? && !@__jd_recovering
+        @__jd_recovering = true
+        orig = @result
+        begin
+          # blocks left open (ERB templates) are the common case: close them and visit that
+          # tree; otherwise Prism's error-recovered tree
+          src = source.dup
+          fixed = nil
+          5.times do
+            src << "\nend"
+            res = Prism.parse(src, partial_script: true, version: "current")
+            break fixed = res if res.success?
+          end
+          @result = fixed if fixed
+          @result.value.accept(self)
+        rescue StandardError, NotImplementedError
+          nil
+        ensure
+          @result = orig
+        end
+      end
+      r
+    end
+  end
+  Prism::Translation::Ripper.prepend(JDRubyRipperErrorEvents)
   Ripper = Prism::Translation::Ripper unless defined?(::Ripper)
 else
 class Ripper

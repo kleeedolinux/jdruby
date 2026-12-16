@@ -1,0 +1,9 @@
+// rt25: count mimalloc entry points (sanity check of rt25_mi.bt).
+uprobe:BINPATH:mi_malloc_aligned { @c["malloc_aligned"] = count(); }
+uprobe:BINPATH:mi_zalloc_aligned { @c["zalloc_aligned"] = count(); }
+uprobe:BINPATH:mi_malloc { @c["malloc"] = count(); }
+uprobe:BINPATH:mi_realloc_aligned { @c["realloc_aligned"] = count(); }
+uprobe:BINPATH:mi_free { @c["free"] = count(); }
+uprobe:BINPATH:_mi_free_generic { @c["free_generic"] = count(); }
+uprobe:BINPATH:mi_free_size { @c["free_size"] = count(); }
+uprobe:BINPATH:mi_free_aligned { @c["free_aligned"] = count(); }

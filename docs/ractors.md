@@ -1,0 +1,30 @@
+# Ractors in JDRuby
+
+Status (compat7, 2026-12-16, decision in team chat 25822): Ractors are **concurrent, not
+parallel**.
+
+`Ractor.new` runs its block in a green Thread (the same scheduler as `Thread`), so a program
+that uses Ractors runs and gets CRuby's results, but never uses more than one CPU core for
+Ruby code. True parallel Ractors need per-Ractor heaps or locking in the GC and the runtime.
+That is a later item owned by the GC lead.
+
+Implemented (`lib/jdruby/ractor.rb`, Ruby 4.0 API):
+
+- `Ractor.new(*args, name:)`, `#value`, `#join`, `#name`, `#inspect`, `#close`, `#monitor` / `#unmonitor`
+- `Ractor::Port` (`send`, `<<`, `receive`, `close`, `closed?`); `Ractor#send` / `<<`, `Ractor.receive`
+- `Ractor.select`, `Ractor.current`, `Ractor.main`, `Ractor.main?`, `Ractor.count`
+- ractor-local storage (`Ractor[]`, `Ractor#[]`, `Ractor.store_if_absent`)
+- `Ractor.make_shareable`, `Ractor.shareable?`, `Ractor.shareable_proc`, `Ractor.shareable_lambda`
+- `Ractor::RemoteError` (with `#cause` and `#ractor`); the failing Ractor reports on STDERR, as in CRuby
+- arguments and messages are deep-copied unless they are shareable
+
+Not enforced yet (CRuby raises; JDRuby runs the code):
+
+- block isolation (`can not isolate a Proc because it accesses outer variables`)
+- access checks from non-main Ractors: global variables, class variables, constants holding
+  unshareable objects, instance variables of shareable objects
+- `move: true` copies the object and leaves the sender's object usable (no `Ractor::MovedObject`)
+
+Test: `tests/stdlib/compat7_ractor.rb` (output identical to CRuby 4.0.9). For CRuby's
+`bootstraptest/test_ractor.rb` run through `tools/compat7_btest.rb`, CRuby passes 116 of 154
+and JDRuby 70 of 154. Before this change JDRuby passed about 0, because `Ractor.new` raised.

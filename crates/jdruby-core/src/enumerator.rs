@@ -4,26 +4,56 @@ use crate::util::*;
 use jdruby_gc::Visitor;
 use jdruby_runtime::*;
 
+/// yj9: an obj.rs InlinePayload (no Box/Vec/finalizer); the arguments live
+/// in a hidden immutable Value buffer (INT_IVBUF) or are absent (NIL).
 pub struct Enum {
     pub recv: Value,
     pub meth: Value,
-    pub args: Vec<Value>,
+    args_v: Value,
     pub buffer: Value,
     pub pos: usize,
     pub size: Value,
+}
+impl Enum {
+    pub fn new(recv: Value, meth: Value, args: &[Value], size: Value) -> Enum {
+        let args_v = if args.is_empty() {
+            Value::NIL
+        } else {
+            let b = ivbuf_grow(Value::FALSE, args.len());
+            for (i, &a) in args.iter().enumerate() {
+                unsafe { *ivbuf_slots(b).add(i) = a };
+            }
+            b
+        };
+        Enum { recv, meth, args_v, buffer: Value::NIL, pos: 0, size }
+    }
+    /// The arguments (valid while the Enumerator lives; never modified).
+    pub fn args_ref(&self) -> &'static [Value] {
+        if self.args_v.is_heap() { unsafe { std::slice::from_raw_parts(ivbuf_slots(self.args_v), ivbuf_len(self.args_v)) } } else { &[] }
+    }
+    pub fn args(&self) -> Vec<Value> {
+        self.args_ref().to_vec()
+    }
+}
+/// dup/clone: same receiver, method, arguments and size, not started.
+impl Clone for Enum {
+    fn clone(&self) -> Enum {
+        Enum { recv: self.recv, meth: self.meth, args_v: self.args_v, buffer: Value::NIL, pos: 0, size: self.size }
+    }
 }
 impl Payload for Enum {
     fn trace(&mut self, v: &mut Visitor) {
         v.visit_slot(&mut self.recv);
         v.visit_slot(&mut self.buffer);
         v.visit_slot(&mut self.size);
-        for a in self.args.iter_mut() {
-            v.visit_slot(a);
-        }
+        v.visit_slot(&mut self.args_v);
     }
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(Enum { recv: self.recv, meth: self.meth, args: self.args.clone(), buffer: Value::NIL, pos: 0, size: self.size }))
+        Some(Box::new(self.clone()))
     }
+}
+impl InlinePayload for Enum {
+    const TAG: u8 = 7;
 }
 pub struct Lazy {
     pub src: Value,
@@ -37,6 +67,7 @@ impl Payload for Lazy {
         }
     }
 }
+#[derive(Clone)]
 pub struct ArithSeq {
     pub beg: Value,
     pub end: Value,
@@ -44,6 +75,10 @@ pub struct ArithSeq {
     pub excl: bool,
     pub from_range: bool,
     pub pct: bool,
+}
+impl InlinePayload for ArithSeq {
+    const TAG: u8 = 8;
+    const DUP: bool = false;
 }
 impl Payload for ArithSeq {
     fn trace(&mut self, v: &mut Visitor) {
@@ -58,11 +93,11 @@ fn en(v: Value) -> &'static mut Enum {
         Some(e) => e,
         // not an Enum payload (e.g. a Lazy reaching an inherited Enumerator method):
         // behave as an uninitialized enumerator instead of aborting
-        None => Box::leak(Box::new(Enum { recv: Value::NIL, meth: Value::NIL, args: vec![], buffer: Value::NIL, pos: 0, size: Value::NIL })),
+        None => Box::leak(Box::new(Enum::new(Value::NIL, Value::NIL, &[], Value::NIL))),
     }
 }
 pub fn make_enum(_th: &mut Thread, recv: Value, meth: Value, args: Vec<Value>, size: Value) -> R {
-    Ok(typed_new(vm().c.enumerator, Kind::Enumerator, Box::new(Enum { recv, meth, args, buffer: Value::NIL, pos: 0, size })))
+    Ok(inline_new(vm().c.enumerator, Kind::Enumerator, Enum::new(recv, meth, &args, size)))
 }
 pub fn set_buffer(e: Value, a: Value) {
     if let Some(x) = typed::<Enum>(e) {
@@ -77,7 +112,7 @@ fn e_each(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let e = en(s);
     if b.is_nil() {
         // each(*args) without a block: a new Enumerator with the arguments appended
-        let mut args = e.args.clone();
+        let mut args = e.args();
         args.extend_from_slice(a);
         let (r, m, sz) = (e.recv, e.meth, e.size);
         let ne = make_enum(th, r, m, args, sz)?;
@@ -93,7 +128,7 @@ fn e_each(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         }
         return Ok(s);
     }
-    let mut args = e.args.clone();
+    let mut args = e.args();
     args.extend_from_slice(a);
     let (r, m) = (e.recv, e.meth);
     if e.buffer.truthy() && is_array(e.buffer) && (m == intern("combination") || m == intern("permutation")) {
@@ -114,7 +149,7 @@ fn iter_src(s: Value) -> (Value, Value, Vec<Value>) {
         return (s, sym::EACH, vec![]);
     }
     let e = en(s);
-    (e.recv, e.meth, e.args.clone())
+    (e.recv, e.meth, e.args())
 }
 fn fill_buffer(th: &mut Thread, s: Value) -> R<Value> {
     let e = en(s);
@@ -147,7 +182,7 @@ fn ext_body(th: &mut Thread, s: Value, _arg: Value) -> R {
         return with_block(th, &mut |th, xs| coro_yield(th, pack_args(xs)), |th, p| call_blk(th, s, sym::EACH, &[], p));
     }
     let e = en(s);
-    let (r, m, args) = (e.recv, e.meth, e.args.clone());
+    let (r, m, args) = (e.recv, e.meth, e.args());
     if e.recv.is_nil() && e.buffer.truthy() {
         let buf = e.buffer;
         for v in ary_ref(buf).to_vec() {
@@ -255,7 +290,7 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         "each_byte" | "bytes" if is_string(r) => Ok(Value::fixnum(rstr(r).s.len() as i64)),
         "permutation" if is_array(r) => {
             let n = ary_ref(r).len() as i64;
-            let k = match e.args.first() { None => n, Some(v) if v.is_nil() => n, Some(&v) => expect_int(th, v)? };
+            let k = match e.args_ref().first() { None => n, Some(v) if v.is_nil() => n, Some(&v) => expect_int(th, v)? };
             if k < 0 || k > n {
                 return Ok(Value::fixnum(0));
             }
@@ -269,7 +304,7 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         // rb_ary_repeated_combination_size: binomial(n + k - 1, k)
         "repeated_combination" if is_array(r) => {
             let n = ary_ref(r).len() as i64;
-            let k = match e.args.first() { Some(&v) => expect_int(th, v)?, None => return Ok(Value::NIL) };
+            let k = match e.args_ref().first() { Some(&v) => expect_int(th, v)?, None => return Ok(Value::NIL) };
             if k < 0 {
                 return Ok(Value::fixnum(0));
             }
@@ -292,13 +327,13 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         }
         "times" => Ok(if int_is_neg(r) { Value::fixnum(0) } else { r }),
         // Numeric#step with a non-numeric step: CRuby num_step_size compares it with 0
-        "step" if is_a(r, vm().c.numeric) && e.args.len() == 2 && !is_a(e.args[1], vm().c.numeric) => {
-            let st = e.args[1];
+        "step" if is_a(r, vm().c.numeric) && e.args_ref().len() == 2 && !is_a(e.args_ref()[1], vm().c.numeric) => {
+            let st = e.args_ref()[1];
             call(th, st, intern(">"), &[Value::fixnum(0)])?;
             Ok(Value::NIL)
         }
         "each_slice" | "each_cons" => {
-            let n = match e.args.first() { Some(v) if v.is_fixnum() => v.as_fixnum(), _ => return Ok(Value::NIL) };
+            let n = match e.args_ref().first() { Some(v) if v.is_fixnum() => v.as_fixnum(), _ => return Ok(Value::NIL) };
             let sz = match call_opt(th, r, sym::SIZE, &[])? { Some(v) if v.is_fixnum() => v.as_fixnum(), _ => return Ok(Value::NIL) };
             Ok(Value::fixnum(if m == "each_slice" { (sz + n - 1) / n } else { (sz - n + 1).max(0) }))
         }
@@ -311,13 +346,13 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
             if sz == Value::fixnum(0) {
                 return Ok(sz);
             }
-            Ok(match e.args.first() {
+            Ok(match e.args_ref().first() {
                 Some(&v) if !v.is_nil() => { let n = expect_int(th, v)?.max(0); call_str(th, sz, "*", &[Value::fixnum(n)])? }
                 _ => float_new(f64::INFINITY),
             })
         }
         "upto" | "downto" => {
-            let mut lim = arg(&e.args, 0);
+            let mut lim = arg(e.args_ref(), 0);
             if is_integer(r) && is_float(lim) && float_val(lim).is_finite() {
                 let f = float_val(lim);
                 lim = Value::fixnum(if m == "upto" { f.floor() } else { f.ceil() } as i64);
@@ -358,7 +393,7 @@ fn e_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     if e.meth.is_nil() {
         return Ok(str_from(format!("#<{}: uninitialized>", class_name(obj_class(s)))));
     }
-    let (r, m, args) = (e.recv, e.meth, e.args.clone());
+    let (r, m, args) = (e.recv, e.meth, e.args());
     if is_kind(r, Kind::Object) && obj_class(r) == generator_class() {
         return Ok(str_from(format!("#<Enumerator: #<Enumerator::Generator:{}>:each>", addr_str(r))));
     }
@@ -377,7 +412,7 @@ fn yielder_class() -> Value {
     const_get_own(vm().c.enumerator, intern("Yielder")).unwrap()
 }
 fn e_alloc(_th: &mut Thread, c: Value) -> R {
-    Ok(typed_new(c, Kind::Enumerator, Box::new(Enum { recv: Value::NIL, meth: Value::NIL, args: vec![], buffer: Value::NIL, pos: 0, size: Value::NIL })))
+    Ok(inline_new(c, Kind::Enumerator, Enum::new(Value::NIL, Value::NIL, &[], Value::NIL)))
 }
 fn e_initialize(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     crate::util::frozen_check(th, s)?;
@@ -551,7 +586,7 @@ fn e_s_product(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
         return Ok(Value::NIL);
     }
     let pc = const_get_own(vm().c.enumerator, intern("Product")).unwrap();
-    Ok(typed_new(pc, Kind::Enumerator, Box::new(Enum { recv: src, meth: sym::EACH, args: vec![], buffer: Value::NIL, pos: 0, size: Value::NIL })))
+    Ok(inline_new(pc, Kind::Enumerator, Enum::new(src, sym::EACH, &[], Value::NIL)))
 }
 fn product_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let enums = ivar_get(src_of(s), intern("enums"));
@@ -613,7 +648,7 @@ pub fn make_chain(_th: &mut Thread, list: Vec<Value>) -> R {
     let src = new_object(hidden_class("ChainSource"));
     ivar_set_raw(src, intern("enums"), ary_new(list));
     let cc = const_get_own(vm().c.enumerator, intern("Chain")).unwrap();
-    Ok(typed_new(cc, Kind::Enumerator, Box::new(Enum { recv: src, meth: sym::EACH, args: vec![], buffer: Value::NIL, pos: 0, size: Value::NIL })))
+    Ok(inline_new(cc, Kind::Enumerator, Enum::new(src, sym::EACH, &[], Value::NIL)))
 }
 fn chain_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let enums = ivar_get(src_of(s), intern("enums"));
@@ -1035,7 +1070,7 @@ fn lazy_flat_src_each(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
 // ---- ArithmeticSequence ---------------------------------------------------------------------
 pub fn arith_seq(beg: Value, end: Value, step: Value, excl: bool, from_range: bool) -> Value {
     let c = const_get_own(vm().c.enumerator, intern("ArithmeticSequence")).unwrap();
-    typed_new(c, Kind::Enumerator, Box::new(ArithSeq { beg, end, step, excl, from_range, pct: false }))
+    inline_new(c, Kind::Enumerator, ArithSeq { beg, end, step, excl, from_range, pct: false })
 }
 pub fn arith_seq_pct(beg: Value, end: Value, step: Value, excl: bool) -> Value {
     let v = arith_seq(beg, end, step, excl, true);

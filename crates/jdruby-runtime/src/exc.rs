@@ -282,6 +282,38 @@ pub fn frame_label(fr: &Frame) -> String {
         }
     }
 }
+/// cg28: "file:line" of the first backtrace line (what `backtrace(th, 0).first()`
+/// up to ":in " gives), without formatting the other frames: constant definition
+/// sites are recorded on every class/module/constant definition (10% of a
+/// `rails test` run built whole backtraces for it). `JDRUBY_BT_SITE=0`: old way.
+pub fn backtrace_site(th: &Thread) -> Option<String> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("JDRUBY_BT_SITE").as_deref() != Ok("0")) {
+        return backtrace(th, 0).first().map(|l| l.split(":in ").next().unwrap_or(l).to_string());
+    }
+    let mut f = th.head.frame;
+    if !f.is_null() {
+        let fr = unsafe { &*f };
+        if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail") {
+            f = fr.prev;
+        }
+    }
+    let mut builtin = false;
+    let mut guard = 0;
+    while !f.is_null() && guard < 100_000 {
+        let fr = unsafe { &*f };
+        if !bt_hidden(fr) {
+            if fr.meta.is_null() {
+                builtin = true;
+            } else {
+                return Some(format!("{}:{}", meta_file(fr.meta), fr.line));
+            }
+        }
+        f = fr.prev;
+        guard += 1;
+    }
+    builtin.then(|| "<internal>".to_string())
+}
 /// Backtrace lines of the current frame chain, innermost first.
 pub fn backtrace(th: &Thread, skip: usize) -> Vec<String> {
     backtrace_from(th.head.frame, skip)

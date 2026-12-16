@@ -221,20 +221,68 @@ impl Payload for Re {
         512 + 64 * self.src.len()
     }
 }
+/// Group spans of a match (byte offsets; None = group did not participate).
+pub type MdReg = Option<(usize, usize)>;
+// al1: 6 (was 3): half of the Rails MatchData have 4-6 spans (backtrace
+// cleaner gem regexp: 6), each then needed a 152 B buffer object; 72 B more
+// inline per MatchData nets fewer bytes and 175k fewer objects per run.
+// JDRUBY_MD_INLINE6=0: spans beyond 3 go to the buffer again (A/B only).
+const MD_INLINE: usize = 6;
+fn md_inline_lim() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| if std::env::var("JDRUBY_MD_INLINE6").as_deref() == Ok("0") { 3 } else { MD_INLINE })
+}
+/// MatchData payload. yj9: an obj.rs InlinePayload (no Box, no finalizer):
+/// up to MD_INLINE group spans inline, more in a hidden INT_RAW buffer
+/// (`ext`, immutable after creation, so dup shares it); the group names
+/// are the Regexp's (`names()`), not copied per match.
+#[derive(Clone)]
 pub struct Md {
     pub str: Value,
-    pub regs: Vec<Option<(usize, usize)>>,
-    pub names: Vec<(String, usize)>,
     pub re: Value,
+    n: usize,
+    ext: Value,
+    inl: [MdReg; MD_INLINE],
+}
+impl Md {
+    pub fn new(str: Value, re: Value, regs: &[MdReg]) -> Md {
+        let mut m = Md { str, re, n: regs.len(), ext: Value::NIL, inl: [None; MD_INLINE] };
+        if regs.len() <= md_inline_lim() {
+            m.inl[..regs.len()].copy_from_slice(regs);
+        } else {
+            let (b, p) = raw_buf(regs.len() * std::mem::size_of::<MdReg>());
+            unsafe { std::ptr::copy_nonoverlapping(regs.as_ptr(), p as *mut MdReg, regs.len()) };
+            m.ext = b;
+        }
+        m
+    }
+    /// The group spans (valid while the MatchData lives).
+    pub fn regs(&self) -> &'static [MdReg] {
+        unsafe {
+            if self.ext.is_heap() {
+                std::slice::from_raw_parts((self.ext.as_ptr() as *const u8).add(24) as *const MdReg, self.n)
+            } else {
+                std::slice::from_raw_parts(self.inl.as_ptr(), self.n)
+            }
+        }
+    }
+    /// The group names (the Regexp's; none for a String pattern).
+    pub fn names(&self) -> &'static [(String, usize)] {
+        if is_regexp(self.re) { &re(self.re).names } else { &[] }
+    }
 }
 impl Payload for Md {
     fn trace(&mut self, v: &mut jdruby_gc::Visitor) {
         v.visit_slot(&mut self.str);
         v.visit_slot(&mut self.re);
+        v.visit_slot(&mut self.ext);
     }
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(Md { str: self.str, regs: self.regs.clone(), names: self.names.clone(), re: self.re }))
+        Some(Box::new(self.clone()))
     }
+}
+impl InlinePayload for Md {
+    const TAG: u8 = 6;
 }
 
 fn enc_bytes(b: &[u8], binary: bool) -> EncodedBytes<'_> {
@@ -501,12 +549,24 @@ pub fn get_pat(th: &mut Thread, v: Value) -> R {
     regexp_new(th, &src, 0)
 }
 fn make_md(s: Value, r: Value, region: &Region) -> Value {
-    let regs: Vec<Option<(usize, usize)>> = (0..region.len()).map(|i| region.pos(i)).collect();
+    // (yj9: spans collected on the stack for the usual few groups, no Vec)
+    let n = region.len();
+    let mut small = [None; 8];
+    let big: Vec<MdReg>;
+    let regs: &[MdReg] = if n <= small.len() {
+        for (i, r) in small.iter_mut().enumerate().take(n) {
+            *r = region.pos(i);
+        }
+        &small[..n]
+    } else {
+        big = (0..n).map(|i| region.pos(i)).collect();
+        &big
+    };
     // rb_str_new_frozen: an already frozen subject is shared, not copied (String#split
-    // and #gsub match a private frozen copy once instead of copying it per match)
-    let frozen = if is_frozen(s) { s } else { freeze(str_new_class(&rstr(s).s, str_enc(s), vm().c.string)) };
-    let names = re(r).names.clone();
-    typed_new(vm().c.match_data, Kind::MatchData, Box::new(Md { str: frozen, regs, names, re: r }))
+    // and #gsub match a private frozen copy once instead of copying it per match);
+    // yj9: a long subject's copy shares its buffer (copy-on-write)
+    let frozen = if is_frozen(s) { s } else { freeze(str_sub_shared_class(s, 0, rstr(s).s.len(), str_enc(s), vm().c.string)) };
+    inline_new(vm().c.match_data, Kind::MatchData, Md::new(frozen, r, regs))
 }
 /// rb_reg_prepare_enc: an EUC-JP / Windows-31J regexp only matches strings of its own
 /// encoding (or ASCII-only ones).
@@ -632,7 +692,7 @@ pub fn re_match_at(th: &mut Thread, r: Value, s: Value, pos: usize) -> R<Option<
 /// builds the escaped Regexp on first use (CRuby match_regexp does the same).
 pub fn md_for_str(s: Value, at: usize, pat: &[u8]) -> Value {
     let p = freeze(str_new_class(pat, str_enc(s), vm().c.string));
-    typed_new(vm().c.match_data, Kind::MatchData, Box::new(Md { str: s, regs: vec![Some((at, at + pat.len()))], names: vec![], re: p }))
+    inline_new(vm().c.match_data, Kind::MatchData, Md::new(s, p, &[Some((at, at + pat.len()))]))
 }
 /// Raw match of Regexp `r` against `b` (no MatchData): `anchored` = match at 0,
 /// else search. Returns group spans and the group names.
@@ -647,22 +707,23 @@ pub fn re_regs(r: Value, b: &[u8], anchored: bool) -> Option<(Vec<Option<(usize,
     };
     found.map(|_| ((0..region.len()).map(|i| region.pos(i)).collect(), rr.names.clone()))
 }
-pub fn md_regs(m: Value) -> &'static mut Vec<Option<(usize, usize)>> {
-    &mut typed::<Md>(m).unwrap().regs
+/// The group spans of MatchData `m` (valid while `m` is alive).
+pub fn md_regs(m: Value) -> &'static [MdReg] {
+    typed::<Md>(m).unwrap().regs()
 }
 /// The group names of MatchData `m`, borrowed (valid while `m` is alive).
 pub fn md_names_ref(m: Value) -> &'static [(String, usize)] {
-    &typed::<Md>(m).unwrap().names
+    typed::<Md>(m).unwrap().names()
 }
 pub fn md_names(m: Value) -> Vec<(String, usize)> {
-    typed::<Md>(m).unwrap().names.clone()
+    typed::<Md>(m).unwrap().names().to_vec()
 }
 fn md(m: Value) -> &'static mut Md {
     typed::<Md>(m).expect("matchdata")
 }
 fn md_group(m: Value, i: usize) -> Value {
     let d = md(m);
-    match d.regs.get(i) {
+    match d.regs().get(i) {
         Some(Some((x, y))) => str_new_class(&rstr(d.str).s[*x..*y], str_enc(d.str), vm().c.string),
         _ => Value::NIL,
     }
@@ -908,7 +969,7 @@ fn r_match_op(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let st = if a[0].is_static_sym() { str_from(sym_str(a[0])) } else { expect_str(th, a[0])? };
     broken_check(th, st)?;
     Ok(match re_search(th, s, st, 0, true)? {
-        Some(m) => usz(byte_to_char(st, md(m).regs[0].unwrap().0)),
+        Some(m) => usz(byte_to_char(st, md(m).regs()[0].unwrap().0)),
         None => Value::NIL,
     })
 }
@@ -1092,8 +1153,8 @@ pub(crate) fn name_index(th: &mut Thread, m: Value, k: Value) -> R<Option<usize>
     let n = if k.is_static_sym() { sym_str(k).to_string() } else { str_lossy(k) };
     let d = md(m);
     let mut found = None;
-    for (name, i) in d.names.iter() {
-        if *name == n && (found.is_none() || d.regs.get(*i).is_some_and(|r| r.is_some())) {
+    for (name, i) in d.names().iter() {
+        if *name == n && (found.is_none() || d.regs().get(*i).is_some_and(|r| r.is_some())) {
             found = Some(*i);
         }
     }
@@ -1113,7 +1174,7 @@ fn m_aref(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Ok(i.map_or(Value::NIL, |i| md_group(s, i)));
     }
     let i = expect_int(th, k)?;
-    let n = md(s).regs.len() as i64;
+    let n = md(s).regs().len() as i64;
     let i = if i < 0 { i + n } else { i };
     if i < 0 {
         return Ok(Value::NIL);
@@ -1121,16 +1182,16 @@ fn m_aref(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(md_group(s, i as usize))
 }
 fn m_to_a(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    let n = md(s).regs.len();
+    let n = md(s).regs().len();
     Ok(ary_collect((0..n).map(|i| md_group(s, i))))
 }
 fn m_captures(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    let n = md(s).regs.len();
+    let n = md(s).regs().len();
     Ok(ary_collect((1..n).map(|i| md_group(s, i))))
 }
 fn m_named_captures(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let h = hash_new();
-    for (n, i) in md(s).names.clone() {
+    for (n, i) in md(s).names().to_vec() {
         let v = md_group(s, i);
         let k = str_from(&n);
         if v.truthy() || hash_get(th, h, k)?.is_none() {
@@ -1141,12 +1202,12 @@ fn m_named_captures(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 }
 fn m_pre(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let d = md(s);
-    let (x, _) = d.regs[0].unwrap();
+    let (x, _) = d.regs()[0].unwrap();
     Ok(str_new_class(&rstr(d.str).s[..x], str_enc(d.str), vm().c.string))
 }
 fn m_post(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let d = md(s);
-    let (_, y) = d.regs[0].unwrap();
+    let (_, y) = d.regs()[0].unwrap();
     Ok(str_new_class(&rstr(d.str).s[y..], str_enc(d.str), vm().c.string))
 }
 fn group_arg(th: &mut Thread, s: Value, k: Value) -> R<usize> {
@@ -1154,7 +1215,7 @@ fn group_arg(th: &mut Thread, s: Value, k: Value) -> R<usize> {
         return Ok(name_index(th, s, k)?.unwrap_or(0));
     }
     let i = expect_int(th, k)?;
-    if i < 0 || i as usize >= md(s).regs.len() {
+    if i < 0 || i as usize >= md(s).regs().len() {
         return Err(th.index_error(format!("index {} out of matches", i)));
     }
     Ok(i as usize)
@@ -1162,12 +1223,12 @@ fn group_arg(th: &mut Thread, s: Value, k: Value) -> R<usize> {
 fn m_begin(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let i = group_arg(th, s, a[0])?;
     let d = md(s);
-    Ok(d.regs[i].map_or(Value::NIL, |(x, _)| usz(byte_to_char(d.str, x))))
+    Ok(d.regs()[i].map_or(Value::NIL, |(x, _)| usz(byte_to_char(d.str, x))))
 }
 fn m_end(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let i = group_arg(th, s, a[0])?;
     let d = md(s);
-    Ok(d.regs[i].map_or(Value::NIL, |(_, y)| usz(byte_to_char(d.str, y))))
+    Ok(d.regs()[i].map_or(Value::NIL, |(_, y)| usz(byte_to_char(d.str, y))))
 }
 fn m_offset(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let x = m_begin(th, s, a, b)?;
@@ -1176,11 +1237,16 @@ fn m_offset(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 }
 fn m_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let d = md(s);
+    if !is_regexp(d.re) {
+        // CRuby match_inspect for a String pattern (no Regexp made yet): the raw match
+        let g0 = md_group(s, 0);
+        return Ok(str_from(&format!("#<MatchData: {}>", str_lossy(g0))));
+    }
     let mut out = String::from("#<MatchData ");
     let g0 = md_group(s, 0);
     out.push_str(&inspect_str(th, g0)?);
-    for i in 1..d.regs.len() {
-        let name = d.names.iter().find(|(_, k)| *k == i).map(|(n, _)| n.clone()).unwrap_or_else(|| i.to_string());
+    for i in 1..d.regs().len() {
+        let name = d.names().iter().find(|(_, k)| *k == i).map(|(n, _)| n.clone()).unwrap_or_else(|| i.to_string());
         let g = md_group(s, i);
         out.push_str(&format!(" {}:{}", name, inspect_str(th, g)?));
     }
@@ -1351,7 +1417,7 @@ pub fn init() {
     def(m, "named_captures", -1, m_named_captures);
     def(m, "deconstruct_keys", 1, |th, s, a, _| {
         let h = hash_new();
-        let names = md(s).names.clone();
+        let names = md(s).names().to_vec();
         if a[0].is_nil() {
             for (n, _) in names {
                 let i = name_index(th, s, str_from(&n))?.unwrap_or(0);
@@ -1389,19 +1455,19 @@ pub fn init() {
         if g.is_nil() { return Ok(Value::NIL); }
         Ok(usz(String::from_utf8_lossy(&rstr(g).s).chars().count()))
     });
-    def(m, "names", 0, |_, s, _, _| Ok(ary_collect(md(s).names.iter().map(|(n, _)| str_from(n)))));
+    def(m, "names", 0, |_, s, _, _| Ok(ary_collect(md(s).names().iter().map(|(n, _)| str_from(n)))));
     def(m, "pre_match", 0, m_pre);
     def(m, "post_match", 0, m_post);
     def(m, "begin", 1, m_begin);
     def(m, "end", 1, m_end);
     def(m, "offset", 1, m_offset);
-    def(m, "byteoffset", 1, |th, s, a, _| { let i = group_arg(th, s, a[0])?; let d = md(s); Ok(match d.regs[i] { Some((x, y)) => ary_new(vec![usz(x), usz(y)]), None => ary_new(vec![Value::NIL, Value::NIL]) }) });
-    def(m, "bytebegin", 1, |th, s, a, _| { let i = group_arg(th, s, a[0])?; let d = md(s); Ok(d.regs[i].map_or(Value::NIL, |(x, _)| usz(x))) });
-    def(m, "byteend", 1, |th, s, a, _| { let i = group_arg(th, s, a[0])?; let d = md(s); Ok(d.regs[i].map_or(Value::NIL, |(_, y)| usz(y))) });
+    def(m, "byteoffset", 1, |th, s, a, _| { let i = group_arg(th, s, a[0])?; let d = md(s); Ok(match d.regs()[i] { Some((x, y)) => ary_new(vec![usz(x), usz(y)]), None => ary_new(vec![Value::NIL, Value::NIL]) }) });
+    def(m, "bytebegin", 1, |th, s, a, _| { let i = group_arg(th, s, a[0])?; let d = md(s); Ok(d.regs()[i].map_or(Value::NIL, |(x, _)| usz(x))) });
+    def(m, "byteend", 1, |th, s, a, _| { let i = group_arg(th, s, a[0])?; let d = md(s); Ok(d.regs()[i].map_or(Value::NIL, |(_, y)| usz(y))) });
     def(m, "to_s", 0, |_, s, _, _| Ok(md_group(s, 0)));
     def(m, "inspect", 0, m_inspect);
-    def(m, "size", 0, |_, s, _, _| Ok(usz(md(s).regs.len())));
-    def(m, "length", 0, |_, s, _, _| Ok(usz(md(s).regs.len())));
+    def(m, "size", 0, |_, s, _, _| Ok(usz(md(s).regs().len())));
+    def(m, "length", 0, |_, s, _, _| Ok(usz(md(s).regs().len())));
     def(m, "string", 0, |_, s, _, _| Ok(md(s).str));
     def(m, "regexp", 0, |th, s, _, _| {
         // md_for_str keeps the String pattern: its escaped Regexp is built on first use

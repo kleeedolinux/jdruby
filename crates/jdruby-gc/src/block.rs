@@ -197,6 +197,11 @@ const _: () = assert!(LINE_SIZE / GRANULE == 16 && OFF_FIN_LINES + LINES / 8 <= 
 pub const LS_NONE: u8 = 0;
 pub const LS_FREE: u8 = 1;
 pub const LS_RECYCLABLE: u8 = 2;
+/// gcx2: a partial block with fewer than `heap::dense_lines()` free lines.
+/// Young allocation leaves it alone (small holes: a slow path every few
+/// objects, and a young sweep of a block full of old objects) until the heap
+/// would otherwise grow; a later sweep that finds it sparse moves it back.
+pub const LS_DENSE: u8 = 3;
 /// Initialise metadata of a fresh (zeroed) block.
 pub unsafe fn init_block(b: usize) {
     for i in 0..META_LINES {

@@ -8,7 +8,7 @@ L=~/compat6w/logs/rspec; mkdir -p $L
 R=~/compat6w/src/rspec
 COMPS=""; while [ $# -gt 0 ] && [ "$1" != -- ]; do COMPS="$COMPS $1"; shift; done; [ "$1" = -- ] && shift
 INC="-I$R/rspec-core/lib -I$R/rspec-expectations/lib -I$R/rspec-mocks/lib -I$R/rspec-support/lib"
-CODE="require 'rspec/core'; exit RSpec::Core::Runner.run(ARGV.empty? ? ['spec'] : ARGV)"
+CODE="gem 'diff-lcs', '< 2.0'; require 'rspec/core'; exit RSpec::Core::Runner.run(ARGV + ['spec'])"
 for c in ${COMPS:-rspec-support rspec-expectations rspec-mocks rspec-core}; do
   W=$(mktemp -d /tmp/compat6_rm.XXXX); cp -a $R/. $W/; cd $W/$c
   if [ "${WHO:-both}" != jd ]; then

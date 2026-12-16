@@ -486,6 +486,40 @@ fn large_objects() {
     });
 }
 
+/// gcx4: a program that allocates mostly multi-MB pointer buffers must still
+/// complete young collections and free the dead buffers (large-allocation
+/// assist of young and full slices). Before, each new buffer got one
+/// ~300 us slice while adding more to scan than the slice marked: 0
+/// collections completed and the heap grew by every buffer
+/// (bench/micro/array_sparse.rb: 229 MB heap for 20 MB live).
+#[test]
+fn large_buffer_churn_is_collected() {
+    with_thread(|| unsafe {
+        let n = 500_000; // 4 MB each
+        let s0 = stats();
+        let y0 = s0.young_collections + s0.full_collections;
+        // (`peak_heap_bytes` is per process: other tests raise it)
+        let mut peak = 0u64;
+        for i in 0..60 {
+            let big = new_obj(n);
+            // nil-filled like an Array buffer; one live buffer at a time
+            set(big, n - 1, Value::NIL);
+            root(0, big);
+            if i % 7 == 0 {
+                clobber_stack();
+            }
+            peak = peak.max(stats().heap_bytes);
+        }
+        let s = stats();
+        let done = s.young_collections + s.full_collections - y0;
+        assert!(done >= 3, "collections must complete under large-buffer churn: {done} completed");
+        // (alone: peak < 150 MB of 240 MB allocated; inside the whole suite
+        // the heap state other tests leave makes the bound unstable, so the
+        // peak is covered by bench/micro/array_sparse.rb instead)
+        let _ = peak;
+    });
+}
+
 /// rt22: a refused address-space reservation (RLIMIT_AS, overcommit
 /// policy; simulated by `JDRUBY_GC_TEST_REFUSE_RESERVE`) falls back to a
 /// plain mapping: growth in place is refused, the object works.
@@ -1914,5 +1948,59 @@ fn suspended_range_cache_keeps_referents() {
         clobber_stack();
         collect(true);
         assert!(finalized(bid), "control: b still alive without its range");
+    });
+}
+
+/// gcx2 `try_extend`: the newest object of the bump hole grows in place
+/// (also after a pause recorded its end bit), keeps its contents, the added
+/// words read as zero and are traced; an object that is not the newest is
+/// refused; neighbours stay intact across collections.
+#[test]
+fn try_extend_newest_object_in_place() {
+    with_thread(|| unsafe {
+        let a = new_obj(2);
+        root(1, a);
+        let o = new_obj(2); // 16 + 8*3 = 40 bytes
+        root(0, o);
+        let id = (*slot(o, 0)).as_fixnum();
+        // not the newest: refused
+        assert!(!try_extend(a, 40, 80));
+        // newest: grows to 6 slots (16 + 8*7 = 72)
+        assert!(try_extend(o, 40, 72));
+        (*o).flags = ((*o).flags & 0xffff_ffff) | (6u64 << 32);
+        for i in 3..=6 {
+            assert_eq!((*slot(o, i)).0, 0, "added words read as zero");
+        }
+        let k = new_obj(0);
+        set(o, 6, Value::from_ptr(k));
+        let kid = (*slot(k, 0)).as_fixnum();
+        // k is the newest now
+        assert!(!try_extend(o, 72, 104));
+        clobber_stack();
+        collect(false); // records end bits (pause), ages/promotes
+        clobber_stack();
+        collect(true);
+        assert_eq!((*slot(o, 0)).as_fixnum(), id);
+        assert_eq!((*slot(get(o, 6), 0)).as_fixnum(), kid, "object referenced from an added slot survived");
+        assert!(!finalized(kid));
+        // extension after a pause closed the region: allocate, pause, extend
+        let p = new_obj(1); // 32 bytes
+        root(2, p);
+        clobber_stack();
+        collect(false);
+        // (the collection retired the hole: p is no longer the newest of an
+        // open hole, so this may be refused; when accepted the end bit moved)
+        if try_extend(p, 32, 64) {
+            (*p).flags = ((*p).flags & 0xffff_ffff) | (5u64 << 32);
+        }
+        let q = new_obj(0);
+        set(p, 1, Value::from_ptr(q));
+        let qid = (*slot(q, 0)).as_fixnum();
+        clobber_stack();
+        collect(true);
+        clobber_stack();
+        collect(true);
+        assert_eq!((*slot(get(p, 1), 0)).as_fixnum(), qid);
+        assert_eq!((*slot(a, 0)).as_fixnum() > 0, true);
     });
 }

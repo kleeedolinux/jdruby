@@ -247,6 +247,30 @@ pub fn write_all_fd(fd: i32, mut b: &[u8]) -> Result<(), i32> {
     // small writes go straight through. Only FIFOs: a datagram socket must get the whole
     // message in one call (EMSGSIZE), and regular files never block.
     let stream = b.len() > 4096 && unsafe { fcntl(fd, F_GETFL) } & O_NONBLOCK == 0 && stat_fd(fd).is_ok_and(|s| s.mode & 0o170000 == 0o010000);
+    // A blocking SOCK_STREAM socket: send(MSG_DONTWAIT) and wait for POLLOUT in the scheduler
+    // when the peer's window is full (CRuby sockets are nonblocking + wait): a writer thread
+    // looping `socket.write` blocked the OS thread, i.e. every thread (puma
+    // test_shutdown_body_timeout_bounds_many_streamed_chunked_bodies hung).
+    if unsafe { fcntl(fd, F_GETFL) } & O_NONBLOCK == 0 && stream_socket(fd) {
+        while !b.is_empty() {
+            let n = unsafe { libc::send(fd, b.as_ptr() as *const _, b.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            if n < 0 {
+                let e = errno();
+                if e == 4 {
+                    continue;
+                }
+                if e == 11 {
+                    if wait_fd_sched_r(fd, POLLOUT, -1).is_err() {
+                        return Err(E_SCHED);
+                    }
+                    continue;
+                }
+                return Err(e);
+            }
+            b = &b[n as usize..];
+        }
+        return Ok(());
+    }
     while !b.is_empty() {
         let len = if stream {
             if wait_fd_sched_r(fd, POLLOUT, -1).is_err() {
@@ -274,6 +298,12 @@ pub fn write_all_fd(fd: i32, mut b: &[u8]) -> Result<(), i32> {
         b = &b[n as usize..];
     }
     Ok(())
+}
+/// Is `fd` a connected-stream socket (SOCK_STREAM)? Datagram sockets keep plain write(2).
+fn stream_socket(fd: i32) -> bool {
+    let mut t: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, &mut t as *mut _ as *mut _, &mut len) == 0 && t == libc::SOCK_STREAM }
 }
 /// poll() one fd; returns revents (0 on timeout).
 pub fn wait_fd(fd: i32, ev: i16, timeout_ms: i32) -> i16 {

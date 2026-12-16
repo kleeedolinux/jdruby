@@ -39,7 +39,62 @@ struct GThread {
     /// Parked in `sched_wait` (Thread#status "sleep"); a thread that only
     /// yielded in Thread.pass or has not started yet is runnable ("run").
     blocked: bool,
+    /// Thread#name for the OS (prctl PR_SET_NAME, at most 15 bytes + NUL); empty = unnamed.
+    os_name: [u8; 16],
 }
+
+/// Thread#name= : the VM's OS thread carries the running Ruby thread's name while that
+/// thread runs (CRuby names each native thread; with green threads the one OS thread
+/// takes the name of whoever runs: /proc/self/task/*/comm, puma test_thread_name_linux).
+static mut MAIN_OS_NAME: [u8; 16] = [0; 16];
+static mut CUR_OS_NAME: [u8; 16] = [0; 16];
+pub fn sched_set_os_name(ctx: Value, name: &[u8]) {
+    let mut n = [0u8; 16];
+    let k = name.len().min(15);
+    n[..k].copy_from_slice(&name[..k]);
+    if ctx.is_nil() {
+        unsafe { MAIN_OS_NAME = n };
+    } else if let Some(t) = find(ctx) {
+        t.os_name = n;
+    }
+    if (ctx.is_nil() && current_thread().is_none()) || Some(ctx) == current_thread() {
+        apply_os_name(n);
+    }
+}
+fn apply_os_name(n: [u8; 16]) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if n == CUR_OS_NAME {
+            return;
+        }
+        if CUR_OS_NAME == [0; 16] && MAIN_OS_NAME == [0; 16] && n == [0; 16] {
+            return;
+        }
+        extern "C" {
+            fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32;
+        }
+        let mut want = n;
+        if want == [0; 16] {
+            // unnamed: back to the program name (/proc/self/comm at the first rename)
+            want = ORIG_OS_NAME.get_or_init(|| {
+                let mut o = [0u8; 16];
+                prctl(16 /* PR_GET_NAME */, o.as_mut_ptr() as u64, 0, 0, 0);
+                o
+            }).to_owned();
+        } else {
+            ORIG_OS_NAME.get_or_init(|| {
+                let mut o = [0u8; 16];
+                prctl(16, o.as_mut_ptr() as u64, 0, 0, 0);
+                o
+            });
+        }
+        prctl(15 /* PR_SET_NAME */, want.as_ptr() as u64, 0, 0, 0);
+        CUR_OS_NAME = n;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = n;
+}
+static ORIG_OS_NAME: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
 
 static mut THREADS: Vec<GThread> = Vec::new();
 static mut ROOT_LOCALS: Value = Value::NIL;
@@ -93,7 +148,7 @@ fn owner_thread() -> Option<Value> {
 pub fn sched_spawn(class: Value, f: CoroFn, data: Value) -> Value {
     ONCE.call_once(|| jdruby_gc::add_root_provider(roots));
     let ctx = coro_new(class, f, data);
-    threads().push(GThread { ctx, exc: Value::NIL, value: Value::NIL, done: false, interrupt: Value::NIL, deadline: None, blocked: false });
+    threads().push(GThread { ctx, exc: Value::NIL, value: Value::NIL, done: false, interrupt: Value::NIL, deadline: None, blocked: false, os_name: [0; 16] });
     timer_start(main_thread());
     TIMER_ALIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     ctx
@@ -235,7 +290,19 @@ fn run_one(th: &mut Thread, i: usize) {
         unsafe { PROGRESS = true };
     }
     unsafe { SLICE_START = Some(Instant::now()) };
+    let named = threads()[i].os_name != [0; 16] || unsafe { CUR_OS_NAME != [0; 16] };
+    if named {
+        apply_os_name(threads()[i].os_name);
+    }
     let r = coro_resume(th, ctx, Value::NIL);
+    if named || unsafe { CUR_OS_NAME != [0; 16] } {
+        // back on the driver (main thread, or the thread that ran Thread.pass)
+        let back = match current_thread() {
+            Some(c) => find(c).map(|t| t.os_name).unwrap_or([0; 16]),
+            None => unsafe { MAIN_OS_NAME },
+        };
+        apply_os_name(back);
+    }
     if crate::class::autoloads_active() {
         vm().const_serial += 1;
     }
@@ -494,8 +561,10 @@ pub fn sched_pass(th: &mut Thread) -> R<()> {
             run_one(th, i);
         }
     }
-    // the main thread's Thread.pass is an interrupt check too (trap handlers)
-    sched_run_main_traps(th)
+    // the main thread's Thread.pass is an interrupt check too (trap handlers, and a
+    // Thread#raise from the thread that just ran: Timeout's watcher interrupting a
+    // computing main thread through the time slice, tests/stdlib/compat6_timeout_*.rb)
+    check_interrupt(th)
 }
 /// Time slice (CRuby TIME_QUANTUM: 100 ms; compat4: a thread spinning in a loop starved
 /// every other green thread). Once a green thread exists, a timer OS thread sets
