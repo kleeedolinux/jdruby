@@ -399,6 +399,19 @@ module OpenSSL
         nil
       end
 
+      # [lowest, highest] allowed protocol version (0x303 / 0x304 ...) from min_version /
+      # max_version (Integer or :TLS1_2-style Symbol); nil bound = unlimited
+      def __proto_range
+        conv = lambda do |v|
+          case v
+          when nil then nil
+          when Integer then v
+          else OpenSSL::SSL.const_get(:"#{v.to_s.sub(/\ATLSv/, "TLS")}_VERSION")
+          end
+        end
+        [conv.(@min_version) || 0, conv.(@max_version) || 0xffff]
+      end
+
       # [chain DERs, PKCS#8 key DER]
       def __server_credentials
         raise SSLError, "SSL_CTX_use_certificate: no certificate" unless @cert
@@ -543,11 +556,12 @@ module OpenSSL
       def __handle
         @handle ||= if @server
                       chain, key = @context.__server_credentials
-                      JDTLS.server(@io.fileno, chain, key, @context.alpn_protocols)
+                      JDTLS.server(@io.fileno, chain, key, @context.alpn_protocols, @context.__proto_range)
                     else
                       verify = @context.verify_mode.to_i & VERIFY_PEER != 0
                       JDTLS.new(@io.fileno, @hostname || (@io.remote_address.ip_address rescue nil), verify,
-                                verify ? @context.__roots : nil, @context.alpn_protocols)
+                                verify ? @context.__roots : nil, @context.alpn_protocols,
+                                @context.verify_hostname ? true : false, @context.__proto_range)
                     end
       end
       private :__handle
@@ -631,7 +645,12 @@ module OpenSSL
 
       def syswrite(s) = JDTLS.write(__handle, s.to_s.b)
       def write(*s) = s.sum { |x| syswrite(x) }
-      def write_nonblock(s, exception: true) = syswrite(s)
+      def write_nonblock(s, exception: true)
+        r = JDTLS.write(__handle, s.to_s.b, true)
+        return r unless r == :wait_writable
+        return r unless exception
+        raise SSLErrorWaitWritable, "write would block"
+      end
       def <<(s) = (write(s); self)
       def print(*a) = (write(*a.map(&:to_s)); nil)
       def puts(*a)

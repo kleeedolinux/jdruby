@@ -15,9 +15,9 @@ const NIL: u64 = abi::NIL_BITS;
 const TRUE: u64 = abi::TRUE_BITS;
 const FALSE: u64 = abi::FALSE_BITS;
 const UNDEF: u64 = abi::UNDEF_BITS;
-/// Byte offset of the captured env in the runtime's `RProc`
-/// (`jdruby_runtime::PROC_ENV_OFFSET`, announced by worker rt).
-pub const PROC_ENV_OFFSET: usize = 24;
+/// Byte offset of the captured env in the runtime's `RProc` (object
+/// layout: jdruby-abi meta.rs `OBJ_BASE_SIZE`).
+pub use jdruby_abi::PROC_ENV_OFFSET;
 use jdruby_abi::{OBJ_SLOTS_OFFSET, THREAD_KW_OFFSET, THREAD_STACK_LIMIT_OFFSET};
 
 #[derive(Clone, Debug, Default)]
@@ -183,6 +183,8 @@ struct ModCx<'a> {
     syms: Vec<String>,
     ncc: u32,
     nsc: u32,
+    /// Per-site fstring slots of frozen literals (`@{pre}fs{i}`, 0 = not yet resolved).
+    nfs: u32,
     /// Interned-value arrays to fill in init: (global, sym indices).
     sym_arrays: Vec<(String, Vec<usize>)>,
     /// Lazy modules (`EmitOpts::only`) intern / emit only what they use.
@@ -225,6 +227,7 @@ pub fn emit_module(p: &Program, opts: &EmitOpts) -> String {
         syms: p.symbols.clone(),
         ncc: 0,
         nsc: 0,
+        nfs: 0,
         sym_arrays: vec![],
         used_syms: Default::default(),
         used_strs: Default::default(),
@@ -393,7 +396,9 @@ pub fn emit_module(p: &Program, opts: &EmitOpts) -> String {
             pr.post,
             pr.kw.len(),
             f.env_slots.len(),
-            if f.full_env { abi::FUNC_FULL_ENV } else { 0 }
+            (if f.full_env { abi::FUNC_FULL_ENV } else { 0 })
+                | (if jdruby_ir::blkesc::blk_noescape(p, fi, f) { abi::FUNC_BLK_NOESCAPE } else { 0 })
+                | (if jdruby_ir::blkesc::blk_lazy_env(p, fi, f) { abi::FUNC_BLK_LAZY_ENV } else { 0 })
         );
         if let Some(r) = under[fi] {
             if r == fi {
@@ -454,6 +459,9 @@ go:
     }
     for i in 0..m.nsc {
         let _ = writeln!(head, "@{pre}sc{i} = internal global [2 x i64] zeroinitializer");
+    }
+    for i in 0..m.nfs {
+        let _ = writeln!(head, "@{pre}fs{i} = internal global i64 0");
     }
     let n = names(opts);
     let _ = writeln!(head, "@{pre}redefp = internal global ptr null");
@@ -541,10 +549,17 @@ go:
     head
 }
 
-/// Replaces `@{pre}meta{k}` by the absolute address of the parent's meta.
+/// Replaces `@{pre}meta{k}` by the parent's meta. cg25: as the external
+/// symbol `@{pre}xm{k}` (see `ext_meta_sym`), resolved at link time, NOT as an
+/// absolute address: the module text is the key of the persistent code cache
+/// (oop_server.rs `cache`), and addresses (ASLR, heap) made every warm run
+/// miss it (11 tier-2 compiles of every Rails boot went to the server again).
+/// `JDRUBY_JIT_ABS_META=1` restores the absolute form.
 fn subst_metas(text: &str, pre: &str, addrs: &[(usize, u64)]) -> String {
+    let abs = std::env::var("JDRUBY_JIT_ABS_META").as_deref() == Ok("1");
     let pat = format!("@{pre}meta");
     let mut out = String::with_capacity(text.len());
+    let mut used: Vec<usize> = vec![];
     let mut rest = text;
     while let Some(i) = rest.find(&pat) {
         out.push_str(&rest[..i]);
@@ -552,13 +567,54 @@ fn subst_metas(text: &str, pre: &str, addrs: &[(usize, u64)]) -> String {
         let nd = after.bytes().take_while(|b| b.is_ascii_digit()).count();
         let k: usize = after[..nd].parse().unwrap_or(usize::MAX);
         match addrs.iter().find(|a| a.0 == k) {
-            Some((_, a)) => out.push_str(&format!("inttoptr (i64 {a} to ptr)")),
+            Some((_, a)) if abs => out.push_str(&format!("inttoptr (i64 {a} to ptr)")),
+            Some(_) => {
+                out.push_str(&format!("@{}", ext_meta_sym(pre, k)));
+                if !used.contains(&k) {
+                    used.push(k);
+                }
+            }
             None => out.push_str(&rest[i..i + pat.len() + nd]),
         }
         rest = &after[nd..];
     }
     out.push_str(rest);
+    used.sort_unstable();
+    for k in used {
+        let _ = writeln!(out, "@{} = external global i8, align 8", ext_meta_sym(pre, k));
+    }
     out
+}
+
+/// Name of the external symbol standing for parent meta `k` in a module
+/// emitted with `EmitOpts::only` (`subst_metas`).
+pub fn ext_meta_sym(pre: &str, k: usize) -> String {
+    format!("{pre}xm{k}")
+}
+
+/// The text of `subst_metas` with the absolute form (in-process MCJIT,
+/// which resolves no data symbols of ours).
+pub fn abs_metas(text: String, opts: &EmitOpts) -> String {
+    let Some((_, addrs)) = &opts.only else { return text };
+    let mut t = text;
+    // longest index first: `xm1` must not eat the start of `xm10`
+    let mut v = addrs.clone();
+    v.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+    for &(k, a) in &v {
+        let s = ext_meta_sym(&opts.prefix, k);
+        let decl = format!("@{s} = external global i8, align 8\n");
+        if t.contains(&decl) {
+            t = t.replace(&decl, "").replace(&format!("@{s}"), &format!("inttoptr (i64 {a} to ptr)"));
+        }
+    }
+    t
+}
+
+/// Address for an `ext_meta_sym` name of `opts` (linker / MCJIT mapping).
+pub fn ext_meta_addr(opts: &EmitOpts, name: &str) -> Option<usize> {
+    let (_, addrs) = opts.only.as_ref()?;
+    let k: usize = name.strip_prefix(opts.prefix.as_str())?.strip_prefix("xm")?.parse().ok()?;
+    addrs.iter().find(|a| a.0 == k).map(|a| a.1 as usize)
 }
 
 const PRELUDE: &str = r#"
@@ -846,6 +902,10 @@ struct FnCx<'m, 'a> {
     exc: String,
     max_args: usize,
     nscratch: u32,
+    /// yj5: frame slots `%spk{i}` for block literals built as stack procs.
+    nspk: u32,
+    /// The stack proc of the call being emitted (closed after the call).
+    spk_live: Option<String>,
     // ---- typed block versions (see jdruby_opt::types) ----
     info: Option<jdruby_opt::types::FnInfo>,
     /// Emitting a specialised version.
@@ -944,16 +1004,22 @@ const PURE_CALLS: &[&str] = &[
     "@jd_rt_str_new(",
     "@jd_rt_array_new(",
     "@jd_rt_env_new(",
+    "@jd_rt_env_frame(",
     "@jd_rt_make_proc(",
     "@jd_rt_ivar_get(",
 ];
 
+/// yj7: functions whose Env may live in their native frame (same rule as
+/// jdruby-interp decode: 1..=32 slots, methods and blocks; eval roots and
+/// class bodies keep a heap Env).
+fn stack_env_fn(f: &Function) -> bool {
+    !f.env_slots.is_empty() && f.env_slots.len() <= 32 && matches!(f.kind, FuncKind::Method | FuncKind::Block | FuncKind::Lambda)
+}
+const STACK_ENV_SLOTS_OFF: usize = abi::ENV_SLOTS_OFFSET;
+
 /// Inline Array layout (jdruby-runtime buf.rs GCVEC_*; obj.rs ARY_INLINE_MAX).
 const ARY_INLINE_MAX: usize = 16;
-const ARY_PTR_OFFSET: usize = 24;
-const ARY_LEN_OFFSET: usize = 32;
-const ARY_CAP_OFFSET: usize = 36;
-const ARY_INLINE_OFFSET: usize = 40;
+use jdruby_abi::{ARY_CAP_OFFSET, ARY_INLINE_OFFSET, ARY_LEN_OFFSET, ARY_PTR_OFFSET};
 /// `Kind::Array` header flags (jdruby-abi object.rs).
 const KIND_ARRAY: u64 = 7;
 /// `JDRUBY_NOINLALLOC=1`: always allocate literals through the runtime.
@@ -961,6 +1027,19 @@ fn inline_alloc_off() -> bool {
     use std::sync::OnceLock;
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var_os("JDRUBY_NOINLALLOC").is_some())
+}
+/// yj5 `JDRUBY_STACK_PROC=1` (read at emit time): block literals passed to a
+/// call are built in a frame slot (`jd_rt_stack_proc_make`); calls through
+/// an inline cache pass them on only to entries that may keep them
+/// (`blk_ok` byte, else `jd_rt_blk_pass`). Returns (on, check mode).
+fn stack_proc_emit() -> (bool, bool) {
+    use std::sync::OnceLock;
+    static V: OnceLock<(bool, bool)> = OnceLock::new();
+    *V.get_or_init(|| {
+        let on = |k: &str| std::env::var(k).map_or(false, |v| v == "1");
+        // yj6: default ON (JDRUBY_STACK_PROC=0 kills), as call.rs stack_proc_init
+        (std::env::var("JDRUBY_STACK_PROC").map_or(true, |v| v != "0"), on("JDRUBY_STACK_PROC_CHECK"))
+    })
 }
 
 /// Register states inside a specialised version.
@@ -977,7 +1056,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let f = &m.p.funcs[fi];
         let mut info = jdruby_opt::types::analyze(m.p, f);
         // generic copy behind scalar-replacement exits: no typed versions
-        let cold = generic_copy(f);
+        let cold = cold_blocks(f);
         for (b, &c) in cold.iter().enumerate() {
             if c {
                 info.in_loop[b] = false;
@@ -1028,6 +1107,8 @@ impl<'m, 'a> FnCx<'m, 'a> {
             exc: "exit_undef".into(),
             max_args: 1,
             nscratch: 0,
+            nspk: 0,
+            spk_live: None,
             info: if on { Some(info) } else { None },
             spec: false,
             st: vec![],
@@ -1575,9 +1656,51 @@ impl<'m, 'a> FnCx<'m, 'a> {
             Some(BlockArg::Literal(fid)) => {
                 let (code, meta) = self.fnref(*fid);
                 let env = self.env_for_child().to_string();
+                if stack_proc_emit().0 {
+                    let slot = format!("%spk{}", self.nspk);
+                    self.nspk += 1;
+                    let v = self.call("jd_rt_stack_proc_make", &["%th".into(), "%fr".into(), code, meta, env, slot]);
+                    self.spk_live = Some(v.clone());
+                    return v;
+                }
                 self.call("jd_rt_make_proc", &["%th".into(), "%fr".into(), code, meta, env, "0".into()])
             }
         }
+    }
+    /// After the call a stack proc was passed to (normal and exception
+    /// return alike, before `check`): CHECK mode closes it. Without CHECK
+    /// nothing is needed: the slot simply dies with the frame (or is
+    /// rebuilt by the next execution of the literal).
+    fn stack_proc_close(&mut self) {
+        if let Some(v) = self.spk_live.take() {
+            if stack_proc_emit().1 {
+                self.call("jd_rt_stack_proc_exit", &[v]);
+            }
+        }
+    }
+    /// `blk` as passed to cached entry `me` (a stack proc only if `me` may
+    /// receive it): inline test of the entry's `blk_ok` byte, else the
+    /// runtime decides (`jd_rt_blk_pass`).
+    fn blk_for_me(&mut self, me: &str, blk: &str) -> String {
+        if self.spk_live.as_deref() != Some(blk) {
+            return blk.to_string();
+        }
+        let k = self.load_byte(me, abi::ME_KIND_OFFSET + 1);
+        let ok = self.tmp();
+        self.line(&format!("{ok} = icmp ne i8 {k}, 0"));
+        let here = self.label();
+        let lslow = self.label();
+        let lj = self.label();
+        self.line(&format!("br label %{here}"));
+        self.start(&here);
+        self.line(&format!("br i1 {ok}, label %{lj}, label %{lslow}, !prof !2"));
+        self.start(&lslow);
+        let e = self.call("jd_rt_blk_pass", &[me.to_string(), blk.to_string()]);
+        self.line(&format!("br label %{lj}"));
+        self.start(&lj);
+        let v = self.tmp();
+        self.line(&format!("{v} = phi i64 [ {blk}, %{here} ], [ {e}, %{lslow} ]"));
+        v
     }
     fn const_base(&mut self, b: ConstBase) -> String {
         match b {
@@ -1588,6 +1711,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
     /// Pointer to the env `depth` function-levels up.
     fn env_at(&mut self, depth: u32) -> String {
         if depth == 0 {
+            if stack_env_fn(self.f) {
+                return self.env_fwd("%myenv");
+            }
             return "%myenv".into();
         }
         // Count env hops: ancestors 1..depth-1 that own an env.
@@ -1606,7 +1732,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 None => hops += 1,
             }
         }
-        let mut e = "%outer".to_string();
+        let mut e = self.env_fwd("%outer");
         for _ in 0..hops {
             let pp = self.tmp();
             self.line(&format!("{pp} = inttoptr i64 {e} to ptr"));
@@ -1614,9 +1740,28 @@ impl<'m, 'a> FnCx<'m, 'a> {
             self.line(&format!("{g} = getelementptr inbounds i8, ptr {pp}, i64 {}", abi::ENV_PARENT_OFFSET));
             let n = self.tmp();
             self.line(&format!("{n} = load i64, ptr {g}"));
-            e = n;
+            e = self.env_fwd(&n);
         }
         e
+    }
+    /// yj7: `e`, or the heap copy of a materialised frame Env (jdruby-runtime
+    /// call.rs env_live: ENV_FWD = header bit 32, copy in the class word).
+    fn env_fwd(&mut self, e: &str) -> String {
+        let pp = self.tmp();
+        self.line(&format!("{pp} = inttoptr i64 {e} to ptr"));
+        let fl = self.tmp();
+        self.line(&format!("{fl} = load i64, ptr {pp}"));
+        let b = self.tmp();
+        self.line(&format!("{b} = and i64 {fl}, {}", 1u64 << 32));
+        let c = self.tmp();
+        self.line(&format!("{c} = icmp ne i64 {b}, 0"));
+        let cp = self.tmp();
+        self.line(&format!("{cp} = getelementptr inbounds i8, ptr {pp}, i64 8"));
+        let cl = self.tmp();
+        self.line(&format!("{cl} = load i64, ptr {cp}"));
+        let r = self.tmp();
+        self.line(&format!("{r} = select i1 {c}, i64 {cl}, i64 {e}"));
+        r
     }
     fn env_slot_ptr(&mut self, depth: u32, slot: u32) -> String {
         let e = self.env_at(depth);
@@ -2013,13 +2158,13 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let l2 = self.label();
         self.line(&format!("br i1 {c}, label %{l2}, label %{lfail}, !prof !2"));
         self.start(&l2);
-        let pp = self.load_field(a, 24);
+        let pp = self.load_field(a, ARY_PTR_OFFSET);
         let p = self.tmp();
         self.line(&format!("{p} = inttoptr i64 {pp} to ptr"));
         let p8 = self.tmp();
         self.line(&format!("{p8} = inttoptr i64 {a} to ptr"));
         let lp = self.tmp();
-        self.line(&format!("{lp} = getelementptr inbounds i8, ptr {p8}, i64 32"));
+        self.line(&format!("{lp} = getelementptr inbounds i8, ptr {p8}, i64 {ARY_LEN_OFFSET}"));
         let l32 = self.tmp();
         self.line(&format!("{l32} = load i32, ptr {lp}"));
         let len = self.tmp();
@@ -2132,7 +2277,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let p8 = self.tmp();
         self.line(&format!("{p8} = inttoptr i64 {a} to ptr"));
         let cp = self.tmp();
-        self.line(&format!("{cp} = getelementptr inbounds i8, ptr {p8}, i64 36"));
+        self.line(&format!("{cp} = getelementptr inbounds i8, ptr {p8}, i64 {ARY_CAP_OFFSET}"));
         let cap = self.tmp();
         self.line(&format!("{cap} = load i32, ptr {cp}"));
         let cap64 = self.tmp();
@@ -2151,7 +2296,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let n32 = self.tmp();
         self.line(&format!("{n32} = trunc i64 {n1} to i32"));
         let lp = self.tmp();
-        self.line(&format!("{lp} = getelementptr inbounds i8, ptr {p8}, i64 32"));
+        self.line(&format!("{lp} = getelementptr inbounds i8, ptr {p8}, i64 {ARY_LEN_OFFSET}"));
         self.line(&format!("store i32 {n32}, ptr {lp}"));
         let h = self.heap_test(v);
         let lb = self.label();
@@ -2680,6 +2825,32 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 let fl = (*binary as u32) | ((*frozen as u32) << 1);
                 self.m.used_strs.insert(s.0 as usize);
                 let g = format!("@{}str{}", self.m.pre, s.0);
+                if *frozen && fstr_cache() {
+                    // frozen literal: the pinned, immortal fstring, resolved
+                    // once into a per-site slot (no GC root needed: the
+                    // fstring table roots it; entry.rs `fstring`)
+                    let slot = format!("@{}fs{}", self.m.pre, self.m.nfs);
+                    self.m.nfs += 1;
+                    let l0 = self.label();
+                    let ls = self.label();
+                    let lj = self.label();
+                    self.line(&format!("br label %{l0}"));
+                    self.start(&l0);
+                    let x = self.tmp();
+                    self.line(&format!("{x} = load i64, ptr {slot}"));
+                    let nz = self.tmp();
+                    self.line(&format!("{nz} = icmp ne i64 {x}, 0"));
+                    self.line(&format!("br i1 {nz}, label %{lj}, label %{ls}, !prof !2"));
+                    self.start(&ls);
+                    let v = self.call("jd_rt_str_new", &[th(), g, len.to_string(), fl.to_string()]);
+                    self.line(&format!("store i64 {v}, ptr {slot}"));
+                    self.line(&format!("br label %{lj}"));
+                    self.start(&lj);
+                    let p = self.tmp();
+                    self.line(&format!("{p} = phi i64 [ {x}, %{l0} ], [ {v}, %{ls} ]"));
+                    self.set(*dst, &p);
+                    return;
+                }
                 let v = self.call("jd_rt_str_new", &[th(), g, len.to_string(), fl.to_string()]);
                 self.set(*dst, &v);
             }
@@ -2986,6 +3157,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 } else {
                     self.call("jd_rt_send", &send_args)
                 };
+                self.stack_proc_close();
                 self.check(&v);
                 self.set(*dst, &v);
             }
@@ -3004,6 +3176,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 };
                 let av = self.argv(args);
                 let v = self.call("jd_rt_super", &[th(), fr(), args.len().to_string(), av, b, fl.to_string()]);
+                self.stack_proc_close();
                 self.check(&v);
                 self.set(*dst, &v);
             }
@@ -3087,9 +3260,38 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 self.check(&v);
                 self.set(*dst, &v);
             }
-            Inst::Regexp { dst, src, opts } => {
+            Inst::Regexp { dst, src, opts, site } if *opts & jdruby_ir::RE_STATIC != 0 && re_cache() => {
+                // constant literal (cg23): the shared, pinned and rooted
+                // Regexp (runtime assume.rs `jd_rt_regexp_lit`), resolved
+                // once into a per-site slot like frozen string literals
+                let slot = format!("@{}fs{}", self.m.pre, self.m.nfs);
+                self.m.nfs += 1;
+                let l0 = self.label();
+                let ls = self.label();
+                let lj = self.label();
+                self.line(&format!("br label %{l0}"));
+                self.start(&l0);
+                let x = self.tmp();
+                self.line(&format!("{x} = load i64, ptr {slot}"));
+                let nz = self.tmp();
+                self.line(&format!("{nz} = icmp ne i64 {x}, 0"));
+                self.line(&format!("br i1 {nz}, label %{lj}, label %{ls}, !prof !2"));
+                self.start(&ls);
                 let s = self.get(*src);
-                let v = self.call("jd_rt_regexp_new", &[th(), s, opts.to_string()]);
+                let v = self.call("jd_rt_regexp_lit", &[th(), s, (((*site as u64) << 32) | *opts as u64).to_string()]);
+                self.check(&v);
+                self.line(&format!("store i64 {v}, ptr {slot}"));
+                self.line(&format!("br label %{lj}"));
+                self.start(&lj);
+                // (the slow path ends in check()'s block: reload, no phi)
+                let p = self.tmp();
+                self.line(&format!("{p} = load i64, ptr {slot}"));
+                self.set(*dst, &p);
+            }
+            Inst::Regexp { dst, src, opts, .. } => {
+                let s = self.get(*src);
+                // (jd_rt_regexp_lit without RE_STATIC: a new, frozen Regexp)
+                let v = self.call("jd_rt_regexp_lit", &[th(), s, (*opts & !jdruby_ir::RE_STATIC).to_string()]);
                 self.check(&v);
                 self.set(*dst, &v);
             }
@@ -3241,6 +3443,93 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 self.line(&format!("{c} = icmp eq i64 {s}, {NIL}"));
                 let r = self.tmp();
                 self.line(&format!("{r} = select i1 {c}, i64 {TRUE}, i64 {FALSE}"));
+                self.set(*dst, &r);
+            }
+            Inst::IsType { dst, src, ty } => {
+                // `T === src` without dispatch: immediate tag test, then the
+                // heap kind byte (Header.flags bits 0..8) when it is a pointer
+                // In a specialised version the type may be known: no test,
+                // and above all no boxing of a raw double.
+                let known = if self.spec {
+                    match (self.stv(*src), ty) {
+                        (ST_FIX, DeclTy::Integer) | (ST_FLO | ST_FLOB, DeclTy::Float) => Some(true),
+                        (ST_FIX | ST_FLO | ST_FLOB, DeclTy::Integer | DeclTy::Float | DeclTy::String | DeclTy::Array | DeclTy::Nil) => Some(false),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(k) = known {
+                    self.set(*dst, &(if k { TRUE } else { FALSE }).to_string());
+                    return;
+                }
+                let s = self.get(*src);
+                let (imm, kind): (Option<String>, Option<u8>) = match ty {
+                    DeclTy::Integer => (Some(format!("and i64 {s}, {}", abi::FIXNUM_FLAG)), Some(abi::Kind::Bignum as u8)),
+                    DeclTy::Float => {
+                        let m = self.tmp();
+                        self.line(&format!("{m} = and i64 {s}, {}", abi::FLONUM_MASK));
+                        (Some(format!("xor i64 {m}, {}", abi::FLONUM_FLAG ^ 1)), Some(abi::Kind::Float as u8))
+                    }
+                    DeclTy::String => (None, Some(abi::Kind::String as u8)),
+                    DeclTy::Array => (None, Some(abi::Kind::Array as u8)),
+                    DeclTy::Nil => (Some(format!("icmp eq i64 {s}, {NIL}")), None),
+                    DeclTy::Untyped => (None, None),
+                };
+                // immediate part as i1
+                let ib = match (&imm, ty) {
+                    (Some(e), DeclTy::Nil) => {
+                        let c = self.tmp();
+                        self.line(&format!("{c} = {e}"));
+                        c
+                    }
+                    (Some(e), DeclTy::Float) => {
+                        // (s & MASK) ^ (FLAG ^ 1) == 1  <=>  (s & MASK) == FLAG
+                        let x = self.tmp();
+                        self.line(&format!("{x} = {e}"));
+                        let c = self.tmp();
+                        self.line(&format!("{c} = icmp eq i64 {x}, 1"));
+                        c
+                    }
+                    (Some(e), _) => {
+                        let x = self.tmp();
+                        self.line(&format!("{x} = {e}"));
+                        let c = self.tmp();
+                        self.line(&format!("{c} = icmp ne i64 {x}, 0"));
+                        c
+                    }
+                    (None, _) => if matches!(ty, DeclTy::Untyped) { "true".to_string() } else { "false".to_string() },
+                };
+                let res = if let Some(k) = kind {
+                    // cg21: a passing immediate skips the heap test
+                    // (short circuit, likely), then the kind byte
+                    let l0 = self.label();
+                    let ln = self.label();
+                    let lh = self.label();
+                    let lj = self.label();
+                    self.line(&format!("br label %{l0}"));
+                    self.start(&l0);
+                    self.line(&format!("br i1 {ib}, label %{lj}, label %{ln}, !prof !2"));
+                    self.start(&ln);
+                    let h = self.heap_test(&s);
+                    self.line(&format!("br i1 {h}, label %{lh}, label %{lj}"));
+                    self.start(&lh);
+                    let p = self.tmp();
+                    self.line(&format!("{p} = inttoptr i64 {s} to ptr"));
+                    let kb = self.tmp();
+                    self.line(&format!("{kb} = load i8, ptr {p}"));
+                    let kc = self.tmp();
+                    self.line(&format!("{kc} = icmp eq i8 {kb}, {k}"));
+                    self.line(&format!("br label %{lj}"));
+                    self.start(&lj);
+                    let ph = self.tmp();
+                    self.line(&format!("{ph} = phi i1 [ true, %{l0} ], [ false, %{ln} ], [ {kc}, %{lh} ]"));
+                    ph
+                } else {
+                    ib
+                };
+                let r = self.tmp();
+                self.line(&format!("{r} = select i1 {res}, i64 {TRUE}, i64 {FALSE}"));
                 self.set(*dst, &r);
             }
             Inst::Line(n) if self.cur_fr != "%fr" => {
@@ -3591,6 +3880,8 @@ impl<'m, 'a> FnCx<'m, 'a> {
             let lc = self.label();
             self.line(&format!("br i1 {ok}, label %{lu}, label %{lh}, !prof !2"));
             self.start(&lu);
+            // (lu has no phi users: extra blocks here are fine)
+            let ublk = self.blk_for_me("%data", blk);
             let sp = self.tmp();
             self.line(&format!("{sp} = call i64 @llvm.read_register.i64(metadata !3)"));
             let lp = self.tmp();
@@ -3615,7 +3906,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 a.push_str(&format!(", i64 {x}"));
             }
             let d = self.tmp();
-            self.line(&format!("{d} = call i64 {target}r(ptr %th, i64 {r}, i64 {blk}, i64 %data{a})"));
+            self.line(&format!("{d} = call i64 {target}r(ptr %th, i64 {r}, i64 {ublk}, i64 %data{a})"));
             self.line(&format!("br label %{lj}"));
             uniq_in = Some((d, lc));
             // the cache path below calls through the entry's code pointer
@@ -3801,6 +4092,11 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.line(&format!("{mep} = getelementptr inbounds i64, ptr {cc}, i64 2"));
         let me = self.tmp();
         self.line(&format!("{me} = load i64, ptr {mep}"));
+        // a stack proc goes on only to entries that may receive it (adds
+        // blocks: the phi predecessor of the plain call is `ldc` below)
+        let blk_in = blk;
+        let blk_s = self.blk_for_me(&me, blk_in);
+        let blk = blk_s.as_str();
         let fp = self.tmp();
         self.line(&format!("{fp} = getelementptr inbounds i64, ptr {cc}, i64 3"));
         let f = self.tmp();
@@ -3870,9 +4166,17 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.line(&format!(
             "{dv} = call i64 {f}(ptr %th, i64 {r}, i64 {argc}, ptr {av}, i64 {blk}, i64 {me})"
         ));
+        let ldc = if blk != blk_in {
+            let l = self.label();
+            self.line(&format!("br label %{l}"));
+            self.start(&l);
+            l
+        } else {
+            ld
+        };
         self.line(&format!("br label %{lj}"));
         self.start(&ls);
-        self.direct_call_tail(dv, ld, ls, pick, send_args, attr_in, lj)
+        self.direct_call_tail(dv, ldc, ls, pick, send_args, attr_in, lj)
     }
 
     fn direct_call_tail(
@@ -3964,7 +4268,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 let c = self.tmp();
                 self.line(&format!("{c} = icmp ne i64 {m}, 0"));
                 let (lt, le) = (self.edge(*then), self.edge(*els));
-                self.line(&format!("br i1 {c}, label %{lt}, label %{le}"));
+                // `#:` entry check: the raising side is cold (cg21)
+                let chk = matches!(self.f.blocks.get(self.cur.0).and_then(|b| b.insts.last()), Some(Inst::IsType { dst, .. }) if dst == cond);
+                self.line(&format!("br i1 {c}, label %{lt}, label %{le}{}", if chk { ", !prof !2" } else { "" }));
             }
             Term::BranchUndef { reg, then, els } => {
                 let v = self.get(*reg);
@@ -4202,6 +4508,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
             }
         }
         let _ = writeln!(o, "  %argbuf = alloca [{} x i64]", self.max_args);
+        for s in 0..self.nspk {
+            let _ = writeln!(o, "  %spk{s} = alloca [{} x i8], align 16", abi::rtfns::STACK_PROC_SLOT);
+        }
         if self.ndeopt > 0 {
             let _ = writeln!(o, "  %dregs = alloca [{} x i64]", f.nregs.max(1));
         }
@@ -4370,7 +4679,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
             }
         }
         o.push_str(&pc);
-        if !f.env_slots.is_empty() {
+        if stack_env_fn(f) {
+            // yj7: frame Env (jdruby-runtime call.rs stack_env_make; the
+            // runtime picks the heap when JDRUBY_STACK_ENV is off)
+            let n = f.env_slots.len();
+            let _ = writeln!(o, "  %senv = alloca [{} x i64], align 16", STACK_ENV_SLOTS_OFF / 8 + n + 1);
+            let _ = writeln!(o, "  %myenv = call i64 @jd_rt_env_frame(ptr %th, ptr %senv, i64 %outer, i64 {n})");
+            o.push_str("  store i64 %myenv, ptr %fp4\n");
+        } else if !f.env_slots.is_empty() {
             let _ = writeln!(
                 o,
                 "  %myenv = call i64 @jd_rt_env_new(ptr %th, i64 %outer, i64 {})",
@@ -4415,6 +4731,20 @@ impl<'m, 'a> FnCx<'m, 'a> {
 
 /// Unique-definition self-recursive direct calls (cg14, `direct_call`);
 /// `JDRUBY_UNIQ_CALLS=0` disables.
+/// Per-site fstring slots for frozen literals (`JDRUBY_FSTR_CACHE=0`: off;
+/// same switch as jdruby-interp `fstr_cache`).
+fn fstr_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JDRUBY_FSTR_CACHE").as_deref() != Ok("0"))
+}
+
+/// Per-site slots for constant regexp literals (default on, `JDRUBY_RE_CACHE=0`: off;
+/// same switch as jdruby-runtime `assume::re_cache`).
+fn re_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JDRUBY_RE_CACHE").as_deref() != Ok("0"))
+}
+
 fn uniq_calls() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("JDRUBY_UNIQ_CALLS").as_deref() != Ok("0"))
@@ -4624,8 +4954,10 @@ fn generic_copy(f: &Function) -> Vec<bool> {
     let n = f.blocks.len();
     let mut exit = vec![false; n];
     for b in &f.blocks {
-        if let (Some(Inst::InlineCheck { dst, .. } | Inst::NewCheck { dst, .. }), Term::Branch { cond, els, .. }) =
-            (b.insts.last(), &b.term)
+        if let (
+            Some(Inst::InlineCheck { dst, .. } | Inst::NewCheck { dst, .. } | Inst::IsType { dst, .. }),
+            Term::Branch { cond, els, .. },
+        ) = (b.insts.last(), &b.term)
         {
             let e = &f.blocks[els.0 as usize];
             if dst == cond
@@ -4667,6 +4999,22 @@ fn generic_copy(f: &Function) -> Vec<bool> {
         }
     }
     seen.iter().map(|s| !s).collect()
+}
+
+/// `generic_copy` plus the raising side of every `#:` entry check (cg21):
+/// it only builds a message and raises, so it is emitted compact (runtime
+/// calls) or, with deopt, as a stub that finishes in the interpreter.
+fn cold_blocks(f: &Function) -> Vec<bool> {
+    let mut cold = generic_copy(f);
+    for b in &f.blocks {
+        if let (Some(Inst::IsType { dst, .. }), Term::Branch { cond, els, .. }) = (b.insts.last(), &b.term) {
+            let e = els.0 as usize;
+            if dst == cond && e < cold.len() && matches!(f.blocks[e].term, Term::Raise(_)) && f.blocks[e].handler.is_none() {
+                cold[e] = true;
+            }
+        }
+    }
+    cold
 }
 
 /// Current frame slot at the entry of every block (`FramePush`/`FrameSet`

@@ -43,6 +43,50 @@ pub fn format_syntax_errors(diags: &[Diagnostic]) -> String {
     s
 }
 
+/// CRuby 4.0's SyntaxError message (prism's pm_parse_errors_format): "syntax error(s) found",
+/// then the error lines (`> N | src`) with two lines of context before and after (`  N | src`)
+/// and a caret line per error (`  | ^~~~ message`); errors at the same position are listed in
+/// reverse parser order. Returns (line of the first error, its column, message).
+fn format_prism_errors(source: &[u8], base: i32, mut errs: Vec<(i32, u32, usize, String)>) -> (i32, u32, String) {
+    let mut idx: Vec<usize> = (0..errs.len()).collect();
+    idx.sort_by(|&a, &b| (errs[a].0, errs[a].1).cmp(&(errs[b].0, errs[b].1)).then(b.cmp(&a)));
+    let sorted: Vec<(i32, u32, usize, String)> = idx.iter().map(|&i| std::mem::take(&mut errs[i])).collect();
+    let mut lines: Vec<&[u8]> = source.split(|&c| c == b'\n').collect();
+    if lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let last = base + lines.len() as i32 - 1;
+    let src_of = |n: i32| -> String {
+        let i = (n - base) as usize;
+        let l = lines.get(i).copied().unwrap_or(b"");
+        String::from_utf8_lossy(l.strip_suffix(b"\r").unwrap_or(l)).into_owned()
+    };
+    let mut shown: Vec<i32> = Vec::new();
+    for e in &sorted {
+        for n in (e.0 - 2)..=(e.0 + 2) {
+            if n >= base && (n <= last || n == e.0) && !shown.contains(&n) {
+                shown.push(n);
+            }
+        }
+    }
+    shown.sort();
+    let w = shown.iter().map(|n| n.to_string().len()).max().unwrap_or(1);
+    let mut out = format!("syntax error{} found", if sorted.len() > 1 { "s" } else { "" });
+    for &n in &shown {
+        let here: Vec<&(i32, u32, usize, String)> = sorted.iter().filter(|e| e.0 == n).collect();
+        let src = src_of(n);
+        let text = format!(" {}", src);
+        out.push_str(&format!("\n{}{:>w$} |{}", if here.is_empty() { "  " } else { "> " }, n, text, w = w));
+        for e in here {
+            let room = src.len().saturating_sub(e.1 as usize);
+            let len = e.2.min(room).max(1);
+            out.push_str(&format!("\n{} | {}^{} {}", " ".repeat(w + 2), " ".repeat(e.1 as usize), "~".repeat(len - 1), e.3));
+        }
+    }
+    let first = sorted.first().map(|e| (e.0, e.1)).unwrap_or((base, 0));
+    (first.0, first.1, out)
+}
+
 /// Successful parse. Owns the Prism parser state; the AST borrows `source`.
 pub struct ParseResult<'a> {
     // Field order matters: `result` must drop before `_opts`.
@@ -101,7 +145,9 @@ pub fn parse_with<'a>(source: &'a [u8], file: &str, o: &ParseOpts) -> Result<Par
     let mut options = prism::Options::default()
         .filepath(file)
         .version(prism::Version::CRuby4_0)
-        .line(if o.line == 0 { 1 } else { o.line });
+        // eval(src, file, 0) (ActionView templates): the second source line is line 1;
+        // lines < 1 are clamped to 1 later by the lowering (u32 lines)
+        .line(o.line);
     if o.partial {
         options = options.partial_script(true);
     } else {
@@ -151,15 +197,17 @@ pub fn parse_with<'a>(source: &'a [u8], file: &str, o: &ParseOpts) -> Result<Par
         let r = prism::parse_with_options(source, &*(opts.as_ref() as *const prism::ParseOptions));
         std::mem::transmute::<prism::ParseResult<'_>, prism::ParseResult<'a>>(r)
     };
-    let errs: Vec<Diagnostic> = result
+    let errs: Vec<(i32, u32, usize, String)> = result
         .errors()
         .map(|e| {
             let loc = e.location();
-            Diagnostic::new(file, loc.start_line().max(1) as u32, loc.start_column(), String::from_utf8_lossy(e.message()).into_owned())
+            (loc.start_line(), loc.start_column(), (loc.end() as usize).saturating_sub(loc.start() as usize), String::from_utf8_lossy(e.message()).into_owned())
         })
         .collect();
     if !errs.is_empty() {
-        return Err(errs);
+        let base = o.line;
+        let (line, col, msg) = format_prism_errors(source, base, errs);
+        return Err(vec![Diagnostic::new(file, line.max(1) as u32, col, msg)]);
     }
     Ok(ParseResult { result, _opts: opts, file: file.to_string() })
 }

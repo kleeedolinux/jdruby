@@ -90,6 +90,10 @@ unsafe extern "C" fn env_new(_th: *mut ThreadHead, parent: Value, n: usize) -> V
     v.extend(std::iter::repeat(Value::NIL.0).take(n));
     Value(Box::leak(v.into_boxed_slice()).as_ptr() as u64)
 }
+/// yj7: the mock keeps heap Envs (header flags 0: no forward)
+unsafe extern "C" fn env_frame(th: *mut ThreadHead, _buf: *mut u64, parent: Value, n: usize) -> Value {
+    env_new(th, parent, n)
+}
 /// Fake Proc: env at byte 24 (as the real runtime), code at byte 40.
 unsafe extern "C" fn make_proc(
     _th: *mut ThreadHead,
@@ -99,7 +103,10 @@ unsafe extern "C" fn make_proc(
     env: Value,
     _lambda: u64,
 ) -> Value {
-    let v = vec![0u64, 0, 0, env.0, 0, code as u64];
+    // yj7: env at the real PROC_ENV_OFFSET (OBJ_BASE_SIZE changed; was 24)
+    let mut v = vec![0u64; 6];
+    v[jdruby_abi::PROC_ENV_OFFSET / 8] = env.0;
+    v[5] = code as u64;
     Value(Box::leak(v.into_boxed_slice()).as_ptr() as u64)
 }
 
@@ -117,6 +124,7 @@ fn resolver() -> Box<Resolver> {
             "jd_rt_raise" => raise as *const () as usize,
             "jd_rt_float_new" => float_new as *const () as usize,
             "jd_rt_env_new" => env_new as *const () as usize,
+            "jd_rt_env_frame" => env_frame as *const () as usize,
             "jd_rt_make_proc" => make_proc as *const () as usize,
             "jd_rt_array_new" => return None,
             _ => stub as *const () as usize,
@@ -158,6 +166,9 @@ fn prog(funcs: Vec<Function>, syms: &[&str]) -> Program {
         entry: Some(FuncId(0)),
         symbols: syms.iter().map(|s| s.to_string()).collect(),
         strings: vec![],
+        annots: vec![],
+        def_spans: vec![],
+        ..Default::default()
     }
 }
 

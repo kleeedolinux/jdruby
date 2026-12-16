@@ -504,3 +504,159 @@ Pauses (`pauses.sh`, load 28): max <= 0.41 ms on every program in
 bench/micro and bench/kernels (was hash_ops 2.92, array_ops 1.04).
 Latency bench: 0.5 GB p99 0.356 ms (Round 7 0.357), RSS 706-800 MB (659);
 2 GB p99 0.343 (0.332), 2219 MB (2393).
+
+## Round 9 (rt21): large buffers grow in place, cycle assist, live size, old factor 150
+
+Measured first (`JDRUBY_GC_MEMLOG=1`: one line per young collection, full-cycle
+start and full-sweep end with blocks / free / released / used lines / large /
+young large / retired / live; scripts `rt21_mem.sh`, `rt21_server.sh`,
+`rt21_ab.sh` (Rails A/B with the GC heap resident averaged from those lines),
+`rt21_benchab.sh`, `rt21_variants.sh`, `rt21_gate.sh`). Findings:
+
+* hash_ops / array_ops: a full cycle ran for most of the program (hash_ops
+  17..609 ms on 26 slices of 300 us: slices only come with slow-path
+  allocations, and these programs allocate few, large buffers), no young
+  collection can run meanwhile, and every regrow held old + new buffer.
+* the cycle's live size counted `large_bytes` at the end of the lazy sweep,
+  i.e. every large object allocated since (array_ops "live" 63-78 MB).
+* Rails: ~20 MB of promoted garbage per full cycle (cycles every ~1.2 s at
+  old factor 200%); the block heap stays at ~84 MB resident for ~23 MB live
+  (2,000-3,000 partial blocks after each cycle).
+
+Changes (kill switch for all: `JDRUBY_GC_MEM2=0`):
+
+* `grow_large` (heap.rs, lib.rs): mapped large objects reserve 16x their size
+  of address space (`MAP_NORESERVE`; untouched pages cost nothing;
+  `JDRUBY_GC_LARGE_RESERVE`, `JDRUBY_GC_GROW_IN_PLACE=0`); runtime hash.rs
+  (`regrow`, `build_index`) and buf.rs (`grow_exact`) extend a large buffer
+  in place (same address, age and cards; no copy, no double footprint). The
+  growth counts as allocation and runs `on_slow_path`. Layout:
+  `[cards][pad][reserve u64][prefix u64][object]`.
+* `cycle_live_large` (collect.rs `cycle_finish` / `sweep_done_full`): live
+  size = marked lines + large objects marked by the cycle (`JDRUBY_GC_LIVE_LARGE=0`).
+* large-allocation assist (collect.rs `on_slow_path`): a full-cycle slice gets
+  +125 us per MB of large objects allocated since the last one, capped at
+  450 us (`JDRUBY_GC_ASSIST_US_PER_MB`, `JDRUBY_GC_ASSIST_CAP_US`, `JDRUBY_GC_ASSIST=0`).
+* old factor 200 -> 150 (`JDRUBY_GC_OLD_FACTOR`, `JDRUBY_GC_OLD150=0`).
+
+Quiet lane, 3 interleaved rounds, peak RSS MB (before -> after; CRuby+YJIT):
+hash_ops 133-138 -> 85-86 (89), array_ops 138-152 -> 114-117 (87),
+string_build 76 -> 76 (66), binary_trees 80-94 -> 82-98 (27; noise, no
+large objects). Wall: hash_ops 0.83-0.93 -> 0.80 s, array_ops 0.41-0.52 ->
+0.37 s. Pause max: array_ops 0.32 -> 1.26 ms with the 2 ms assist cap (now
+1 ms, now 450 us: max 0.47 ms, same peak RSS), string_build 0.33 -> 0.68 ms (now 0.47).
+
+Rails server (lane, 3 rounds, 20+20 s, old factor 150 vs 200): GC heap
+resident mean over the load phase 71.0/75.0/72.9 vs 83.3/87.4/89.6 MB, peak
+RSS 270/282/271 vs 306/301/310 MB, GC time per 20 s window 1604/1703/1688
+vs 1501/1557/1533 ms (+9%), young p99 0.78/0.83/0.84 vs 0.79/0.78/0.78 ms,
+req/s 44.9/43.9/43.9 vs 44.2/43.6/44.4.
+
+Tried and dropped: promotion only by "promotion" young collections (aged
+survivors aged again until 24 or 48 MB were allocated since the last
+promotion; no header bit): Rails promoted objects -30..-55%, but GC heap
+resident unchanged (old space still fills to old-factor x live before a
+cycle), GC time +3..7%; removed. Evacuation (`JDRUBY_GC_EVAC_KB=4096`,
+`16384` + `EVAC_PCT=60`) on Rails: no resident gain, termination pauses up
+to 44 ms. Young space 16 / 32 MB (single runs off the lane, end state): promoted -25 / -65%, GC time -21 / -51%,
+but GC heap resident +15 / +40 MB (the nursery lives in the holes of
+thousands of partial blocks).
+
+## Round 10 (rt22): stack objects, address-space limits, Internal sub-kinds, a stale root
+
+* Frame-allocated objects (decision 24958, ABI agreed with yj4 24970/24973):
+  `FL_STACK` = bit 23 (lib.rs; `init_stack_obj`, `is_stack_obj`). collect.rs
+  `Visitor::mark` -> `stack_obj`: never marked / swept / moved / remembered
+  (never `GC_MARK`, so every barrier with a stack owner is a no-op; `in_cand`
+  tests the bit before `block_of`), fields traced once per root scan; weak
+  slots and `is_alive` treat it as alive. Verifier and `JDRUBY_GC_CHECK`: a heap
+  object referring to one aborts with both described (`report_escapes`). Tests
+  `stack_objects_are_roots_only`, `stack_object_escape_is_reported`. Inert
+  until the runtime sets the bit (yj4, `JDRUBY_STACK_PROC`).
+* 16x large reservations: now PROT_NONE + MAP_NORESERVE, the used part
+  mprotect'ed RW, `grow_large` commits the new part (refused -> copy growth);
+  no reservations when RLIMIT_AS is finite (`JDRUBY_GC_RESERVE_ULIMIT=1` forces);
+  a refused mapping drains the unmap queue and collects before OOM. Box,
+  bench/gc/rt22_ulimit.rb: `ulimit -v` 1.2 GB / 600 MB: OOM abort before,
+  600 MB ok after; 1.2 GB still fails (libLLVM + heap need ~1.15 GB of address
+  space at start, not the GC). Test `large_reserve_refused_falls_back`.
+  vm.overcommit_memory=2 not tested (needs root on a shared box).
+* `JDRUBY_ALLOC_STATS`: Internal split by sub-kind (Int/SBUF, HBUF, HIDX, ABUF ...);
+  report also from a libc `atexit` when the runtime's shutdown did not print it.
+* binary_trees: ~12.6 MB of its live size is the dead stretch tree, held by one
+  stale slot of the live tier-0/1 caller frame until the next call
+  (bench/gc/rt22_stale.rb; tier 2 frees it); peak RSS 86 MB with the line,
+  61 MB without. Owner: interp/baseline (chat 24986).
+
+## Round 11 (rt23): concurrent old-generation marking (ADR 0004)
+
+`JDRUBY_GC_CONCURRENT=1` (default off): a marker thread (crates/jdruby-gc/src/conc.rs,
+`JDRUBY_GC_MARKERS`, default 1) drains the full cycle's grey objects while the
+mutators run; slices (`cycle_step`) run only when the markers are out of work
+(barrier delta + termination attempt) or the mutator runs away. Design and the
+races found on the way (store-buffer fence, fresh objects, buffer slices read
+after a fence, header byte discipline): docs/adr/0004-concurrent-old-marking.md.
+Census line `JDGC concurrent`. Scripts: `rt23_build.sh` / `rt23_reapply.sh` /
+`rt23_apply.py` + `rt23_p*.py` (slot patches), `rt23_ab.sh` / `rt23_server.sh`
+(Rails A/B, adds full-cycle wall time and old-cycle pause totals), `rt23_gate.sh`,
+`rt23_soak.sh`, `rt23_bench.sh`.
+
+Rails server, quiet lane, 3 interleaved rounds, binary c13 (base = the same slot
+sources without the rt23 patches):
+
+| | base | concurrent |
+|---|---|---|
+| req/s | 46.3 / 46.2 / 45.6 | 45.2 / 44.8 / 45.4 |
+| GC time per 20 s window | 1548 / 1526 / 1553 ms | 1406 / 1436 / 1406 ms |
+| mutator time in marking slices (whole run) | 785 / 762 / 771 ms | 408 / 407 / 408 ms |
+| clearing slices (whole run) | 148 / 145 / 147 ms | 195 / 185 / 179 ms |
+| termination pauses (whole run) | 23.5 / 23.3 / 21.9 ms | 21.5 / 22.1 / 22.3 ms |
+| full cycles per window / wall start->sweep end | 27/26/26, 113/111/110 ms | 30/30/29, 53/55/55 ms |
+| GC heap resident mean (load phase) | 72.3 / 70.5 / 72.9 MB | 61.7 / 62.2 / 60.3 MB |
+| peak RSS | 272 / 248 / 255 MB | 239 / 238 / 236 MB |
+| young pause p50 / p99 | 0.227 / 0.823 ms | 0.227 / 0.80 ms |
+| all pauses (cpu) p99 / p999 | 0.81 / 0.93 ms | 0.83 / 1.31-1.39 ms |
+| marker thread | - | ~1030 ms per run, 5.1-5.3 M objects, 230-263 k fences |
+
+(Lane load 42-66 during these rounds: other workers' campaigns.)
+
+bench.py on the lane, 5 runs, landed tree binary (tree1), switch off / on, s and peak MB
+(CRuby+YJIT in brackets): binary_trees 0.407/88 -> 0.505/79 (0.577/27),
+array_ops 0.377/107 -> 0.374/75 (0.857/84), hash_ops 0.793/80 -> 0.790/83 (1.302/87),
+string_build 0.245/77 -> 0.267/79 (0.275/64), alloc 0.122/14 -> 0.123/14. Earlier
+binary c13: binary_trees 0.393 -> 0.548 s. Off the lane binary_trees is 0.87 vs 0.90 s:
+the slowdown is the marker sharing the lane's 4 cores with the mutator.
+
+Task 2 (keep short-lived garbage out of old space), measured: promotion age
+`JDRUBY_GC_AGE=2` (promoted at the 3rd young survival; header bits 24..25 are
+now GC-owned, `GC_AGE_MASK`) with the concurrent cycle, landed tree, lane, 3
+interleaved rounds against age 1: promoted objects 2.58/2.21/2.52 M vs
+3.57/3.86/3.61 M (-30%), full cycles per window 22/19/23 vs 28/29/28, young p50
+0.175 vs 0.227 ms, but GC heap resident 62.6/59.5/60.7 vs 60.1/63.6/59.7 MB (same)
+and GC time 1613/1577/1593 vs 1544/1573/1521 ms (+3%): the same verdict as rt21's
+promotion-collection experiment; default stays 1. Same rounds, switch off:
+req/s 45.4/45.6/45.5 (on: 45.0/45.2/45.0), GC time 1668/1660/1680 ms, resident
+75.0/71.0/74.3 MB, peak RSS 267/252/266 MB (on: 249/246/234). Young p99 was
+~1.07 ms in all three variants on this tree (0.80-0.82 in the c13 rounds; lane
+load 42-54). Not done: young buffers (Task 2b: String/Hash/Array buffers under
+8 KB are already ordinary nursery objects, born old only through `adopt_buffer`
+of an old owner), nursery sizing (2c: young limit sits at its 8 MB maximum on
+Rails), earlier full cycles (2d, below).
+
+Old factor with
+the concurrent cycle (c12, 3 rounds): 120 = GC heap resident 50.8 MB, peak RSS
+215-223 MB, GC time 1591-1629 ms (+15%), req/s 43.5-44.9; 100 = thrashing
+(177 major cycles in one run, GC time 2527 ms; two of its three runs lost the
+server: c12 still had the buffer-slice bug fixed in c13, so these runs need
+repeating on the landed tree). Default stays 150.
+
+Found and fixed on the way (each reproduced by tests/lang/16_gc_stress/alloc_churn.rb
+under `JDRUBY_GC_STRESS=1 JDRUBY_GC_VERIFY=1 JDRUBY_GC_CONC_STRESS=1`, tiers 0-2,
+and by `tools/crash_campaign.sh app_flow 80 12`: c12 3 SIGSEGV of 80 in
+`class::mtable_epoch` from Hash key lookups, c13 0 of 80): markers tracing
+uninitialised objects (fresh-object rule), REM/CREM bits left by barriers racing
+the clearing, buffer slots read without a fence and fresh buffers left unmarked
+(the app_flow crash). Still OFF and open: clearing by the markers
+(`JDRUBY_GC_CONC_CLEAR=1`: 2 of 24 alloc_churn runs lose header marks) and big
+deltas handed to the markers (`JDRUBY_GC_CONC_DELTA=1`: 0 of 24 since the buffer
+fix, not measured).

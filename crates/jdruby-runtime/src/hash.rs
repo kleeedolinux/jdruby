@@ -51,8 +51,15 @@ pub struct HashData {
     pub cmp_id: bool,
 }
 /// Offset of `HashData` in its owner (`RHash`).
-const HD_OFFSET: usize = 24;
+pub(crate) const HD_OFFSET: usize = jdruby_abi::OBJ_BASE_SIZE;
 const BUF_DATA: usize = 24;
+
+/// Diagnostics (crash1, `JDRUBY_GC_WATCH`): the Hash whose entry buffers the
+/// GC follows (`hash_watch`).
+static WATCH_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn hash_watch(h: Value) {
+    WATCH_OWNER.store(h.0 as usize, std::sync::atomic::Ordering::Relaxed);
+}
 
 impl HashData {
     pub fn new() -> Self {
@@ -102,6 +109,11 @@ impl HashData {
     fn ent_buf(&self) -> *mut Header {
         if self.ent.is_null() || self.ent == self.inline_ptr() { std::ptr::null_mut() } else { unsafe { (self.ent as *mut u8).sub(BUF_DATA) as *mut Header } }
     }
+    /// Diagnostics (obj.rs `describe_obj`): (entry buffer address, its header flags, capacity); 0s when inline/none.
+    pub(crate) fn buf_info(&self) -> (usize, u64, u32) {
+        let b = self.ent_buf();
+        if b.is_null() { (0, 0, self.cap) } else { (b as usize, unsafe { (*b).flags & 0xffff }, self.cap) }
+    }
     #[inline(always)]
     fn idx_buf(&self) -> *mut Header {
         if self.idx.is_null() { std::ptr::null_mut() } else { unsafe { (self.idx as *mut u8).sub(BUF_DATA) as *mut Header } }
@@ -150,6 +162,14 @@ impl HashData {
     fn regrow(&mut self, cap: usize) {
         assert!(cap < u32::MAX as usize / 2, "jdruby: Hash too large");
         let bytes = BUF_DATA + cap * std::mem::size_of::<Entry>();
+        // a large entry buffer grows in place when JDGC reserved room for it
+        // (no copy, no old + new double footprint; same address and cards)
+        let cur = self.ent_buf();
+        if !cur.is_null() && unsafe { jdruby_gc::grow_large(cur, bytes) } {
+            unsafe { *((cur as *mut u8).add(16) as *mut u64) = cap as u64 };
+            self.cap = cap as u32;
+            return;
+        }
         let b = unsafe { jdruby_gc::alloc(bytes, Kind::Internal as u64 | (INT_HBUF << jdruby_abi::FL_KIND_SHIFT), Value::FALSE) };
         let data = unsafe {
             *((b as *mut u8).add(16) as *mut u64) = cap as u64;
@@ -163,6 +183,9 @@ impl HashData {
         let old = self.ent_buf();
         self.ent = data;
         self.cap = cap as u32;
+        if WATCH_OWNER.load(std::sync::atomic::Ordering::Relaxed) == self.owner() as usize {
+            jdruby_gc::watch_set(b as usize);
+        }
         unsafe {
             if !jdruby_gc::adopt_buffer(self.owner(), b, old, n * ENTRY_WORDS) {
                 jdruby_gc::write_barrier(self.owner(), Value::from_ptr(b));
@@ -173,6 +196,35 @@ impl HashData {
     }
     /// Bucket array with `nb` (power of two) buckets for the current entries.
     fn build_index(&mut self, nb: usize) {
+        if !self.idx.is_null() && self.mask as usize + 1 == nb {
+            // same size: rechain in place (the index holds no Values)
+            let bk = self.idx;
+            unsafe { std::slice::from_raw_parts_mut(bk, nb).fill(NONE) };
+            let mask = self.mask;
+            for (i, e) in self.entries_mut().iter_mut().enumerate() {
+                let s = unsafe { &mut *bk.add((e.hash & mask) as usize) };
+                e.next = *s;
+                *s = i as u32;
+            }
+            return;
+        }
+        // a large index grows in place when JDGC reserved room: refill + rechain
+        let cur = self.idx_buf();
+        if !cur.is_null() && unsafe { jdruby_gc::grow_large(cur, BUF_DATA + nb * 4) } {
+            let bk = self.idx;
+            unsafe {
+                *((cur as *mut u8).add(16) as *mut u64) = nb as u64;
+                std::slice::from_raw_parts_mut(bk, nb).fill(NONE);
+            }
+            let mask = (nb - 1) as u32;
+            self.mask = mask;
+            for (i, e) in self.entries_mut().iter_mut().enumerate() {
+                let s = unsafe { &mut *bk.add((e.hash & mask) as usize) };
+                e.next = *s;
+                *s = i as u32;
+            }
+            return;
+        }
         let b = unsafe { jdruby_gc::alloc(BUF_DATA + nb * 4, Kind::Internal as u64 | (INT_HIDX << jdruby_abi::FL_KIND_SHIFT), Value::FALSE) };
         let bk = unsafe {
             *((b as *mut u8).add(16) as *mut u64) = nb as u64;
@@ -242,6 +294,8 @@ impl HashData {
         let i = self.len();
         let mut next = NONE;
         if !self.idx.is_null() || i >= SMALL {
+            // load factor <= 1/2 (obj1 tried <= 1: hash_ops peak -15 MB
+            // but lookups +10% time from longer chains; not used)
             if self.idx.is_null() || (i + 1) * 2 > self.mask as usize + 1 {
                 // entries are not in yet: index the existing ones
                 self.build_index((self.cap as usize * 2).next_power_of_two().max(32));
@@ -506,7 +560,9 @@ pub fn hash_set(th: &mut Thread, h: Value, k: Value, v: Value) -> R<()> {
             if d.iter_lev > 0 {
                 return Err(th.raise(vm().c.runtime_error, "can't add a new key into hash during iteration"));
             }
-            let k = if is_string(k) && !d.cmp_id && !is_frozen(k) {
+            // only a plain String key is copied+frozen; String subclasses are stored as is
+            // (CRuby 4.0; ActiveSupport Hash#to_param relies on the key's own #to_param)
+            let k = if is_string(k) && !d.cmp_id && !is_frozen(k) && crate::class::real_class(hdr(k).class) == vm().c.string {
                 let c = str_new_class(&rstr(k).s, str_enc(k), vm().c.string);
                 freeze(c)
             } else {
@@ -560,11 +616,45 @@ pub fn hash_clear(h: Value) {
 /// builtin walks the snapshot must not free them.
 pub fn hash_pairs(h: Value) -> Vec<(Value, Value)> {
     let v: Vec<(Value, Value)> = rhash(h).h.entries().iter().filter(|e| !e.key.is_undef()).map(|e| (e.key, e.val)).collect();
+    if hash_check() {
+        check_pairs(h, &v);
+    }
     let th = crate::vm::main_thread();
     if th.rooting {
         th.temps.extend(v.iter().flat_map(|&(a, b)| [a, b]).filter(|x| x.is_heap()));
     }
     v
+}
+/// `JDRUBY_HASH_CHECK=1` (debug aid): `hash_pairs` aborts with the Ruby
+/// backtrace when a key or value is not a live heap object whose class is
+/// one (a dangling reference read from the table).
+fn hash_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("JDRUBY_HASH_CHECK").is_some())
+}
+#[cold]
+fn check_pairs(h: Value, v: &[(Value, Value)]) {
+    let ok = |x: Value| !x.is_heap() || (jdruby_gc::is_heap_object(x.0) && jdruby_gc::is_heap_object(hdr(x).class.0));
+    for (i, &(k, val)) in v.iter().enumerate() {
+        for (what, x) in [("key", k), ("val", val)] {
+            if ok(x) {
+                continue;
+            }
+            let d = &rhash(h).h;
+            let hf = hdr(h).flags;
+            let xf = if jdruby_gc::is_heap_object(x.0) { format!("{:#x} class={:#x}", hdr(x).flags, hdr(x).class.0) } else { "not an object start".into() };
+            let bf = d.ent_buf();
+            let bflags = if bf.is_null() { 0 } else { unsafe { (*bf).flags } };
+            eprintln!(
+                "jdruby HASH_CHECK: hash {:#x} flags={hf:#x} n={} live={} cap={} ent={:p} buf={:p} bufflags={bflags:#x} inline={}: entry {i} {what} {:#x} ({xf})",
+                h.0, d.n, d.live, d.cap, d.ent, bf, d.ent == d.inline_ptr(), x.0
+            );
+            for l in crate::exc::backtrace(crate::vm::main_thread(), 0).iter().take(40) {
+                eprintln!("  {l}");
+            }
+            std::process::abort();
+        }
+    }
 }
 /// Raw slot `i` (for iteration that tolerates mutation): `None` past the end,
 /// `Some(None)` for a deleted slot.
@@ -607,8 +697,31 @@ pub fn hash_from_pairs(th: &mut Thread, pairs: &[(Value, Value)]) -> R {
 }
 /// Copies table contents (not default/proc) from `src` into empty `dst`.
 pub fn hash_copy_into(dst: Value, src: Value) {
-    hash_clear(dst);
+    if hash_check() {
+        let _ = hash_pairs(src);
+    }
+    if dst == src {
+        return;
+    }
     let n = rhash(src).h.len();
+    let (old_idx, old_mask) = (rhash(dst).h.idx, rhash(dst).h.mask);
+    {
+        // keep dst's storage when it fits (`replace` into a used Hash, dup
+        // into a pre-sized one): no new buffer
+        let d = &mut rhash(dst).h;
+        let keep = !d.ent.is_null() && n <= d.cap as usize;
+        let (ent, cap) = (d.ent, d.cap);
+        hash_clear(dst);
+        if keep {
+            // no allocation follows: the index stays referenced (and is
+            // rechained in place below when its size fits)
+            let d = &mut rhash(dst).h;
+            d.ent = ent;
+            d.cap = cap;
+            d.idx = old_idx;
+            d.mask = old_mask;
+        }
+    }
     if n > rhash(dst).h.cap as usize {
         // may collect: src is re-read afterwards
         rhash(dst).h.regrow(n);
@@ -621,6 +734,11 @@ pub fn hash_copy_into(dst: Value, src: Value) {
     d.cmp_id = s.cmp_id;
     let ix = !s.idx.is_null();
     let nb = s.mask as usize + 1;
+    if !ix || n == 0 {
+        // small (unindexed) or empty copy: drop a kept index
+        d.idx = std::ptr::null_mut();
+        d.mask = 0;
+    }
     if n == 0 {
         return;
     }

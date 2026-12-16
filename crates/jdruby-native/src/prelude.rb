@@ -256,7 +256,9 @@ module ::Native
         if t[0] == :callback then [:callback, resolve_types(t[1], types), resolve_type(t[2], types)]
         else t
         end
-      else t
+      else
+        # type objects (FFI::Type::POINTER) stand for their symbol
+        t.respond_to?(:__native_type) ? resolve_type(t.__native_type, types) : t
       end
     end
     def resolve_types(a, types = nil) = a.map { |t| resolve_type(t, types) }

@@ -12,6 +12,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod clang;
+pub mod generic;
 pub mod jit;
 pub mod ptr;
 pub mod thunk;
@@ -317,8 +318,12 @@ unsafe extern "C" fn h_box_enum(th: *mut ThreadHead, x: i64, e: Value) -> Value 
     let th = Thread::from_head(th);
     in_rust(th, |th| enum_sym(th, e, x)).unwrap_or(fix(x))
 }
-unsafe extern "C" fn h_box_ptr(_th: *mut ThreadHead, p: usize, cls: Value) -> Value {
-    ptr::new_ptr(cls, p, None, Value::NIL)
+unsafe extern "C" fn h_box_ptr(th: *mut ThreadHead, p: usize, cls: Value) -> Value {
+    if cls.is_nil() {
+        return ptr::new_ptr(cls, p, None, Value::NIL);
+    }
+    let th = Thread::from_head(th);
+    unr(in_rust(th, |th| ptr::box_typed(th, cls, p)))
 }
 unsafe extern "C" fn h_box_str(_th: *mut ThreadHead, p: *const u8) -> Value {
     if p.is_null() {
@@ -339,10 +344,79 @@ unsafe extern "C" fn h_arity(th: *mut ThreadHead, argc: i64, n: i64) -> Value {
     Value::UNDEF
 }
 unsafe extern "C" fn h_block_enter(th: *mut ThreadHead) {
-    jdruby_gc::blocking_enter(th)
+    foreign::note_vm_thread();
+    jdruby_gc::blocking_enter(th);
+    // a blocking call made inside a borrowed callback keeps the VM borrowed
+    if !foreign::is_foreign() {
+        foreign::vm_release();
+    }
 }
 unsafe extern "C" fn h_block_leave(th: *mut ThreadHead) {
+    if !foreign::is_foreign() {
+        foreign::vm_reacquire();
+    }
     jdruby_gc::blocking_leave(th)
+}
+
+/// Callbacks arriving on a thread JDRuby does not know (compat4; libvips SourceCustom /
+/// TargetCustom run their Ruby callbacks from a worker thread). The VM belongs to one OS
+/// thread. While it is inside a `blocking: true` native call it does not touch the VM
+/// (GC blocking region, `vm_release`): a foreign callback then borrows the VM (state
+/// FREE -> BORROWED), registers its OS thread with the GC for the duration, runs the
+/// callback on the VM's Thread (frames pushed on top of the blocked call's, as for a
+/// same-thread callback) and hands the VM back; the VM thread, returning from C, waits
+/// until no callback holds it (`vm_reacquire`). A foreign callback while the VM runs Ruby
+/// code waits until the VM enters a blocking call (CRuby: the callback waits for the GVL).
+/// Green-thread preemption is off inside a borrowed callback (the coroutine stacks belong
+/// to the VM thread).
+pub mod foreign {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    const RUBY: u8 = 0;
+    const FREE: u8 = 1;
+    const BORROWED: u8 = 2;
+    static STATE: AtomicU8 = AtomicU8::new(RUBY);
+    static MX: Mutex<()> = Mutex::new(());
+    static CV: Condvar = Condvar::new();
+    static VM_TID: OnceLock<std::thread::ThreadId> = OnceLock::new();
+    pub fn note_vm_thread() {
+        VM_TID.get_or_init(|| std::thread::current().id());
+    }
+    /// True on an OS thread other than the VM's.
+    pub fn is_foreign() -> bool {
+        VM_TID.get().is_some_and(|t| *t != std::thread::current().id())
+    }
+    pub fn vm_release() {
+        let _g = MX.lock().unwrap_or_else(|e| e.into_inner());
+        STATE.store(FREE, Ordering::SeqCst);
+        CV.notify_all();
+    }
+    pub fn vm_reacquire() {
+        let mut g = MX.lock().unwrap_or_else(|e| e.into_inner());
+        while STATE.compare_exchange(FREE, RUBY, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            g = CV.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    /// Run `f` with the VM borrowed by this (foreign) thread.
+    pub fn with_vm<T>(f: impl FnOnce() -> T) -> T {
+        {
+            let mut g = MX.lock().unwrap_or_else(|e| e.into_inner());
+            while STATE.compare_exchange(FREE, BORROWED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                g = CV.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let th = jdruby_runtime::main_thread().head_ptr();
+        let base = 0u8;
+        unsafe { jdruby_gc::register_thread(th, (&base as *const u8).wrapping_add(64)) };
+        let prev = jdruby_runtime::PREEMPT_OFF.swap(true, Ordering::SeqCst);
+        let r = std::hint::black_box(f)();
+        jdruby_runtime::PREEMPT_OFF.store(prev, Ordering::SeqCst);
+        unsafe { jdruby_gc::unregister_thread(th) };
+        let _g = MX.lock().unwrap_or_else(|e| e.into_inner());
+        STATE.store(FREE, Ordering::SeqCst);
+        CV.notify_all();
+        r
+    }
 }
 unsafe extern "C" fn h_cur_thread() -> *mut ThreadHead {
     main_thread().head_ptr()
@@ -463,6 +537,12 @@ fn callback_for(th: &mut Thread, p: Value, sig: usize) -> R<usize> {
     if let Some(&a) = st().cb_cache.get(&(p.0, sig)) {
         return Ok(a);
     }
+    // register-only signatures: a prebuilt trampoline, no LLVM (generic.rs)
+    if let Some(a) = generic::callback(p, sig) {
+        add_root(p);
+        st().cb_cache.insert((p.0, sig), a);
+        return Ok(a);
+    }
     let s = st().cb_sigs[sig].clone();
     let j = jit(th)?;
     j.n += 1;
@@ -508,11 +588,14 @@ fn parse_sig(th: &mut Thread, args: Value, ret: Value, blocking: bool) -> R<Sig>
     Ok(Sig { args: v, ret: rt, nfixed, blocking })
 }
 
-fn def_jd(cls: Value, name: Value, f: usize, arity: i32, visi: Visi) {
+fn def_jd(cls: Value, name: Value, f: usize, arity: i32, visi: Visi, func: Value) {
     let me = me_new(cls, name, MeKind::Compiled, visi);
     let m = rme(me);
     m.func = unsafe { std::mem::transmute::<usize, jdruby_abi::JdFn>(f) };
     m.arity = arity;
+    // generic::gen_call finds its Native::Function here (data = the ME)
+    m.extra = func;
+    wb(me, func);
     add_method(cls, name, me);
 }
 
@@ -524,12 +607,18 @@ fn n_fn(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     }
     let sig = parse_sig(th, arg(a, 1), arg(a, 2), arg(a, 3).truthy())?;
     let name = if is_string(arg(a, 4)) || obj_class(arg(a, 4)) == vm().c.symbol { to_s_string(th, arg(a, 4))? } else { format!("0x{:x}", addr) };
-    let thunk = if sig.nfixed.is_none() { compile_fwd(th, &sig, addr)? } else { 0 };
+    let thunk = if generic::eligible(&sig) {
+        generic::gen_call as *const () as usize
+    } else if sig.nfixed.is_none() {
+        compile_fwd(th, &sig, addr)?
+    } else {
+        0
+    };
     let n = sig.args.len() as i32;
     let f = typed_new(st().fn_cls, Kind::Data, Box::new(FnData { addr, sig: Rc::new(sig), thunk, name, va: HashMap::new() }));
     if thunk != 0 {
         let sc = singleton_class(th, f)?;
-        def_jd(sc, intern("call"), thunk, n, Visi::Public);
+        def_jd(sc, intern("call"), thunk, n, Visi::Public, f);
     }
     Ok(f)
 }
@@ -546,9 +635,9 @@ fn n_attach(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     }
     let n = fd.sig.args.len() as i32;
     let sc = singleton_class(th, target)?;
-    def_jd(sc, name, fd.thunk, n, Visi::Public);
+    def_jd(sc, name, fd.thunk, n, Visi::Public, arg(a, 2));
     if arg(a, 3).truthy() && is_module(target) {
-        def_jd(target, name, fd.thunk, n, Visi::Private);
+        def_jd(target, name, fd.thunk, n, Visi::Private, arg(a, 2));
     }
     Ok(Value::TRUE)
 }

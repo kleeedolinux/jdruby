@@ -1,0 +1,68 @@
+# yj3: global constant cache of base::Name / ::Name reads (runtime entry.rs
+# gconst_*). Output must equal CRuby in all tiers: redefinition, removal,
+# include, autoload, private_constant, deprecate_constant, const_missing.
+$VERBOSE = nil
+module M; X = :m; end
+class P; Y = :p; end
+class K < P; end
+def rd_x(b) = b::X
+def rd_y(b) = b::Y
+def rd_top = ::Z rescue :none
+r = []
+3000.times { r << rd_x(M) }
+p r.uniq
+M.send(:remove_const, :X)
+M.const_set(:X, :m2)
+p rd_x(M)
+3000.times { rd_y(K) }
+p rd_y(K)
+class K; Y = :k; end
+p rd_y(K)
+K.send(:remove_const, :Y)
+p rd_y(K)
+module Inc; Y = :inc; end
+K.include(Inc)
+p rd_y(K)
+p rd_top
+Z = 1
+3000.times { rd_top }
+p rd_top
+Object.send(:remove_const, :Z)
+p rd_top
+Z = 2
+p rd_top
+module N; end
+def N.const_missing(n) = "missing #{n}"
+def rd_q = N::Q
+3000.times { rd_q }
+p rd_q
+N.const_set(:Q, :q)
+p rd_q
+module PC; V = 1; end
+def rd_v = PC::V
+3000.times { rd_v }
+PC.private_constant :V
+p((rd_v rescue $!.class))
+module DC; W = 1; end
+def rd_w = DC::W
+3000.times { rd_w }
+DC.deprecate_constant :W
+p rd_w
+File.write("/tmp/yj3_autoload_#{$$}.rb", "module AL; A = :autoloaded; end")
+module AL; end
+P.const_set(:A, :from_p)
+def rd_a(b) = b::A
+3000.times { rd_a(K) }
+p rd_a(K)
+K.autoload(:A, "/tmp/yj3_autoload_#{$$}.rb")
+p(rd_a(K)) rescue p $!.class
+File.delete("/tmp/yj3_autoload_#{$$}.rb")
+# many anonymous modules: GC must not let a dead base match a new one
+vals = []
+400.times do |i|
+  m = Module.new
+  m.const_set(:X, i)
+  vals << rd_x(m)
+  GC.start if i % 100 == 0
+end
+p vals.sum

@@ -6,12 +6,13 @@
 //!
 //! | off | field | meaning |
 //! |-----|-------|---------|
-//! | 24  | `ptr: *mut T` | elements: `owner+40` (inline) or `buf+24` |
-//! | 32  | `len: u32` | element count |
-//! | 36  | `cap: u32` | capacity of the storage `ptr` points into |
-//! | 40  | inline elements (count fixed at allocation) | |
+//! | 16  | `ptr: *mut T` | elements: `owner+32` (inline) or `buf+24` |
+//! | 24  | `len: u32` | element count |
+//! | 28  | `cap: u32` | capacity of the storage `ptr` points into |
+//! | 32  | inline elements (count fixed at allocation) | |
 //!
-//! `ptr == owner+40` <=> inline (then `cap` is the inline capacity).
+//! (jdruby-abi `ARY_*_OFFSET`.) `ptr == owner+32` <=> inline (then `cap` is
+//! the inline capacity).
 //!
 //! When `len` outgrows `cap`, a buffer object is allocated from JDGC
 //! (`Kind::Internal`, sub-kind `INT_ABUF`/`INT_SBUF`, header + `cap: u64`,
@@ -49,11 +50,12 @@ fn root_snapshot<T: Elem>(v: &[T]) {
     }
 }
 
-pub const GCVEC_OFFSET: usize = 24;
-pub const GCVEC_PTR_OFFSET: usize = 24;
-pub const GCVEC_LEN_OFFSET: usize = 32;
-pub const GCVEC_CAP_OFFSET: usize = 36;
-pub const GCVEC_INLINE_OFFSET: usize = 40;
+pub const GCVEC_OFFSET: usize = jdruby_abi::ARY_PTR_OFFSET;
+pub const GCVEC_PTR_OFFSET: usize = jdruby_abi::ARY_PTR_OFFSET;
+pub const GCVEC_LEN_OFFSET: usize = jdruby_abi::ARY_LEN_OFFSET;
+pub const GCVEC_CAP_OFFSET: usize = jdruby_abi::ARY_CAP_OFFSET;
+pub const GCVEC_INLINE_OFFSET: usize = jdruby_abi::ARY_INLINE_OFFSET;
+const _: () = assert!(GCVEC_LEN_OFFSET == GCVEC_PTR_OFFSET + 8 && GCVEC_CAP_OFFSET == GCVEC_LEN_OFFSET + 4 && GCVEC_INLINE_OFFSET == GCVEC_CAP_OFFSET + 4);
 pub const BUF_DATA_OFFSET: usize = 24;
 
 pub trait Elem: Copy + 'static {
@@ -221,6 +223,16 @@ impl<T: Elem> GcVec<T> {
     #[cold]
     #[inline(never)]
     fn grow_exact(&mut self, need: usize) {
+        // a large buffer grows in place when JDGC reserved room for it (no
+        // copy, no old + new double footprint; same address, age and cards)
+        if let Some(cur) = self.buffer() {
+            let bytes = (BUF_DATA_OFFSET + need * std::mem::size_of::<T>() + 7) & !7;
+            if need < u32::MAX as usize && unsafe { jdruby_gc::grow_large(cur.as_ptr(), bytes) } {
+                unsafe { *((cur.as_ptr() as *mut u8).add(16) as *mut u64) = need as u64 };
+                self.cap = need as u32;
+                return;
+            }
+        }
         let newp: *mut T = {
             assert!(need < u32::MAX as usize, "jdruby: Array/String too large");
             let bytes = (BUF_DATA_OFFSET + need * std::mem::size_of::<T>() + 7) & !7;
@@ -261,6 +273,8 @@ impl<T: Elem> GcVec<T> {
         let need = (self.n as usize) + add;
         if need > self.cap as usize {
             let min = if T::IS_VALUE { 4 } else { 24 };
+            // (1.5x from 1 MiB on was tried by rt16: array_ops peak RSS
+            // +10 MB and more sys time, hash_ops unchanged; not used)
             self.grow_exact(need.max(self.cap as usize * 2).max(min));
         }
     }

@@ -178,7 +178,7 @@ macro_rules! stubs {
 }
 
 stubs! {
-    LLVMAddGlobalMapping LLVMAddModule LLVMContextCreate LLVMContextDispose LLVMCopyStringRepOfTargetData
+    LLVMIsPoison LLVMAddGlobalMapping LLVMAddModule LLVMContextCreate LLVMContextDispose LLVMCopyStringRepOfTargetData
     LLVMCountBasicBlocks LLVMCreateJITCompilerForModule LLVMCreateMemoryBufferWithMemoryRangeCopy LLVMCreateMessage
     LLVMCreatePassBuilderOptions LLVMCreateTargetDataLayout LLVMCreateTargetMachine LLVMDisposeExecutionEngine
     LLVMDisposeMessage LLVMDisposeModule LLVMDisposePassBuilderOptions LLVMDisposeTargetData LLVMDisposeTargetMachine
@@ -232,4 +232,6 @@ stubs! {
     LLVMParseCommandLineOptions LLVMParseIRInContext LLVMPrintModuleToString LLVMPrintTypeToString
     LLVMPrintValueToString LLVMRemoveModule LLVMRunPasses LLVMSetDataLayout LLVMSetTarget LLVMTargetMachineEmitToFile LLVMTypeOf
     LLVMVerifyModule
+    LLVMTargetMachineEmitToMemoryBuffer LLVMGetBufferStart LLVMGetBufferSize LLVMDisposeMemoryBuffer
+    LLVMModuleCreateWithNameInContext LLVMGetExecutionEngineTargetMachine
 }

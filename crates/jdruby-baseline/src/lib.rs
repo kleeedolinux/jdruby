@@ -27,6 +27,7 @@ mod mem {
         fn ftruncate(fd: c_int, len: c_long) -> c_int;
         fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: c_long) -> *mut c_void;
         fn close(fd: c_int) -> c_int;
+        fn getpid() -> c_int;
     }
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
@@ -40,6 +41,8 @@ mod mem {
         rx: *mut u8,
         len: usize,
         used: usize,
+        /// Process that maps it writable (see `install`).
+        pid: c_int,
     }
     unsafe impl Send for Chunk {}
 
@@ -66,7 +69,7 @@ mod mem {
         if rw as isize == -1 || rx as isize == -1 {
             return None;
         }
-        Some(Chunk { rw: rw as *mut u8, rx: rx as *mut u8, len, used: 0 })
+        Some(Chunk { rw: rw as *mut u8, rx: rx as *mut u8, len, used: 0, pid: getpid() })
     }
 
     /// Copies position-independent `code` into executable memory; returns
@@ -74,7 +77,13 @@ mod mem {
     pub fn install(code: &[u8]) -> Option<usize> {
         let mut g = CUR.lock().unwrap_or_else(|e| e.into_inner());
         let need = (code.len() + 15) & !15;
-        let fits = g.0.as_ref().is_some_and(|c| c.used + need <= c.len);
+        // A forked child shares the chunk's memfd pages with its parent
+        // (MAP_SHARED): both would append at the same offset and overwrite
+        // each other's code (cg18: activerecord reaper_test, fork + threads).
+        // The child takes a fresh chunk; the old one stays mapped for the
+        // code it already has and is never written again by this process.
+        let pid = unsafe { getpid() };
+        let fits = g.0.as_ref().is_some_and(|c| c.pid == pid && c.used + need <= c.len);
         if !fits {
             let len = need.max(CHUNK).next_multiple_of(4096);
             let c = unsafe { new_chunk(len)? };
@@ -113,6 +122,28 @@ mod mem {
 }
 
 pub use mem::{install, stats, Stats};
+
+/// `JDRUBY_PERFMAP=1`: whether JIT code ranges are appended to
+/// `/tmp/perf-<pid>.map` (perf's JIT symbol file) so `perf report` names them.
+pub fn perf_map_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_PERFMAP").is_ok_and(|v| v != "0"))
+}
+
+/// Appends `addr len name` to `/tmp/perf-<pid>.map` (no-op unless
+/// `perf_map_on()`). One write per line, so concurrent writers interleave
+/// whole lines.
+pub fn perf_map(addr: usize, len: usize, name: &str) {
+    if !perf_map_on() || len == 0 {
+        return;
+    }
+    use std::io::Write;
+    let path = format!("/tmp/perf-{}.map", std::process::id());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let name: String = name.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
+        let _ = f.write_all(format!("{addr:x} {len:x} {name}\n").as_bytes());
+    }
+}
 
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod tests {
@@ -200,6 +231,40 @@ mod tests {
         let g: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(p) };
         assert_eq!(g(1, 2), 10);
         assert_eq!(g(3, 2), 0);
+    }
+
+    fn ret_const(v: i32) -> usize {
+        let mut a = Asm::new();
+        a.mov_ri(RAX, v as u64);
+        a.ret();
+        super::install(&a.finish()).unwrap()
+    }
+
+    /// cg18: code installed by the parent after a fork must survive the
+    /// child's installs (the memfd chunk is MAP_SHARED between them).
+    #[test]
+    fn fork_child_does_not_overwrite_parent_code() {
+        extern "C" {
+            fn fork() -> i32;
+            fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
+            fn _exit(c: i32) -> !;
+        }
+        ret_const(0); // the chunk exists before the fork
+        let pid = unsafe { fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // child: wait until the parent installed, then install ours
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            for _ in 0..4 {
+                ret_const(2);
+            }
+            unsafe { _exit(0) }
+        }
+        let p = ret_const(1);
+        let mut st = 0;
+        unsafe { waitpid(pid, &mut st, 0) };
+        let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(p) };
+        assert_eq!(f(), 1, "the forked child overwrote the parent's code");
     }
 
     fn run2(a: Asm) -> extern "C" fn(i64, i64) -> i64 {

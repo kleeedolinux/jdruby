@@ -1,0 +1,11 @@
+// yj3: per-5s counts of method-cache invalidation sources. Offsets are for
+// the current ~/yj3/bin/jdruby (nm -C; regenerate after each build).
+uprobe:/home/ubuntu/yj3/bin/jdruby:0x7abcb0 { @replace = count(); }
+uprobe:/home/ubuntu/yj3/bin/jdruby:0x767b60 { @add_method = count(); }
+uprobe:/home/ubuntu/yj3/bin/jdruby:0x7680b0 { @mro_module = count(); }
+uprobe:/home/ubuntu/yj3/bin/jdruby:0x768db0 { @find_method = count(); }
+uprobe:/home/ubuntu/yj3/bin/jdruby:0x76ab70 { @set_visi = count(); }
+uprobe:/home/ubuntu/yj3/bin/jdruby:0x76b270 { @hier_changed = count(); }
+uprobe:/home/ubuntu/yj3/bin/jdruby:0x76cce0 { @singleton_of = count(); }
+interval:s:5 { time("%H:%M:%S "); print(@replace); print(@add_method); print(@mro_module); print(@find_method); print(@set_visi); print(@hier_changed); print(@singleton_of); clear(@replace); clear(@add_method); clear(@mro_module); clear(@find_method); clear(@set_visi); clear(@hier_changed); clear(@singleton_of); }
+interval:s:75 { exit(); }

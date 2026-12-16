@@ -146,7 +146,7 @@ pub fn mem_report() -> String {
     let mut large_n = 0usize;
     let mut large_virt = 0usize;
     for (&p, &sz) in idx.large.iter() {
-        let pre = heap::card_prefix(sz);
+        let pre = unsafe { *((p - 8) as *const u64) } as usize;
         large += resident(p, sz);
         meta += resident(p - pre, pre);
         large_n += 1;

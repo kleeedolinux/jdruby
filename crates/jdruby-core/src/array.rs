@@ -533,7 +533,7 @@ fn a_eq(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Ok(Value::TRUE);
     }
     if !is_array(o) {
-        if o.is_heap() && respond_to(o, sym::TO_ARY, false) {
+        if o.is_heap() && call(th, o, intern("respond_to?"), &[sym::TO_ARY])?.truthy() {
             return Ok(bool_v(call(th, o, sym::EQ, &[s])?.truthy()));
         }
         return Ok(Value::FALSE);
@@ -675,16 +675,39 @@ fn a_reject(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     Ok(out)
 }
 fn filter_in_place(th: &mut Thread, s: Value, b: Value, keep_truthy: bool) -> R<bool> {
+    // CRuby select_bang_i/reject_bang_i: walk the live array (it may grow), compact kept
+    // elements in place; on a raise, the kept prefix + the unvisited rest stay
     modify(th, s)?;
-    let old = ary(s).clone();
-    let mut keep = Vec::new();
-    for v in old.iter() {
-        if yield1(th, b, *v)?.truthy() == keep_truthy {
-            keep.push(*v);
+    let (mut i, mut j) = (0usize, 0usize);
+    let res = loop {
+        if i >= ary_ref(s).len() {
+            break Ok(());
         }
+        let v = ary_ref(s)[i];
+        match yield1(th, b, v) {
+            Err(e) => break Err(e),
+            Ok(r) => {
+                if r.truthy() == keep_truthy {
+                    if j != i && j < ary_ref(s).len() {
+                        ary_set(s, j, v);
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+    };
+    let n = ary_ref(s).len();
+    let changed = j != i;
+    if changed && i <= n {
+        // move the unvisited tail [i..n) down to j, then cut
+        for k in i..n {
+            let x = ary_ref(s)[k];
+            ary_set(s, j + (k - i), x);
+        }
+        ary(s).truncate(j + (n - i));
     }
-    let changed = keep.len() != old.len();
-    ary_replace(s, keep);
+    res?;
     Ok(changed)
 }
 fn a_select_bang(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
@@ -1458,10 +1481,11 @@ fn a_rfind(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 fn emit_index_lists(th: &mut Thread, s: Value, v: &[Value], list: Vec<Vec<usize>>, b: Value, name: &str, a: &[Value]) -> R {
     if b.is_nil() {
         let out = ary_new(vec![]);
+        let list_len = list.len();
         for l in list {
             ary_push(out, ary_new(l.iter().map(|&i| v[i]).collect()));
         }
-        let e = crate::enumerator::make_enum(th, s, intern(name), a.to_vec(), Value::NIL)?;
+        let e = crate::enumerator::make_enum(th, s, intern(name), a.to_vec(), fix(list_len as i64))?;
         crate::enumerator::set_buffer(e, out);
         return Ok(e);
     }

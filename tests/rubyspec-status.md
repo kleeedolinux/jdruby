@@ -38,6 +38,207 @@ All 1241 files of the main set load and pass under the reference: 18374 examples
 0 failures, 0 errors. Specs guarded out for 4.0 / linux by `ruby_version_is` /
 `platform_is` are not run by either side and not counted.
 
+## compat5 round (2026-12-16: c5a = ~/jdruby/compat5-bin4 final)
+
+Runner: `tools/compat5_final.sh 4 c5a` (gate `tools/compat5_gate.sh`, which exports
+`JDRUBY_LIB=$D/lib` and runs on a frozen dir that has `shim/` too, app_flow 80, then
+`tools/compat1_spec.sh c5a`). Most-missing files: `python3 tools/compat5_missing.py RUN.json REF.json [prefix] [top]`.
+
+| set | c4h (start) | **c5a (final)** | ref |
+|---|---:|---:|---:|
+| main | 17904 (97.4%) | **17909 (97.5%)** | 18374 |
+| widened | 12487 (87.6%) | **12573 (88.2%)** | 14250 |
+
+Gains: core/binding/implicit_parameter{s,_get,_defined?} 0 -> 35 of 37 (proc_.rs; the last
+2 per file are a block without own locals sharing its creator's Env: fixed in the tree by
+yj7 after the freeze, proc_.rs implicit_slots), library/socket/addrinfo ipv6_mc_*/sitelocal/
+unique_local/v4compat (lib/jdruby/socket_so.rb), core/io reads with Encoding.default_external,
+`File.open(encoding: "BOM|...")`. Targets NOT reached: main >= 99% (465 missing in 292 files,
+long tail: language/method 7, core/kernel/eval 7, core/string/encode 6, chilled_string 6),
+widened >= 95% (1677 missing: core/marshal/load 30, library/coverage branches 28 + lines 21,
+core/process/daemon 27, core/time/new 26, core/io read 26 / open 25 / new 21 / for_fd 20).
+
+## compat4 round (2026-12-16: c4b = ~/jdruby/compat4-bin9, c4f = bin13, c4h = bin15 final)
+
+Runner: `tools/compat4_freeze_run.sh N TAG` (frozen binary + lib + tools + tests; gate
+`tools/compat4_gate.sh`, campaign output in the frozen dir, then `tools/compat1_spec.sh TAG`).
+One file: `tools/compat4_spec1.sh <jd|ref> <spec file>`.
+
+| set | c3f (start) | c4b | c4f | **c4h (final)** | ref |
+|---|---:|---:|---:|---:|---:|
+| main | 17889 (97.4%) | 17904 | 17904 | **17904 (97.4%)** | 18374 |
+| widened | 12410 (87.1%) | 12479 | 12487 | **12487 (87.6%)** | 14250 |
+
+`tools/compat1_cmp.py c3f.json c4h.json` / `c3fw.json c4hw.json`: no file lost examples
+(tool totals 17909 -> 17924, 12643 -> 12720). c4f over c4b: core/objectspace/define_finalizer
+4 -> 11 (real finalizers), core/time/strftime +1. Gains c4b over c3f:
+core/kernel/chomp 0 -> 7 and chop 0 -> 4 (cg27's -n/-p `__jd_loop_methods` in driver.rs),
+core/io/set_encoding 20 -> 53, internal_encoding 66 -> 84, external_encoding 42 -> 52 (io.rs
+rb_io_ext_int_to_encs), core/mutex/owned 3 -> 4 (Mutex per Fiber), weakmap each/each_key/
+each_value/inspect +4, thread/backtrace/location label +1 and path +1, language encoding,
+predefined, string, core/kernel/require +1 each. Targets NOT reached: main >= 99% (470
+missing, long tail: top files language/predefined 8, core/kernel/eval 8 (lowering: eval in
+nested closures, `...` forwarding to super, aliased eval), language/method 7), widened >= 95%
+(core/io 300+, library/socket ~105, library/coverage ~99, core/process ~71, core/marshal ~50).
+
+## compat3 round (2026-12-16: c3a = ~/jdruby/compat3-bin6, c3b = bin7, c3c = bin9, c3d = bin10, c3e = bin11, c3f = bin12)
+
+Runner: `tools/compat3_freeze_run.sh N TAG` freezes the slot binary + lib + tools into
+~/jdruby/compat3-binN and runs `tools/compat3_gate.sh`, the app_flow crash campaign (from the
+frozen tools and lib: a slot re-upload during a campaign made 76 of 80 runs fail on missing
+lib files once) and the main + widened sets (`tools/compat1_spec.sh`).
+
+| set | c2e (start) | c3a | c3b | c3c | c3d | c3e | **c3f (final run)** | ref |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| main | 17801 (96.9%) | 17864 (97.2%) | 17866 | 17879 | 17880 | 17889 | **17889 (97.4%, +88)** | 18374 |
+| widened | 12388 (86.9%) | 12399 | 12407 | 12407 | 12407 | 12408 | **12410 (87.1%, +22)** | 14250 |
+
+c3f regressions vs the previous best per file: core/objectspace/weakmap/each_spec 2 -> 1 and
+inspect (WeakMap rewrite: fixed after c3f, weakmap dir 24/24 on the slot binary) and
+core/thread/backtrace/location/path_spec 9 -> 8 (driver.rs argv bug, cg26). Not reached:
+main >= 99% (485 missing), widened >= 95%. Fixed after c3f and not in any full run:
+refinement-aware super (call.rs), WeakMap each/inspect.
+
+Gate note: tests/stdlib/compat2_fork_trap.rb fails only when the gate runs detached
+(setsid/nohup: no controlling terminal); it passes in the foreground (92/92).
+
+Fixes (each with a tests/stdlib or tests/lang compat3_*.rb whose output == CRuby 4.0.9):
+
+| cause | where |
+|---|---|
+| pack: B/b pad bytes past the string, empty format gives US-ASCII, `buffer:` packs into and returns that String (TypeError for a non-String) ; unpack M soft break `=\r\n`, unpack u stops at `end` | pack.rs; compat3_core_small1/4, compat3_pack_m, compat3_unpack_u |
+| Hash#slice keeps compare_by_identity, Hash[identity_hash] drops it, Hash.try_convert / String.try_convert TypeError | hash.rs, string.rs; compat3_core_small1/2/3 |
+| grep/grep_v without a block leave `$~`, Regexp#=== on a non-String sets `$~` nil | enumerable.rs, regexp.rs |
+| combination/permutation/repeated_* and each_with_object enumerator sizes; Range#count of beginless/endless is Infinity | array.rs, enumerator.rs, range.rs |
+| Regexp.escape/quote of ASCII text is US-ASCII | regexp.rs |
+| Array#== asks #respond_to?(:to_ary) dynamically; delete_if/reject!/select!/keep_if compact in place and keep the rest when the block raises, tolerate growth | array.rs |
+| Integer == Float exact for bignums; Float#% / modulo / remainder, Integer % 0.0 raise ZeroDivisionError (also the operator fast path) ; gcd/lcm TypeError; bignum remainder by 0.0 | numeric.rs, runtime entry.rs arith |
+| min/max/min_by/max_by(n<0) ArgumentError; Enumerable#to_h forwards args to #each and checks pairs; Enumerator/Lazy/Chain/Product#initialize on a frozen instance | enumerable.rs, enumerator.rs |
+| modulo aliases are real aliases (Float/Integer/Numeric), Lazy#find_all alias of select | numeric.rs, enumerator.rs |
+| module_function: singleton copy owned by the singleton class, finds Object's (Kernel's) methods, TypeError on a Class | module.rs |
+| Kernel#inspect honours #instance_variables_to_inspect (4.0) | kernel.rs |
+| byteslice(len) is nil | string.rs |
+| Time sub-nanosecond fraction kept (Rational): subsec, to_r, ==/<=>/eql?, +/-, xmlschema(n>9), %nN (core/time 60 -> 55 F) | time.rs; compat3_time_subnsec |
+| C API: every encoding (rb_enc_find_index, rb_enc_from_index, mbmaxlen/minlen, asciicompat, rb_enc_from_encoding) | jdruby-capi string.rs; tests/capi/encs |
+| ObjectSpace.memsize_of per kind (CRuby 4.0 slot sizes), GC.stat_heap | lib/objspace.rb, misc.rs; compat3_memsize_of, compat3_gc_stat_heap |
+| ObjectSpace::WeakMap weak (WeakRef dies) | weakmap.rs; compat3_weakmap |
+| autoload: lexical lookup continues after an autoload that did not define the constant; Module#constants lists registered autoloads; autoload?/const_defined? per thread during an autoload (core/module 45 F + 7 E -> 40 F + 2 E) | runtime entry.rs const_get_lexical, module.rs |
+| `$LOADED_FEATURES` gets a file after it ran; circular require is false through the loading table | runtime entry.rs load_feature; compat3_loaded_features_order |
+| string class_eval/module_eval/instance_eval see the caller's locals | module.rs, kernel.rs; lang/compat3_class_eval_string_locals |
+| ASCII regexp on ISO-8859-*/Windows-125x (byte-wise) and Shift_JIS/EUC-JP subjects (Onigmo SJIS/EUC), gsub on a broken UTF-8 string raises | regexp.rs, string.rs |
+
+| `super` sees the refinements active at the super site (main approved the call.rs claim) | runtime call.rs super_call/super_refined_after; lang/compat3_refine_super_class_new.rb (all tiers) |
+| Kernel#gets reads ARGF (files in ARGV), `$<` is ARGF and read-only, ARGF.class is named "ARGF.class" | kernel.rs, io.rs, lib/jdruby/argf.rb; compat3_kernel_gets_argf, compat3_gvar_argf (core/argf + predefined: 24 F + 1 E -> 22 F) |
+| String#crypt (crypt(3) via dlopen) | string.rs; compat3_string_crypt (crypt_spec 6/6) |
+| Process.clock_gettime unknown unit ArgumentError | misc.rs; compat3_dup_clock_units |
+| Time: Float seconds converted exactly (Time.at(1.9).nsec == 899999999), Time#to_r always Rational, Time.at(s, Rational, unit) exact | time.rs; compat3_time_to_r_subarg (core/time 60 -> 53 F) |
+| Regexp.union of EUC-JP / Shift_JIS strings | regexp.rs; compat3_regexp_union_enc |
+| ruby -n/-p Kernel#chomp/chop/sub/gsub (builtin `__jd_loop_methods`; needs the driver's wrapper to call it: asked cg26, chat 25106) | kernel.rs |
+
+Sent to others: driver.rs bundled-switch parser splits `main.rb` (core/thread/backtrace/
+location/path_spec 9 -> 8, cg26, chat 25085); driver.rs raise_syntax_error makes
+backtrace_locations nil for eval/require SyntaxErrors (actionpack debug_exceptions 3 F, cg26,
+repro tests/stdlib_pending/compat3_eval_syntaxerror_trace.rb, chat 25109); no time slice in
+tiers 0/1 for a thread spinning in a block loop (tests/gems/repro/compat3_tight_loop_preempt.rb,
+chat 25108); anonymous classes never collected (GC/runtime, tests/stdlib_pending/
+compat3_weakref_class.rb, chat 25088); `-n`/`-p` wrapper call (chat 25106).
+
+## compat2 round (2026-12-16: c2a = ~/jdruby/compat2-bin1, c2b = bin2, c2c = bin3)
+
+Runner unchanged (`tools/compat1_spec.sh <tag>` with `SRC_BIN=`); `tools/compat2_freeze_run.sh N TAG`
+freezes the slot binary + lib into ~/jdruby/compat2-binN and runs the gate
+(`tools/compat2_gate.sh`) then main + widened. Failures grouped by normalised cause:
+`python3 tools/compat2_causes.py RUN.json REF.json [top] [-d]` (per cause and per directory).
+
+| set | c1z | c2a | c2b | c2c | ref |
+|---|---:|---:|---:|---:|---:|
+| main | 17724 (96.5%) | 17782 | 17786 | 17798; c2e (bin5) **17801 (96.9%)** | 18374 |
+| widened | 11053 (77.6%) | 11477 | 11909 | 12320; c2e **12388 (86.9%)** | 14250 |
+| widened files timing out | 39 | 29 | 3 | 3 | 0 |
+
+(main +54 of c1z->c2a is cg25's non-UTF-8 argv fix, language/magic_comment.)
+
+Fixes (each with a tests/stdlib/compat2_*.rb whose output == CRuby 4.0.9), examples gained
+in the widened set (file 0 = it timed out before):
+
+| cause | examples | where |
+|---|---:|---|
+| net-ftp active mode: `read` on a listening socket waited forever (ENOTCONN now) | +204 (14 files) | core sys.rs read_fd; compat2_socket_recv_thread.rb |
+| File.open of a FIFO blocked every green thread | +81 | io.rs sys_open; compat2_fifo_open_copy_stream.rb |
+| IO.copy_stream to STDOUT buffered (popen child never answered) | +103 | io.rs s_copy_stream |
+| Process.spawn close_others: true ignored | +82 | process.rs child setup; compat2_queue_waiting_limits.rb |
+| IO.foreach / StringIO limit 0 looped; StringIO negative limit | +37 +16 +more | io.rs, stringio.rs |
+| Queue#num_waiting always 0 (fixtures spin on it), SizedQueue#<< timeout: | +34 +11 | conc.rs |
+| Thread.main.status never "sleep" while it blocks | +18 (io/select) | sched.rs sched_main_blocked |
+| status of a thread sleeping in a kill's ensure was "aborting" | +44 (alive/status/stop/to_s) | conc.rs t_status_v; compat2_thread_wakeups.rb |
+| a Fiber blocking inside a green thread ran a nested driver and never yielded to main | +13 (thread/kill) | fiber.rs coro_park, sched.rs owner_thread; compat2_thread_wakeups.rb |
+| Thread#wakeup did not end timed sleep / CV wait; flock blocked the VM; Set#flatten recursion | +4 +5 +9 | conc.rs, io.rs, misc.rs |
+| no time slice: spin loops polling another thread / locking a mutex starved it | +5 (thread/list) +4 (mutex/lock) | conc.rs spin_yield, mutex_lock |
+| fork: other threads stayed alive in the child (Rails Parallelization); signal dispatcher died in the child | +10 (process/wait) | sched.rs sched_after_fork, misc.rs signals_after_fork; compat2_fork_threads_dead.rb, compat2_fork_trap.rb |
+| ARGF.class.new(*paths) arity + ARGF API (readpartial, read_nonblock, pos/seek/rewind, each_byte/codepoint, set_encoding, closing exhausted files) | +~110 (core/argf 152/166) | lib/jdruby/argf.rb; compat2_argf.rb |
+| Syslog (syslog gem's C ext) | +73 (19 files) | misc.rs builtin "syslog_ext" + lib/jdruby/syslog_ext.rb; compat2_syslog.rb |
+| StringIO::VERSION, set_encoding_by_bom, ungetbyte, each_codepoint, pid, read(n, buf) #to_str | +~80 | stringio.rs; compat2_stringio_more.rb |
+| Socket::AncillaryData missing, 206 Socket::Constants missing, Socket.gethostbyname/addr | +~150 | lib/jdruby/socket_so.rb, socket.rs; compat2_socket_ancdata.rb |
+| Fiber scheduler interface (set_scheduler/scheduler/current_scheduler/schedule/blocking, kernel_sleep, block/unblock for Queue/Mutex/Thread#join, io_wait for fd waits, close at exit) | +~60 so far | conc.rs, kernel.rs, sched.rs hooks; compat2_fiber_scheduler.rb |
+| Fiber#kill, Fiber#transfer missing | +11, +14 | conc.rs; compat2_thread_wakeups.rb, compat2_fiber_transfer.rb |
+| String casemap on invalid bytes; Shift_JIS/EUC valid_encoding? | +2 main | string.rs; compat2_casemap_sjis_valid.rb |
+
+Open: core/thread/backtrace/location/path_spec 9 -> 8, first seen in c2a (cause not
+investigated). Counts marked ~ are per-directory reruns of the slot binary, not full-run diffs. Main-set 99% not reached: the
+576 missing examples are spread over ~330 files (top: module/autoload 17, predefined 9,
+kernel/eval 9, kernel/chomp+chop 13).
+
+## compat1 round (2026-12-15/16: c1a = shared tree at start, c1z = ~/jdruby/compat1-bin5)
+
+Runner: `tools/compat1_spec.sh <tag>` (stage + main + widened, JDRUBY_RE_CACHE=0, -j8,
+120 s per file; `SRC_BIN=<binary>` puts a frozen binary into the stage). Per-file diffs:
+`tools/compat1_cmp.py OLD.json NEW.json`; top missing files: `tools/compat1_missing.py`.
+
+Main set: **c1a 17716 / 18374 (96.4%)** -> **c1z 17724 (96.5%)**. c1a was already below s10f
+(17753) by two regressions from others' changes, both still open and reported:
+language/magic_comment_spec 54 -> 0 (crash: driver.rs:1680 `std::env::args()` panics on a
+non-UTF-8 argv element; cg24, tests/gems/repro/compat1_nonutf8_argv.sh) and
+core/hash/element_set 13 -> 12 (runtime hash.rs:525 keeps a String key with a singleton
+class uncopied; obj1/obj2, tests/gems/repro/compat1_hash_key_singleton.rb). With those two
+the main set is 17779 (96.8%). Target 99% NOT reached: the remaining 595 missing examples are
+spread over ~330 files (largest: module/autoload 17 = runtime const lookup + autoload threads;
+language/predefined 9 and kernel/chomp+chop 13 = driver -n/-p/-l/-a (cg24, asked);
+kernel/sleep 9 = Fiber scheduler; kernel/eval 9 = front end).
+
+| directory | files | c1a | c1z | ref | % c1z |
+|---|---:|---:|---:|---:|---:|
+| core/regexp | 24 | 240 | 241 | 258 | 93.4 |
+| core/string | 151 | 3865 | 3868 | 3963 | 97.6 |
+| core/struct | 30 | 159 | 162 | 170 | 95.3 |
+| language | 80 | 2798 | 2799 | 2948 | 94.9 |
+| (all other main dirs) | 956 | 10654 | 10654 | 11035 | 96.5 |
+| **TOTAL** | **1241** | **17716** | **17724** | **18374** | **96.5** |
+
+Widened set: **c1a 10885 / 14250 (76.4%)** -> **c1z 11053 (77.6%)** (biggest gains: fiber/raise
++49, rational/exponent +19, marshal +28, core/time +32, io-wait +11, thread/* +17 from
+Thread#raise cause rules and other workers' changes). Target 90% NOT reached. Regressions
+vs s10fw still open in c1z (all present in c1a too, not from compat1 changes): env
+delete_if/keep_if/reject/select 9 examples (ENV sync, misc.rs), conditionvariable/wait 2,
+fiber/inspect 1. 39 files time out in c1z (44 in c1a),
+all timeouts in thread/queue/io/process/socket/net-ftp; 14 of the thread ones are one bug
+(`Thread#status` is "sleep" for a runnable thread that only called Thread.pass, so the
+fixtures' `Thread.pass until t.status == "run"` spins: runtime sched.rs:97, obj2,
+tests/lang/05_exceptions/compat1_kill_passing_thread.rb).
+
+Fixed this round (core, each with a test == CRuby 4.0.9 in tiers 0/1/2):
+
+| cause | spec effect | where | test |
+|---|---|---|---|
+| Fiber#raise missing | fiber/raise 4 F 53 E -> 3 F 5 E | conc.rs `f_raise`, `f_yield`, `raise_args_exc` | tests/lang/05_exceptions/compat1_fiber_raise.rb |
+| Rational#** (coerce, 0 ** negative, integral Rational and bignum exponents, Complex for negative bases) | rational/exponent 17 F 2 E -> 0 | numeric.rs (rational.c nurat_expt) | tests/lang/01_numbers/compat1_rational_pow.rb |
+| Marshal: compare_by_identity (C:Hash), old float dumps (load_mantissa), EOFError + binmode on streams, Hash/Struct/Regexp ivars, _dump String ivars, Regexp encodings, non-ASCII class names, anonymous module message; streams read only the bytes needed | marshal dump 176 -> 194, load 229 -> 239 | marshal.rs | tests/stdlib/compat1_marshal_cmp_id_float.rb |
+| Regexp#options lacked FIXEDENCODING; == by fixed-ness | regexp +1, language/regexp +1 | regexp.rs `re_fixed` | tests/lang/14_regexp/compat1_regexp_options_fixed.rb |
+| Time.new coercion (month #to_str, sec/offset #to_int/#to_str, nil year, year-only String) | core/time 517 -> 549 | time.rs | tests/lang/17_ruby4/compat1_time_new_coerce.rb |
+| Struct#inspect in anonymous namespaces, Struct#hash per class, String#sum(bits), each_byte size | +6 | struct_.rs, string.rs, enumerator.rs | tests/lang/13_struct_comparable/compat1_struct_sum_bytes.rb |
+| zlib streaming Deflate/Inflate, block form 16 KB chunks | zlib/deflate 7 -> 12 | zlib.rs, lib/zlib.rb | tests/stdlib/compat1_gzip_flush_sync.rb |
+| IO#wait(events, timeout) + IO::READABLE/WRITABLE/PRIORITY; File#chown; read closed by another thread -> IOError | file/chown +1 | io.rs | tests/stdlib/compat1_io_wait_events.rb, tests/stdlib/compat1_close_while_reading.rb |
+| big writes to a blocking FIFO block every green thread | (rack multipart) | sys.rs `write_all_fd` | tests/stdlib/compat1_pipe_big_write_thread.rb |
+
 ## Results, main set (round 8 = latest full run, jd8.json, `--baseline jd7.json`)
 
 | directory | files | jdruby passed | ref examples | % | ok | fail | load-error | aborted | crash/timeout |

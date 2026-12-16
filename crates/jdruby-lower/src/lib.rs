@@ -19,6 +19,7 @@
 //!   named `*`, `**`, `&`; anonymous `*`/`**`/`&` use those names too.
 //! * With both `splat` and `kwargs` flags, `args == [array, kwhash]`.
 
+pub mod annot;
 mod lower;
 mod node_name;
 mod scope;
@@ -40,6 +41,89 @@ pub struct LowerOptions {
     pub line: i32,
     /// The program's main script: defines `DATA` when the file has `__END__`.
     pub is_main: bool,
+    /// Lazy relowering (cg22): `(symbols, def_spans, wanted functions)` of
+    /// the first lowering; only the wanted method bodies are lowered.
+    pub partial: Option<std::sync::Arc<(Vec<String>, Vec<(u32, u32, u32)>, Vec<u32>)>>,
+    /// cg24: `def` bodies become stubs lowered on the first call
+    /// (`Program::lazy`, `lower_def`).
+    pub lazy: bool,
+    /// Record `Program::def_starts` (`JDRUBY_LAZY_CHECK`).
+    pub record_defs: bool,
+}
+
+/// Defs of lazily lowered files that stayed eager (endless, or a heredoc
+/// opener on their first / last line).
+pub static LAZY_EAGER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Defs shorter than this many source bytes stay eager (`JDRUBY_LAZY_MIN`,
+/// default 0): a tiny body costs less HIR than the module a lazy lowering
+/// creates when it is called.
+pub fn lazy_min() -> usize {
+    static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_LAZY_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Lowers the body of lazy def `d` of the file whose source is `src` (cg24):
+/// parses only the def's bytes, placed at their line and column, after the
+/// file's encoding / `frozen_string_literal` magic comments. The program's
+/// entry is the method's function (its top level only defines it and never
+/// runs).
+pub fn lower_def(src: &[u8], file: &str, d: &jdruby_ir::LazyDef) -> Result<Program, Vec<Diagnostic>> {
+    let (s, e) = (d.start as usize, d.end as usize);
+    if e > src.len() || s >= e {
+        return Err(vec![Diagnostic::new(file, d.line.max(1) as u32, 0, "lazy def: source range out of bounds".to_string())]);
+    }
+    let mut text: Vec<u8> = Vec::with_capacity(e - s + d.col as usize + 64);
+    let mut k = 0i32;
+    if let Some(enc) = magic_encoding(src) {
+        text.extend_from_slice(format!("# encoding: {enc}\n").as_bytes());
+        k += 1;
+    }
+    if let Some(f) = magic_fsl(src) {
+        text.extend_from_slice(format!("# frozen_string_literal: {f}\n").as_bytes());
+        k += 1;
+    }
+    text.resize(text.len() + d.col as usize, b' ');
+    let off_base = s as i64 - text.len() as i64;
+    text.extend_from_slice(&src[s..e]);
+    text.push(b'\n');
+    let po = jdruby_syntax::ParseOpts { partial: false, scopes: vec![], line: d.line - k };
+    let pr = jdruby_syntax::parse_with(&text, file, &po)?;
+    let root = pr.node();
+    let caps = scope::analyze(&root);
+    let mut l = lower::Lower::new(file, caps, vec![]);
+    l.src = &text;
+    l.off_base = off_base;
+    l.src_enc = magic_encoding(&text).filter(|e| !e.eq_ignore_ascii_case("utf-8"));
+    let typed = magic_typed(src);
+    l.sigs = if typed { annot::scan_sigs(&text, po.line.max(1) as u32) } else { Default::default() };
+    if typed && po.line < 1 {
+        // scan_sigs numbers from line 1 at least: renumber
+        l.sigs = annot::scan_sigs(&text, 1).into_iter().map(|(ln, s)| ((ln as i32 - 1 + po.line) as u32, s)).collect();
+    }
+    if let Some(sg) = d.sig.as_ref().filter(|_| typed) {
+        l.sigs.insert(d.line.max(1) as u32, sg.clone());
+    }
+    l.set_pending_hints(d.hints);
+    l.fsl_force = FROZEN_STRING_LITERAL.load(std::sync::atomic::Ordering::Relaxed) == 1 && magic_fsl(src) != Some(false);
+    let top = l.program(&root, FuncKind::Top, None);
+    if !l.errs.is_empty() {
+        return Err(l.errs);
+    }
+    let mut p = l.prog;
+    // the method: the function the top level defines first
+    let m = p.funcs[top.0 as usize].blocks.iter().flat_map(|b| b.insts.iter()).find_map(|i| match i {
+        jdruby_ir::Inst::DefMethod { func, .. } | jdruby_ir::Inst::DefSingletonMethod { func, .. } => Some(*func),
+        _ => None,
+    });
+    let Some(m) = m else {
+        return Err(vec![Diagnostic::new(file, d.line.max(1) as u32, 0, "lazy def: the slice defines no method".to_string())]);
+    };
+    // never runs: no need to keep its body
+    p.funcs[top.0 as usize].blocks = vec![jdruby_ir::Block { insts: vec![jdruby_ir::Inst::Nil(0)], term: jdruby_ir::Term::Return(0), handler: None }];
+    p.funcs[top.0 as usize].nregs = p.funcs[top.0 as usize].nregs.max(1);
+    p.entry = Some(m);
+    Ok(p)
 }
 
 /// Prism warnings that CRuby shows without `-w`.
@@ -70,6 +154,66 @@ fn magic_encoding(src: &[u8]) -> Option<String> {
     None
 }
 
+/// Process default for string literals without a `frozen_string_literal`
+/// magic comment (CLI `--enable-/--disable-frozen-string-literal`):
+/// 0 = chilled (Ruby 4.0 default), 1 = frozen, 2 = plain mutable (the
+/// runtime skips the chilled bit; set by the driver).
+pub static FROZEN_STRING_LITERAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// cg26: `# jdruby: typed` among the leading comment lines: the file's `#:`
+/// signatures are checked (TypeError) and typed versions are built. Without
+/// it signatures are comments, as on CRuby (gems violate their own RBS:
+/// zeitwerk 2.8.3). `JDRUBY_SIG_ALL=1` checks every file (old behaviour).
+pub fn magic_typed(src: &[u8]) -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("JDRUBY_SIG_ALL").as_deref() == Ok("1")) {
+        return true;
+    }
+    for l in src.split(|&c| c == b'\n') {
+        let s = String::from_utf8_lossy(l);
+        let t = s.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !t.starts_with('#') {
+            break;
+        }
+        let c = t.trim_start_matches('#').trim();
+        if c.strip_prefix("jdruby:").is_some_and(|r| r.trim() == "typed") {
+            return true;
+        }
+    }
+    false
+}
+
+/// `# frozen_string_literal: true|false` among the leading comment lines.
+fn magic_fsl(src: &[u8]) -> Option<bool> {
+    let mut r = None;
+    for l in src.split(|&c| c == b'\n') {
+        let s = String::from_utf8_lossy(l);
+        let t = s.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !t.starts_with('#') {
+            break;
+        }
+        let low = t.to_ascii_lowercase().replace('-', "_");
+        if let Some(p) = low.find("frozen_string_literal") {
+            let rest = low[p + 21..].trim_start();
+            if let Some(v) = rest.strip_prefix(':') {
+                let v = v.trim_start();
+                if v.starts_with("true") {
+                    r = Some(true);
+                } else if v.starts_with("false") {
+                    r = Some(false);
+                }
+            }
+        }
+    }
+    r
+}
+
 /// Sorted, deduplicated line numbers of every `Line` op in `p` (all functions: the
 /// script body, methods, blocks): the "executable lines" Coverage's lines mode reports
 /// as 0 before they run (for the loader's script-loaded hook).
@@ -87,16 +231,32 @@ pub fn executable_lines(p: &Program) -> Vec<u32> {
 }
 
 pub fn lower(source: &[u8], opts: &LowerOptions) -> Result<Program, Vec<Diagnostic>> {
-    let po = jdruby_syntax::ParseOpts { partial: opts.is_eval, scopes: opts.outer_scope.clone().unwrap_or_default(), line: opts.line };
+    let po = jdruby_syntax::ParseOpts { partial: opts.is_eval, scopes: opts.outer_scope.clone().unwrap_or_default(), line: if opts.line == 0 && !opts.is_eval { 1 } else { opts.line } };
     let pr = jdruby_syntax::parse_with(source, &opts.file, &po)?;
     let root = pr.node();
     let caps = scope::analyze(&root);
     let mut l = lower::Lower::new(&opts.file, caps, opts.outer_scope.clone().unwrap_or_default());
+    l.src = source;
+    l.lazy = opts.lazy && opts.outer_scope.as_ref().is_none_or(|s| s.is_empty());
+    l.record_defs = opts.record_defs;
     let kind = if opts.is_eval { FuncKind::Eval } else { FuncKind::Top };
     let data = if opts.is_main && !opts.is_eval { pr.data_offset() } else { None };
     // CRuby prints these at compile time unless $VERBOSE is nil (default level).
-    l.warnings = pr.warnings().into_iter().filter(|d| DEFAULT_WARNINGS.iter().any(|w| d.message.contains(w))).map(|d| format!("{}:{}: warning: {}", d.file, d.line, d.message)).collect();
+    // the others are verbose level: printed only when $VERBOSE is true (-w)
+    l.warnings = pr.warnings().into_iter().map(|d| (format!("{}:{}: warning: {}", d.file, d.line, d.message), !DEFAULT_WARNINGS.iter().any(|w| d.message.contains(w)))).collect();
     l.src_enc = magic_encoding(source).filter(|e| !e.eq_ignore_ascii_case("utf-8"));
+    // cg26: `#:` signatures are checked only in files that opt in (main 25070)
+    l.sigs = if magic_typed(source) { annot::scan_sigs(source, po.line.max(1) as u32) } else { Default::default() };
+    if let Some(pa) = &opts.partial {
+        let (syms, spans, want) = &**pa;
+        // the same symbol table as the first lowering (interning is by
+        // position): every symbol id comes out the same
+        l.prog.symbols = syms.clone();
+        let mut w = want.clone();
+        w.sort_unstable();
+        l.partial = Some((w, spans.iter().map(|&(f, nf, ns)| (f, (nf, ns))).collect()));
+    }
+    l.fsl_force = FROZEN_STRING_LITERAL.load(std::sync::atomic::Ordering::Relaxed) == 1 && magic_fsl(source) != Some(false);
     let id = l.program(&root, kind, data);
     l.prog.entry = Some(id);
     if !l.errs.is_empty() {

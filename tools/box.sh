@@ -21,8 +21,12 @@ SSH=(ssh -i "$KEY" -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=accept-n
 
 ip() { cat "$IPF" 2>/dev/null || true; }
 refresh_ip() {
-  aws ec2 describe-instances --instance-ids "$IID" --region "$REGION" \
-    --query "Reservations[0].Instances[0].PublicIpAddress" --output text > "$IPF"
+  # keep the cached address when the lookup fails (network blip): an empty
+  # file would break every later call
+  local new
+  new="$(aws ec2 describe-instances --instance-ids "$IID" --region "$REGION" \
+    --query "Reservations[0].Instances[0].PublicIpAddress" --output text 2>/dev/null || true)"
+  case "$new" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) printf '%s' "$new" > "$IPF" ;; esac
 }
 [ -n "$(ip)" ] || refresh_ip
 if ! "${SSH[@]}" "ubuntu@$(ip)" true 2>/dev/null; then

@@ -230,6 +230,19 @@ pub fn analyze(p: &Program, f: &Function) -> FnInfo {
     // ---- hints ----
     let mut hint = vec![Ty::Unknown; n];
     let mut worth = false;
+    // declared parameter types (`#:` signatures, cg19): the entry check
+    // emitted by the lowering ran before the body, so these are good guesses
+    if let Some(a) = p.annot_of(f) {
+        for (i, &(t, nilable)) in a.params.iter().enumerate() {
+            if i < n && !nilable {
+                match t {
+                    jdruby_ir::DeclTy::Integer => hint[i] = Ty::Fixnum,
+                    jdruby_ir::DeclTy::Float => hint[i] = Ty::Float,
+                    _ => {}
+                }
+            }
+        }
+    }
     let up = |h: &mut Vec<Ty>, r: Reg, t: Ty| -> bool {
         let r = r as usize;
         if r < h.len() && h[r] < t {
@@ -307,8 +320,22 @@ pub fn analyze(p: &Program, f: &Function) -> FnInfo {
             }
         }
     }
+    // cg21 (off with JDRUBY_ANNOT_SPEC=0): a loop-free method with checked
+    // Integer/Float parameters gets typed versions of its body too
+    if worth && annot_spec() && p.annot_of(f).is_some_and(|a| a.params.iter().any(|&(t, n)| !n && matches!(t, jdruby_ir::DeclTy::Integer | jdruby_ir::DeclTy::Float))) {
+        for b in 1..nb {
+            if !matches!(f.blocks[b].term, Term::Raise(_)) {
+                in_loop[b] = true;
+            }
+        }
+    }
     let worth = worth && in_loop.iter().any(|&x| x);
     FnInfo { live_in, live_at, live_term, hint, worth, in_loop }
+}
+
+fn annot_spec() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_ANNOT_SPEC").as_deref() != Ok("0"))
 }
 
 fn jdruby_abi_fixable(v: i64) -> bool {

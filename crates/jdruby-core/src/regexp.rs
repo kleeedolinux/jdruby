@@ -61,7 +61,7 @@ fn re_equal(a: Value, b: Value) -> bool {
         return false;
     }
     let (x, y) = (re(a), re(b));
-    x.src == y.src && (x.opts & 7) == (y.opts & 7) && re_enc(x) == re_enc(y) && (x.opts & OPT_FIXED) == (y.opts & OPT_FIXED)
+    x.src == y.src && (x.opts & 7) == (y.opts & 7) && re_enc(x) == re_enc(y) && re_fixed(x) == re_fixed(y)
 }
 /// Explicit regexp encoding (Regexp.new of a String in another encoding, or with
 /// FIXEDENCODING): encoding index + 1 kept in opts bits 40..56.
@@ -73,11 +73,25 @@ pub fn xenc(opts: i64) -> Option<u64> {
 pub fn with_xenc(opts: i64, e: u64) -> i64 {
     (opts & !(0xffff << XENC_SHIFT)) | (((e + 1) as i64) << XENC_SHIFT) | OPT_FIXED
 }
+fn re_fixed(r: &Re) -> bool {
+    let non_ascii = !(r.src.is_ascii() && !has_high_escape(&r.src));
+    // /à/n: a non-ASCII /n regexp is fixed to ASCII-8BIT (options NOENCODING|FIXEDENCODING)
+    r.opts & OPT_FIXED != 0 || (r.opts & OPT_N == 0 && (has_u_escape(&r.src) || non_ascii)) || (r.opts & OPT_N != 0 && non_ascii)
+}
+/// The regexp's encoding (computed once at compile: src and opts never change).
 fn re_enc(r: &Re) -> u64 {
+    r.enc
+}
+fn re_enc_of(src: &[u8], opts: i64) -> u64 {
+    struct R<'a> {
+        src: &'a [u8],
+        opts: i64,
+    }
+    let r = R { src, opts };
     if let Some(e) = xenc(r.opts) {
         return e;
     }
-    let ascii = r.src.is_ascii() && !has_high_escape(&r.src);
+    let ascii = r.src.is_ascii() && !has_high_escape(r.src);
     match (r.opts >> LIT_ENC_SHIFT) & 0xf {
         1 => return ENC_UTF8,
         2 => return crate::string::enc_index_by_name("EUC-JP").unwrap_or(ENC_UTF8),
@@ -104,13 +118,91 @@ pub struct Re {
     /// Byte-wise variant used on BINARY strings when the pattern has no fixed
     /// encoding (CRuby recompiles such a regexp for the string's encoding).
     pub bin: std::sync::OnceLock<Option<Regex>>,
+    /// Variant compiled in the regexp's UTF-16/32 encoding (src is kept as UTF-8).
+    pub wide: std::sync::OnceLock<Option<Regex>>,
+    /// An ASCII pattern compiled for Shift_JIS (kind 3) / EUC-JP (kind 2) subjects, so it
+    /// matches whole multibyte characters (faraday Utils.escape on Shift_JIS)
+    pub mb: std::sync::OnceLock<Option<(Regex, i64)>>,
+    /// cg28: re_enc_of(src, opts), cached (it scanned the source on every match).
+    pub enc: u64,
+}
+/// enc_bytes_k code of a wide Unicode encoding: 6/7 UTF-16 LE/BE, 8/9 UTF-32 LE/BE.
+fn wide_kind(enc: u64) -> Option<i64> {
+    match crate::string::enc_info(enc).name {
+        "UTF-16LE" => Some(6),
+        "UTF-16BE" => Some(7),
+        "UTF-32LE" => Some(8),
+        "UTF-32BE" => Some(9),
+        _ => None,
+    }
+}
+fn compile_wide(src: &[u8], opts: i64, kind: i64) -> Option<Regex> {
+    // POSIX brackets are Unicode ([[:space:]] has U+3000), as in compile()
+    let pre = posix_unicode(src);
+    let s = std::str::from_utf8(&pre).ok()?;
+    let mut w = Vec::new();
+    match kind {
+        6 | 7 => {
+            for u in s.encode_utf16() {
+                w.extend_from_slice(&if kind == 6 { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+        }
+        _ => {
+            for c in s.chars() {
+                let u = c as u32;
+                w.extend_from_slice(&if kind == 8 { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+        }
+    }
+    let mut o = RegexOptions::from_bits_retain(onig_sys::ONIG_OPTION_WORD_IS_ASCII | onig_sys::ONIG_OPTION_DIGIT_IS_ASCII | onig_sys::ONIG_OPTION_SPACE_IS_ASCII);
+    if opts & OPT_I != 0 {
+        o |= RegexOptions::REGEX_OPTION_IGNORECASE;
+    }
+    if opts & OPT_X != 0 {
+        o |= RegexOptions::REGEX_OPTION_EXTEND;
+    }
+    if opts & OPT_M != 0 {
+        o |= RegexOptions::REGEX_OPTION_MULTILINE;
+    }
+    Regex::with_options_and_encoding(enc_bytes_k(&w, false, kind), o, Syntax::ruby()).ok()
+}
+/// enc_bytes_k kind of a Japanese multibyte subject encoding: 3 Shift_JIS family, 2 EUC-JP
+fn mb_kind(enc: u64) -> Option<i64> {
+    match crate::string::enc_info(enc).name {
+        "Shift_JIS" | "Windows-31J" | "SJIS-DoCoMo" | "SJIS-KDDI" | "SJIS-SoftBank" | "MacJapanese" => Some(3),
+        "EUC-JP" | "eucJP-ms" | "CP51932" | "EUC-JIS-2004" => Some(2),
+        _ => None,
+    }
+}
+fn single_byte(enc: u64) -> bool {
+    let n = crate::string::enc_info(enc).name;
+    ["ISO-8859-", "Windows-125", "Windows-874", "KOI8-", "IBM", "CP85", "mac", "TIS-620"].iter().any(|p| n.starts_with(p))
 }
 impl Re {
     /// The compiled pattern for a subject in encoding `enc`, and whether it
     /// matches bytes (binary).
-    pub fn for_enc(&self, enc: u64) -> (&Regex, bool) {
+    pub fn for_enc(&self, enc: u64) -> (&Regex, bool, i64) {
+        let kind = self.opts >> LIT_ENC_SHIFT & 0xf;
+        if let Some(wk) = wide_kind(enc).filter(|_| xenc(self.opts) == Some(enc)) {
+            // UTF-16/32 regexp on a string of that encoding: Onigmo's own wide encoding
+            if let Some(r) = self.wide.get_or_init(|| compile_wide(&self.src, self.opts, wk)) {
+                return (r, false, wk);
+            }
+        }
+        if let Some(mk) = mb_kind(enc).filter(|_| self.opts & (OPT_N | OPT_FIXED) == 0 && kind == 0 && self.src.is_ascii()) {
+            if let Some((r, k)) = self.mb.get_or_init(|| compile(&self.src, self.opts | (mk << LIT_ENC_SHIFT)).ok().map(|r| (r.re, mk))) {
+                return (r, false, *k);
+            }
+        }
+        let (r, b) = self.for_enc1(enc);
+        (r, b, kind)
+    }
+    fn for_enc1(&self, enc: u64) -> (&Regex, bool) {
         let binary = self.opts & OPT_N != 0;
-        if !binary && enc == ENC_BINARY && self.opts & OPT_FIXED == 0 && self.src.is_ascii() {
+        // BINARY and the ASCII-compatible single-byte encodings (ISO-8859-*, Windows-125*,
+        // KOI8, IBM/CP code pages...): match byte-wise; the UTF-8 decoder would swallow the
+        // bytes after a high byte (mail: "Linds\xE4r <a@b>".split(/\s/) in ISO-8859-1)
+        if !binary && (enc == ENC_BINARY || single_byte(enc)) && self.opts & OPT_FIXED == 0 && self.src.is_ascii() {
             if let Some(r) = self.bin.get_or_init(|| compile(&self.src, self.opts | OPT_N).ok().map(|r| r.re)) {
                 return (r, true);
             }
@@ -121,6 +213,12 @@ impl Re {
 impl Payload for Re {
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
         compile(&self.src, self.opts).ok().map(|r| Box::new(r) as Box<dyn Payload>)
+    }
+    /// Estimate of the Onigmo program (malloc'd outside the GC heap): measured
+    /// ~1.6 KB per Regexp for Rails' ~20-byte patterns (obj2 heaptrack).
+    /// Depends only on `src`, which never changes after compile.
+    fn external_size(&self) -> usize {
+        512 + 64 * self.src.len()
     }
 }
 pub struct Md {
@@ -153,6 +251,14 @@ fn enc_bytes_k(b: &[u8], binary: bool, kind: i64) -> EncodedBytes<'_> {
         unsafe { EncodedBytes::from_parts(b, &raw mut onig_sys::OnigEncodingSJIS) }
     } else if kind == 5 {
         unsafe { EncodedBytes::from_parts(b, &raw mut onig_sys::OnigEncodingISO_8859_1) }
+    } else if kind == 6 {
+        unsafe { EncodedBytes::from_parts(b, &raw mut onig_sys::OnigEncodingUTF16_LE) }
+    } else if kind == 7 {
+        unsafe { EncodedBytes::from_parts(b, &raw mut onig_sys::OnigEncodingUTF16_BE) }
+    } else if kind == 8 {
+        unsafe { EncodedBytes::from_parts(b, &raw mut onig_sys::OnigEncodingUTF32_LE) }
+    } else if kind == 9 {
+        unsafe { EncodedBytes::from_parts(b, &raw mut onig_sys::OnigEncodingUTF32_BE) }
     } else {
         unsafe { EncodedBytes::from_parts(b, &raw mut onig_sys::OnigEncodingUTF8) }
     }
@@ -331,7 +437,7 @@ pub fn compile(src: &[u8], opts: i64) -> Result<Re, String> {
         true
     });
     names.sort_by_key(|x| x.1);
-    Ok(Re { re, src: src.to_vec(), opts, names, bin: std::sync::OnceLock::new() })
+    Ok(Re { re, src: src.to_vec(), opts, names, bin: std::sync::OnceLock::new(), wide: std::sync::OnceLock::new(), mb: std::sync::OnceLock::new(), enc: re_enc_of(src, opts) })
 }
 pub fn is_regexp(v: Value) -> bool {
     is_kind(v, Kind::Regexp)
@@ -396,7 +502,9 @@ pub fn get_pat(th: &mut Thread, v: Value) -> R {
 }
 fn make_md(s: Value, r: Value, region: &Region) -> Value {
     let regs: Vec<Option<(usize, usize)>> = (0..region.len()).map(|i| region.pos(i)).collect();
-    let frozen = freeze(str_new_class(&rstr(s).s, str_enc(s), vm().c.string));
+    // rb_str_new_frozen: an already frozen subject is shared, not copied (String#split
+    // and #gsub match a private frozen copy once instead of copying it per match)
+    let frozen = if is_frozen(s) { s } else { freeze(str_new_class(&rstr(s).s, str_enc(s), vm().c.string)) };
     let names = re(r).names.clone();
     typed_new(vm().c.match_data, Kind::MatchData, Box::new(Md { str: frozen, regs, names, re: r }))
 }
@@ -427,6 +535,51 @@ fn enc_match_check(th: &mut Thread, rr: &Re, s: Value) -> R<()> {
     }
     Ok(())
 }
+/// cg28 `JDRUBY_RE_FAST=0`: the old per-match path (new Region and onig MatchParam
+/// malloc/free on every search).
+fn re_fast() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("JDRUBY_RE_FAST").as_deref() != Ok("0"))
+}
+const _: () = assert!(std::mem::size_of::<Regex>() == std::mem::size_of::<onig_sys::OnigRegex>());
+thread_local! {
+    static REGION: std::cell::RefCell<Region> = std::cell::RefCell::new(Region::new());
+}
+/// Search (or anchored match when `anchored`) of `rx` in `eb` from byte `pos`, with a
+/// per-thread reused Region and onig_search/onig_match (stack MatchParam, no malloc);
+/// `f` builds the result from the region while it is borrowed.
+fn onig_find<T>(rx: &Regex, eb: EncodedBytes<'_>, pos: usize, to: usize, anchored: bool, f: impl FnOnce(&Region) -> T) -> Option<T> {
+    use onig::EncodedChars;
+    let run = |region: &mut Region| -> Option<T> {
+        if !re_fast() {
+            let found = if anchored {
+                rx.match_with_encoding(eb, pos, SearchOptions::SEARCH_OPTION_NONE, Some(region)).map(|_| 0)
+            } else {
+                rx.search_with_encoding(eb, pos, to, SearchOptions::SEARCH_OPTION_NONE, Some(region))
+            };
+            return found.map(|_| f(region));
+        }
+        // the onig crate's Regex is a single OnigRegex pointer (asserted above)
+        let raw = unsafe { *(rx as *const Regex as *const onig_sys::OnigRegex) };
+        if eb.encoding() != unsafe { onig_sys::onig_get_encoding(raw) } {
+            return None; // what search_with_param reports as an error
+        }
+        let (beg, end) = (eb.start_ptr(), eb.limit_ptr());
+        let rg = region as *mut Region as *mut onig_sys::OnigRegion;
+        let r = unsafe {
+            if anchored {
+                onig_sys::onig_match(raw, beg, end, beg.add(pos), rg, 0)
+            } else {
+                onig_sys::onig_search(raw, beg, end, beg.add(pos), end, rg, 0)
+            }
+        };
+        (r >= 0).then(|| f(region))
+    };
+    REGION.with(|c| match c.try_borrow_mut() {
+        Ok(mut g) => run(&mut g),
+        Err(_) => run(&mut Region::new()),
+    })
+}
 /// Search from byte `pos`; sets `$~` when `set` is true.
 pub fn re_search(th: &mut Thread, r: Value, s: Value, pos: usize, set: bool) -> R<Option<Value>> {
     let s = expect_str(th, s)?;
@@ -439,14 +592,28 @@ pub fn re_search(th: &mut Thread, r: Value, s: Value, pos: usize, set: bool) -> 
     }
     let rr = re(r);
     enc_match_check(th, rr, s)?;
-    let mut region = Region::new();
-    let (rx, binary) = rr.for_enc(str_enc(s));
-    let found = rx.search_with_encoding(enc_bytes_k(b, binary, rr.opts >> LIT_ENC_SHIFT & 0xf), pos, b.len(), SearchOptions::SEARCH_OPTION_NONE, Some(&mut region));
-    let m = found.map(|_| make_md(s, r, &region));
+    let (rx, binary, kind) = rr.for_enc(str_enc(s));
+    let m = onig_find(rx, enc_bytes_k(b, binary, kind), pos, b.len(), false, |region| make_md(s, r, region));
     if set {
         set_last_match(th, m.unwrap_or(Value::NIL));
     }
     Ok(m)
+}
+/// cg28: does `r` match `s` from byte `pos` (match?: no MatchData, no subject copy,
+/// $~ untouched). Same checks as re_search.
+pub fn re_test(th: &mut Thread, r: Value, s: Value, pos: usize) -> R<bool> {
+    if !re_fast() {
+        return Ok(re_search(th, r, s, pos, false)?.is_some());
+    }
+    let s = expect_str(th, s)?;
+    let b = &rstr(s).s;
+    if pos > b.len() {
+        return Ok(false);
+    }
+    let rr = re(r);
+    enc_match_check(th, rr, s)?;
+    let (rx, binary, kind) = rr.for_enc(str_enc(s));
+    Ok(onig_find(rx, enc_bytes_k(b, binary, kind), pos, b.len(), false, |_| ()).is_some())
 }
 /// Anchored match at byte `pos`.
 pub fn re_match_at(th: &mut Thread, r: Value, s: Value, pos: usize) -> R<Option<Value>> {
@@ -457,10 +624,15 @@ pub fn re_match_at(th: &mut Thread, r: Value, s: Value, pos: usize) -> R<Option<
     }
     let rr = re(r);
     enc_match_check(th, rr, s)?;
-    let mut region = Region::new();
-    let (rx, binary) = rr.for_enc(str_enc(s));
-    let found = rx.match_with_encoding(enc_bytes_k(b, binary, rr.opts >> LIT_ENC_SHIFT & 0xf), pos, SearchOptions::SEARCH_OPTION_NONE, Some(&mut region));
-    Ok(found.map(|_| make_md(s, r, &region)))
+    let (rx, binary, kind) = rr.for_enc(str_enc(s));
+    Ok(onig_find(rx, enc_bytes_k(b, binary, kind), pos, b.len(), true, |region| make_md(s, r, region)))
+}
+/// cg28: MatchData for a String pattern `pat` found at byte `at` of frozen `s`
+/// (String#sub/gsub with a String pattern): no Regexp is compiled; MatchData#regexp
+/// builds the escaped Regexp on first use (CRuby match_regexp does the same).
+pub fn md_for_str(s: Value, at: usize, pat: &[u8]) -> Value {
+    let p = freeze(str_new_class(pat, str_enc(s), vm().c.string));
+    typed_new(vm().c.match_data, Kind::MatchData, Box::new(Md { str: s, regs: vec![Some((at, at + pat.len()))], names: vec![], re: p }))
 }
 /// Raw match of Regexp `r` against `b` (no MatchData): `anchored` = match at 0,
 /// else search. Returns group spans and the group names.
@@ -478,6 +650,10 @@ pub fn re_regs(r: Value, b: &[u8], anchored: bool) -> Option<(Vec<Option<(usize,
 pub fn md_regs(m: Value) -> &'static mut Vec<Option<(usize, usize)>> {
     &mut typed::<Md>(m).unwrap().regs
 }
+/// The group names of MatchData `m`, borrowed (valid while `m` is alive).
+pub fn md_names_ref(m: Value) -> &'static [(String, usize)] {
+    &typed::<Md>(m).unwrap().names
+}
 pub fn md_names(m: Value) -> Vec<(String, usize)> {
     typed::<Md>(m).unwrap().names.clone()
 }
@@ -492,6 +668,16 @@ fn md_group(m: Value, i: usize) -> Value {
     }
 }
 fn byte_to_char(s: Value, b: usize) -> usize {
+    if wide_kind(str_enc(s)).is_some() {
+        let mut i = 0;
+        let mut n = 0;
+        let bs = &rstr(s).s[..b];
+        while i < bs.len() {
+            i += crate::string::enc_char_len(str_enc(s), bs, i);
+            n += 1;
+        }
+        return n;
+    }
     String::from_utf8_lossy(&rstr(s).s[..b]).chars().count()
 }
 
@@ -617,7 +803,10 @@ fn r_to_s(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         out.push(c);
     }
     out.push(b')');
-    Ok(str_from_vec(out, ENC_UTF8))
+    // a fixed ASCII-8BIT regexp (/\xE0/n) gives a BINARY string, so interpolating it
+    // into another regexp keeps the bytes binary (net/imap RFC3629 patterns)
+    let e = if re_fixed(r) && re_enc(r) == ENC_BINARY { ENC_BINARY } else { ENC_UTF8 };
+    Ok(str_from_vec(out, e))
 }
 fn r_new(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
     let r = r_new_plain(th, a)?;
@@ -671,7 +860,7 @@ fn r_new_plain(th: &mut Thread, a: &[Value]) -> R {
         }
     };
     let b = rstr(src).s.clone();
-    let opts = if str_enc(src) == ENC_BINARY && !b.is_ascii() { opts | OPT_N } else { opts };
+    let opts = if str_enc(src) == ENC_BINARY && (!b.is_ascii() || has_high_escape(&b)) { opts | OPT_N } else { opts };
     // a non-ASCII EUC-JP / Windows-31J (Shift_JIS) source fixes the regexp's encoding
     let opts = if !b.is_ascii() && (opts >> LIT_ENC_SHIFT) & 0xf == 0 {
         match crate::string::enc_info(str_enc(src)).name {
@@ -729,7 +918,7 @@ fn r_eqq(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let st = if v.is_static_sym() { str_from(sym_str(v)) } else if is_string(v) { v } else {
         match call_opt(th, v, sym::TO_STR, &[])? {
             Some(x) if is_string(x) => x,
-            _ => return Ok(Value::FALSE),
+            _ => { set_last_match(th, Value::NIL); return Ok(Value::FALSE) } // rb_reg_eqq: $~ = nil
         }
     };
     Ok(bool_v(re_search(th, s, st, 0, true)?.is_some()))
@@ -785,7 +974,7 @@ fn r_match_p(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let st = if a[0].is_static_sym() { str_from(sym_str(a[0])) } else { expect_str(th, a[0])? };
     broken_check(th, st)?;
     let Some(pos) = match_pos(th, st, a.get(1).copied())? else { return Ok(Value::FALSE) };
-    Ok(bool_v(re_search(th, s, st, pos, false)?.is_some()))
+    Ok(bool_v(re_test(th, s, st, pos)?))
 }
 /// `v` as a Regexp (itself or its #to_regexp), else None.
 fn try_regexp(th: &mut Thread, v: Value) -> R<Option<Value>> {
@@ -885,6 +1074,11 @@ fn r_union(th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
             opts |= OPT_N | OPT_FIXED | (4 << LIT_ENC_SHIFT);
         } else if e != ENC_UTF8 {
             opts = with_xenc(opts, e);
+            // EUC-JP / Shift_JIS pieces: compile with Onigmo's own encoding (their bytes
+            // are not UTF-8: "invalid code point value", activerecord base_test)
+            if let Some(k) = mb_kind(e) {
+                opts |= k << LIT_ENC_SHIFT;
+            }
         } else {
             opts |= OPT_FIXED;
         }
@@ -1042,8 +1236,8 @@ pub fn init() {
         Err(th.type_error("already initialized regexp"))
     });
     def_s(r, "compile", -1, r_new);
-    def_s(r, "escape", 1, |th, _, a, _| { let s = if a[0].is_static_sym() { str_from(sym_str(a[0])) } else { expect_str(th, a[0])? }; Ok(str_from_vec(escape(&rstr(s).s), str_enc(s))) });
-    def_s(r, "quote", 1, |th, _, a, _| { let s = if a[0].is_static_sym() { str_from(sym_str(a[0])) } else { expect_str(th, a[0])? }; Ok(str_from_vec(escape(&rstr(s).s), str_enc(s))) });
+    def_s(r, "escape", 1, |th, _, a, _| { let s = if a[0].is_static_sym() { str_from(sym_str(a[0])) } else { expect_str(th, a[0])? }; let e = escape(&rstr(s).s); let enc = if e.is_ascii() && crate::string::enc_info(str_enc(s)).ascii { ENC_ASCII } else { str_enc(s) }; Ok(str_from_vec(e, enc)) });
+    def_s(r, "quote", 1, |th, _, a, _| { let s = if a[0].is_static_sym() { str_from(sym_str(a[0])) } else { expect_str(th, a[0])? }; let e = escape(&rstr(s).s); let enc = if e.is_ascii() && crate::string::enc_info(str_enc(s)).ascii { ENC_ASCII } else { str_enc(s) }; Ok(str_from_vec(e, enc)) });
     def_s(r, "union", -1, r_union);
     def_s(r, "last_match", -1, |th, _, a, _| { let m = last_match(th); if a.is_empty() || m.is_nil() { Ok(m) } else { call(th, m, sym::AREF, a) } });
     for (n, v) in [("IGNORECASE", OPT_I), ("EXTENDED", OPT_X), ("MULTILINE", OPT_M), ("FIXEDENCODING", OPT_FIXED), ("NOENCODING", OPT_N)] {
@@ -1058,16 +1252,22 @@ pub fn init() {
         let e = re_enc(r);
         // an ASCII-incompatible regexp keeps its source transcoded to UTF-8
         let e = if crate::string::enc_info(e).ascii { e } else { ENC_UTF8 };
-        Ok(freeze(str_from_vec(r.src.clone(), if e == ENC_BINARY && r.src.is_ascii() { ENC_ASCII } else { e })))
+        Ok(freeze(str_from_vec(r.src.clone(), if e == ENC_BINARY && r.src.is_ascii() && !re_fixed(r) { ENC_ASCII } else { e })))
     });
     def(r, "to_s", 0, r_to_s);
     def(r, "inspect", 0, r_inspect);
-    def(r, "options", 0, |_, s, _, _| Ok(Value::fixnum(re(s).opts & !(0xf << LIT_ENC_SHIFT) & 0xffff_ffff)));
-    def(r, "encoding", 0, |_, s, _, _| Ok(crate::string::enc_object(re_enc(re(s)))));
-    def(r, "fixed_encoding?", 0, |_, s, _, _| {
-        let r = re(s);
-        Ok(bool_v(r.opts & OPT_FIXED != 0 || (r.opts & OPT_N == 0 && (has_u_escape(&r.src) || !(r.src.is_ascii() && !has_high_escape(&r.src))))))
+    // FIXEDENCODING (16) is part of #options whenever #fixed_encoding? is true (/あ/ -> 16)
+    def(r, "options", 0, |_, s, _, _| {
+        let ro = re(s).opts;
+        let mut o = ro & !(0xf << LIT_ENC_SHIFT) & 0xffff_ffff;
+        // Regexp.union of fixed ASCII-8BIT pieces: compiled byte-wise, reported FIXED only
+        if (ro >> LIT_ENC_SHIFT) & 0xf == 4 && ro & OPT_FIXED != 0 {
+            o &= !OPT_N;
+        }
+        Ok(Value::fixnum(if re_fixed(re(s)) { o | OPT_FIXED } else { o }))
     });
+    def(r, "encoding", 0, |_, s, _, _| Ok(crate::string::enc_object(re_enc(re(s)))));
+    def(r, "fixed_encoding?", 0, |_, s, _, _| Ok(bool_v(re_fixed(re(s)))));
     // CRuby's match cache cannot handle backreferences, lookaround, atomic groups,
     // absence operators and possessive quantifiers; everything else runs in linear time.
     def_s(r, "linear_time?", -1, |th, _, a, _| {
@@ -1203,6 +1403,16 @@ pub fn init() {
     def(m, "size", 0, |_, s, _, _| Ok(usz(md(s).regs.len())));
     def(m, "length", 0, |_, s, _, _| Ok(usz(md(s).regs.len())));
     def(m, "string", 0, |_, s, _, _| Ok(md(s).str));
-    def(m, "regexp", 0, |_, s, _, _| Ok(md(s).re));
+    def(m, "regexp", 0, |th, s, _, _| {
+        // md_for_str keeps the String pattern: its escaped Regexp is built on first use
+        let d = md(s);
+        if is_string(d.re) {
+            let r = regexp_new(th, &escape(&rstr(d.re).s), 0)?;
+            let d = md(s);
+            d.re = r;
+            wb(s, r);
+        }
+        Ok(md(s).re)
+    });
     def(m, "values_at", -1, m_values_at);
 }

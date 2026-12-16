@@ -139,6 +139,13 @@ fn me_arity(me: Value) -> i32 {
         MeKind::AttrReader => 0,
         MeKind::AttrWriter => 1,
         MeKind::Bmethod => proc_arity(m.extra),
+        _ if !m.meta.is_null() => {
+            // CRuby rb_method_entry_arity (iseq min/max): optional keywords make it -(req+1)
+            let ps = unsafe { &(*m.meta).params };
+            let min = (ps.req + ps.post) as i32 + if ps.kw_required > 0 { 1 } else { 0 };
+            let max = (ps.req + ps.opt + ps.post) as i32 + if ps.kw_count > 0 || ps.kwrest_slot >= 0 { 1 } else { 0 };
+            if ps.rest_slot < 0 && min == max { min } else { -(min + 1) }
+        }
         _ => m.arity,
     }
 }
@@ -317,6 +324,15 @@ fn m_parameters(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         MeKind::AttrReader => Ok(ary_new(vec![])),
         MeKind::Builtin => {
             let out = ary_new(vec![]);
+            // Kernel#warn is Ruby in CRuby (<internal:warning>): prism's polyfill/warn.rb
+            // prepends anonymous modules unless its parameters show `category:`
+            let kern = vm().c.kernel;
+            if m.orig_name == intern("warn") && (m.owner == kern || cdata(m.owner).singleton && cdata(m.owner).attached == kern) {
+                ary_push(out, ary_new(vec![intern("rest"), intern("msgs")]));
+                ary_push(out, ary_new(vec![intern("key"), intern("uplevel")]));
+                ary_push(out, ary_new(vec![intern("key"), intern("category")]));
+                return Ok(out);
+            }
             if m.arity >= 0 {
                 for _ in 0..m.arity {
                     ary_push(out, ary_new(vec![intern("req")]));
@@ -402,6 +418,65 @@ fn b_lv_set(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     binding_local_set(s, n, a[1]);
     Ok(a[1])
 }
+/// Implicit parameters of the binding's own (innermost) scope, as their binding slot
+/// names: `it` is the slot "%it", numbered ones "_1".."_N" (lower.rs block params). compat5
+fn implicit_slots(s: Value) -> Vec<String> {
+    // yj7: a block without own locals binds its creator's Env (binding_of_frame):
+    // its own scope is empty, the innermost Env belongs to an outer scope
+    if let Some(p) = binding_payload(s) {
+        if !p.meta.is_null() && unsafe { (*p.meta).env_slots } == 0 && matches!(unsafe { (*p.meta).kind }, jdruby_abi::FuncKind::Block | jdruby_abi::FuncKind::Lambda) {
+            return vec![];
+        }
+    }
+    let Some((_, _, scopes)) = binding_info(s) else { return vec![] };
+    let Some(inner) = scopes.last() else { return vec![] };
+    inner.iter().filter(|n| *n == "%it" || numbered_param(n.as_bytes())).cloned().collect()
+}
+/// Binding#implicit_parameter_get/defined? name: Symbol, String or #to_str;
+/// returns the slot name, or NameError if `name` is no implicit parameter.
+fn implicit_name(th: &mut Thread, v: Value) -> R<(String, Value)> {
+    let n = if v.is_static_sym() || is_symbol(v) {
+        sym_str(v).to_string()
+    } else if is_string(v) {
+        str_lossy(v)
+    } else if respond_to(v, intern("to_str"), true) {
+        let x = call_str(th, v, "to_str", &[])?;
+        str_lossy(expect_str(th, x)?)
+    } else {
+        let i = inspect_str(th, v)?;
+        return Err(th.type_error(format!("{} is not a symbol nor a string", i)));
+    };
+    if n == "it" {
+        return Ok(("%it".into(), intern(&n)));
+    }
+    if numbered_param(n.as_bytes()) {
+        let y = intern(&n);
+        return Ok((n, y));
+    }
+    let y = intern(&n);
+    Err(raise_name_error(th, format!("'{}' is not an implicit parameter", n), y, Value::NIL))
+}
+fn b_implicit_params(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    bpay(th, s)?;
+    let mut v = implicit_slots(s);
+    v.sort();
+    Ok(ary_new(v.iter().map(|n| intern(if n == "%it" { "it" } else { n })).collect()))
+}
+fn b_implicit_get(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    bpay(th, s)?;
+    let (slot, y) = implicit_name(th, a[0])?;
+    if implicit_slots(s).contains(&slot) {
+        if let Some(v) = binding_local_get(s, intern(&slot)) {
+            return Ok(v);
+        }
+    }
+    Err(raise_name_error(th, format!("implicit parameter '{}' is not defined for {}", sym_str(y), any_to_s(s)), y, s))
+}
+fn b_implicit_defined(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    bpay(th, s)?;
+    let (slot, _) = implicit_name(th, a[0])?;
+    Ok(bool_v(implicit_slots(s).contains(&slot)))
+}
 fn b_locals(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     bpay(th, s)?;
     let names: Vec<Value> = binding_local_names(s).into_iter().filter(|&n| n.is_static_sym() && !numbered_param(sym_bytes(n)) && sym_bytes(n).first().is_some_and(|c| c.is_ascii_lowercase() || *c == b'_' || *c >= 0x80)).collect();
@@ -412,7 +487,7 @@ fn b_locals(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 /// Symbol#to_s / #id2name: a chilled String (3.4+).
 fn sym_to_s_chilled(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let v = sym_s(s);
-    hdr(v).flags |= jdruby_runtime::entry::FL_CHILLED_SYM;
+    jdruby_gc::fl_set(v, jdruby_runtime::entry::FL_CHILLED_SYM);
     Ok(v)
 }
 fn sym_s(s: Value) -> Value {
@@ -495,6 +570,8 @@ pub fn init() {
             // nearest env-owning ancestor, not the block's own meta.
             let em = if p.meta.is_null() { p.meta } else { unsafe { (*p.meta).parent } };
             let b = binding_new(p.self_, p.env, em, p.cref);
+            // yj8: $~ of code evaluated on it = the block's home frame
+            binding_payload(b).unwrap().svar = p.home;
             if !p.meta.is_null() {
                 let f = str_from(meta_file(p.meta));
                 let sl = ary_new(vec![f, Value::fixnum(unsafe { (*p.meta).line } as i64)]);
@@ -583,6 +660,9 @@ pub fn init() {
     def(bd, "local_variable_set", 2, b_lv_set);
     def(bd, "local_variable_defined?", 1, |th, s, a, _| { let n = lv_name(th, a[0])?; bpay(th, s)?; Ok(bool_v(binding_local_get(s, n).is_some())) });
     def(bd, "local_variables", 0, b_locals);
+    def(bd, "implicit_parameters", 0, b_implicit_params);
+    def(bd, "implicit_parameter_get", 1, b_implicit_get);
+    def(bd, "implicit_parameter_defined?", 1, b_implicit_defined);
     def(bd, "irb", 0, |_, _, _, _| Ok(Value::NIL));
     def(bd, "eval", -1, |th, s, a, _| { check_args(th, a, 1, 3)?; let me = bpay(th, s)?.self_; crate::kernel::eval_string(th, a[0], me, None, s, argo(a, 1), argo(a, 2)) });
     // Symbol

@@ -12,14 +12,20 @@ use crate::buf::owner_size;
 use num_bigint::BigInt;
 use std::any::Any;
 
+/// The common base: the 16-byte ABI header (CRuby's RBasic). Only
+/// plain Objects, Exceptions and classes carry an ivar word ([`RObject`],
+/// `RClass`); ivars of every other kind live in a side table keyed by
+/// address (`FL_EXIVAR` set, such objects never move: see `exivar_*`).
+/// `BASE_PAD` words of padding keep the old 24-byte base until compiled
+/// code (emit.rs, baseline.rs) reads the jdruby-abi offsets; the base size
+/// is `jdruby_abi::ARY_PTR_OFFSET` (16 = no padding).
 #[repr(C)]
 pub struct RBasic {
     pub h: Header,
-    /// Spill ivar buffer: a GC object (`Kind::Internal`/`INT_IVBUF`), or a
-    /// non-heap value (0 = false after allocation) when there is none. Being
-    /// on the GC heap, it needs no finalizer.
-    pub ivars: Value,
+    _pad: [u64; BASE_PAD],
 }
+pub const BASE_PAD: usize = (jdruby_abi::OBJ_BASE_SIZE - 16) / 8;
+const _: () = assert!(std::mem::size_of::<RBasic>() == jdruby_abi::OBJ_BASE_SIZE);
 /// Spill buffer for ivars beyond the inline slots.
 #[repr(C)]
 pub struct RIvBuf {
@@ -48,9 +54,76 @@ pub fn ivbuf_grow(old: Value, len: usize) -> Value {
     }
     v
 }
+/// Plain Object (`Kind::Object`, inline slots follow at `OBJ_SLOTS_OFFSET`)
+/// and Exception (no inline slots).
 #[repr(C)]
 pub struct RObject {
-    pub b: RBasic,
+    pub h: Header,
+    /// Spill ivar buffer: a GC object (`Kind::Internal`/`INT_IVBUF`), or a
+    /// non-heap value (0 = false after allocation) when there is none. Being
+    /// on the GC heap, it needs no finalizer.
+    pub ivars: Value,
+}
+pub const OBJ_IVARS_OFFSET: usize = 16;
+const _: () = assert!(std::mem::offset_of!(RObject, ivars) == OBJ_IVARS_OFFSET);
+
+// ---- generic ivars (side table) ----------------------------------------------
+/// Spill buffers of objects without an ivar word, keyed by object address.
+/// Entries are traced from their owner (`tr_basic`) and dropped by a weak
+/// callback when the owner dies; owners carry `FL_EXIVAR`, so JDGC never
+/// moves them (the key stays valid). Never allocate while holding the lock.
+static EXIVARS: std::sync::Mutex<Option<crate::fx::FxHashMap<usize, Value>>> = std::sync::Mutex::new(None);
+fn exivars() -> std::sync::MutexGuard<'static, Option<crate::fx::FxHashMap<usize, Value>>> {
+    EXIVARS.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Does `v` store its ivar buffer in its own word (offset 16)?
+#[inline(always)]
+pub fn has_ivar_word(v: Value) -> bool {
+    let k = kind_of_heap(v);
+    k == Kind::Object as u8 || k == Kind::Exception as u8 || k == Kind::Class as u8 || k == Kind::Module as u8 || k == Kind::IClass as u8
+}
+/// Current spill buffer of `v` (a non-heap value when none).
+#[inline]
+pub fn ivbuf_of(v: Value) -> Value {
+    if has_ivar_word(v) {
+        return unsafe { *((v.as_ptr() as *const u8).add(OBJ_IVARS_OFFSET) as *const Value) };
+    }
+    if hdr(v).flags & FL_EXIVAR == 0 {
+        return Value::FALSE;
+    }
+    exivars().as_ref().and_then(|m| m.get(&(v.0 as usize)).copied()).unwrap_or(Value::FALSE)
+}
+/// Installs spill buffer `b` for `v` (barriered).
+pub fn set_ivbuf(v: Value, b: Value) {
+    if has_ivar_word(v) {
+        unsafe { *((v.as_ptr() as *mut u8).add(OBJ_IVARS_OFFSET) as *mut Value) = b };
+    } else {
+        // pin first: the address is the key
+        jdruby_gc::fl_set(v, FL_EXIVAR);
+        let mut g = exivars();
+        let m = g.get_or_insert_with(|| {
+            jdruby_gc::add_weak_callback(exivar_weak);
+            Default::default()
+        });
+        m.insert(v.0 as usize, b);
+    }
+    wb(v, b);
+}
+unsafe fn exivar_weak(cx: &jdruby_gc::WeakCtx) {
+    if let Some(m) = exivars().as_mut() {
+        m.retain(|&k, _| cx.is_alive(Value(k as u64)));
+    }
+}
+/// Trace part of objects without an ivar word.
+#[inline]
+unsafe fn tr_exivar(o: *mut Header, v: &mut Visitor) {
+    if (*o).flags & FL_EXIVAR == 0 {
+        return;
+    }
+    let mut g = exivars();
+    if let Some(slot) = g.as_mut().and_then(|m| m.get_mut(&(o as usize))) {
+        v.visit_slot(slot);
+    }
 }
 #[repr(C)]
 pub struct RString {
@@ -71,7 +144,7 @@ pub struct RHash {
     pub b: RBasic,
     pub h: HashData,
 }
-const _: () = assert!(std::mem::offset_of!(RHash, h) == 24);
+const _: () = assert!(std::mem::offset_of!(RHash, h) == crate::hash::HD_OFFSET);
 #[repr(C)]
 pub struct RFloat {
     pub b: RBasic,
@@ -92,7 +165,7 @@ pub struct RRange {
 
 pub type NativeProcFn = fn(&mut Thread, Value, &[Value], Value) -> R;
 
-/// Proc / block / lambda. `env` (offset 24) and `self_` (offset 32) are read
+/// Proc / block / lambda. `env` (`PROC_ENV_OFFSET`) and `self_` (`PROC_SELF_OFFSET`) are read
 /// inline by compiled code.
 #[repr(C)]
 pub struct RProc {
@@ -137,6 +210,14 @@ pub trait Payload: Any {
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
         None
     }
+    /// Malloc bytes this payload owns outside the GC heap (e.g. a compiled
+    /// regexp program). Reported to the collector's pacing
+    /// (`jdruby_gc::adjust_external`) when the object is made and when it is
+    /// freed, so garbage holding big native data triggers collections. Must
+    /// return the same value for the payload's whole life.
+    fn external_size(&self) -> usize {
+        0
+    }
 }
 #[repr(C)]
 pub struct RTyped {
@@ -155,6 +236,8 @@ pub const INT_SBUF: u64 = 6;
 /// Entry buffer / bucket array of a Hash (owner-traced, see `hash`).
 pub const INT_HBUF: u64 = 7;
 pub const INT_HIDX: u64 = 8;
+/// Unrendered exception backtrace (exc.rs `bt_capture`).
+pub const INT_BTRAW: u64 = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -184,6 +267,9 @@ pub struct RMe {
     pub orig_name: Value,
     pub visi: Visi,
     pub kind: MeKind,
+    /// yj4 (stack procs): a builtin that only yields to its block / passes it
+    /// to calls (never stores it): may receive a frame-allocated block.
+    pub blk_ok: bool,
     pub arity: i32,
     pub func: JdFn,
     pub rfn: Option<RFn>,
@@ -199,6 +285,10 @@ const _: () = assert!(
         && std::mem::offset_of!(RMe, ic) == jdruby_abi::ME_IC_OFFSET
         && std::mem::offset_of!(RMe, owner) == jdruby_abi::ME_OWNER_OFFSET
         && std::mem::offset_of!(RMe, orig_name) == jdruby_abi::ME_ORIG_NAME_OFFSET
+        && std::mem::offset_of!(RMe, meta) == jdruby_abi::ME_META_OFFSET
+        && std::mem::offset_of!(RMe, func) == jdruby_abi::ME_FUNC_OFFSET
+        // compiled code tests the `blk_ok` byte (yj5 stack procs, emit.rs)
+        && std::mem::offset_of!(RMe, blk_ok) == jdruby_abi::ME_KIND_OFFSET + 1
         && MeKind::AttrReader as u8 == 2
         && MeKind::AttrWriter as u8 == 3
 );
@@ -248,8 +338,8 @@ pub fn kbits(v: Value) -> u64 {
 }
 #[inline(always)]
 pub fn set_kbits(v: Value, b: u64) {
-    let h = hdr(v);
-    h.flags = (h.flags & 0xffff_ffff) | (b << FL_KIND_SHIFT);
+    // bits 32..64 only: never rewrites the GC byte (jdruby_gc::set_kind_bits)
+    jdruby_gc::set_kind_bits(v, b);
 }
 macro_rules! cast {
     ($f:ident, $t:ty) => {
@@ -307,7 +397,7 @@ pub fn is_frozen(v: Value) -> bool {
 }
 pub fn freeze(v: Value) -> Value {
     if v.is_heap() {
-        hdr(v).flags |= FL_FROZEN;
+        jdruby_gc::fl_set(v, FL_FROZEN);
     }
     v
 }
@@ -415,8 +505,20 @@ pub fn new_object_cap(class: Value, cap: usize) -> Value {
 /// Inline slot count for a new instance of `class` (its current ivar count).
 #[inline]
 pub fn class_obj_cap(class: Value) -> usize {
-    let n = crate::class::cdata_raw(crate::class::real_class(class)).iv_names.len();
-    if n == 0 { OBJ_FIRST_SLOTS } else { n.clamp(OBJ_MIN_SLOTS, OBJ_MAX_SLOTS) }
+    let d = crate::class::cdata_raw(crate::class::real_class(class));
+    let n = d.iv_names.len();
+    if n != 0 {
+        return n.clamp(OBJ_MIN_SLOTS, OBJ_MAX_SLOTS);
+    }
+    // first instances: room for the ivars `initialize` is about to set;
+    // a class whose instances stay ivar-less gets the minimum (48 bytes
+    // instead of 72), late ivars spill
+    if d.ivless_allocs < 4 {
+        d.ivless_allocs += 1;
+        OBJ_FIRST_SLOTS
+    } else {
+        OBJ_MIN_SLOTS
+    }
 }
 pub fn new_object(class: Value) -> Value {
     new_object_cap(class, class_obj_cap(class))
@@ -433,9 +535,28 @@ pub const ENC_ASCII: u64 = 2;
 /// Inline byte capacity for a new String of `n` bytes (0 = buffer).
 #[inline(always)]
 fn str_icap(n: usize) -> usize {
-    if n <= STR_INLINE_MAX { (n + 7 & !7).max(8) } else { 0 }
+    if n <= str_inline_max() { (n + 7 & !7).max(8) } else { 0 }
 }
-pub const STR_INLINE_MAX: usize = 64;
+/// yj8: Strings up to this many bytes keep them inside the object (one
+/// allocation; CRuby embeds up to ~640 B with variable-width slots). Was 64:
+/// every longer String had a separate INT_SBUF buffer (Rails: 1.1M buffers,
+/// 290 MB per server run). `JDRUBY_STR_INLINE=<bytes>` (64 = old).
+pub const STR_INLINE_MAX: usize = 512;
+#[inline(always)]
+pub fn str_inline_max() -> usize {
+    static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let v = V.load(std::sync::atomic::Ordering::Relaxed);
+    if v != usize::MAX {
+        return v;
+    }
+    str_inline_max_init(&V)
+}
+#[cold]
+fn str_inline_max_init(c: &std::sync::atomic::AtomicUsize) -> usize {
+    let v = std::env::var("JDRUBY_STR_INLINE").ok().and_then(|s| s.parse::<usize>().ok()).map_or(STR_INLINE_MAX, |n| n.min(4096));
+    c.store(v, std::sync::atomic::Ordering::Relaxed);
+    v
+}
 /// New String with room for `cap` bytes (empty).
 pub fn str_with_capacity(cap: usize, enc: u64, class: Value) -> Value {
     let icap = str_icap(cap);
@@ -504,10 +625,15 @@ pub fn ary_from_slice(s: &[Value]) -> Value {
     ary_from_slice_class(s, vm().c.array)
 }
 pub fn ary_new_class(v: Vec<Value>, class: Value) -> Value {
+    if v.is_empty() && v.capacity() != 0 {
+        // `ary_new(Vec::with_capacity(n))` (map/select/... results of a known
+        // length): reserve exactly once instead of doubling from 3
+        return ary_with_capacity(v.capacity(), class);
+    }
     ary_from_slice_class(&v, class)
 }
 pub fn ary_new(v: Vec<Value>) -> Value {
-    ary_from_slice_class(&v, vm().c.array)
+    ary_new_class(v, vm().c.array)
 }
 /// Mutable access to an Array's elements. Does not remember the array: the
 /// Vec-like methods barrier their stores, and raw slice access (`DerefMut`,
@@ -585,8 +711,13 @@ pub fn me_replace_code(meta: *const FuncMeta, old: JdFn, new: JdFn) -> usize {
 /// A Hash with room for `n` entries; up to `HASH_INLINE_MAX` of them are
 /// stored inside the object (no buffer allocation).
 pub fn hash_with_capacity(n: usize) -> Value {
+    hash_with_capacity_class(n, vm().c.hash)
+}
+/// `hash_with_capacity` for a given class (`dup` of a Hash subclass sizes
+/// the copy exactly: `hash_with_capacity_class(hash_len(src), cls)`).
+pub fn hash_with_capacity_class(n: usize, class: Value) -> Value {
     let icap = if n <= crate::hash::HASH_INLINE_MAX { n } else { 0 };
-    let h = alloc_raw(std::mem::size_of::<RHash>() + icap * std::mem::size_of::<crate::hash::Entry>(), Kind::Hash, vm().c.hash);
+    let h = alloc_raw(std::mem::size_of::<RHash>() + icap * std::mem::size_of::<crate::hash::Entry>(), Kind::Hash, class);
     unsafe {
         std::ptr::write(&mut rhash(h).h, HashData::new());
         rhash(h).h.init_inline(icap);
@@ -614,6 +745,10 @@ pub fn range_new(b: Value, e: Value, excl: bool) -> Value {
 }
 pub fn typed_new(class: Value, kind: Kind, p: Box<dyn Payload>) -> Value {
     let v = alloc_raw(std::mem::size_of::<RTyped>(), kind, class);
+    let ext = p.external_size();
+    if ext != 0 {
+        jdruby_gc::adjust_external(ext as isize);
+    }
     unsafe { std::ptr::write(&mut rtyped(v).p, Some(p)) };
     v
 }
@@ -686,7 +821,11 @@ unsafe fn tr_basic(o: *mut Header, v: &mut Visitor) {
     tracing(o);
     let b = &mut *(o as *mut RBasic);
     v.visit_slot(&mut b.h.class);
-    v.visit_slot(&mut b.ivars);
+    if has_ivar_word(Value::from_ptr(o)) {
+        v.visit_slot(&mut *((o as *mut u8).add(OBJ_IVARS_OFFSET) as *mut Value));
+    } else {
+        tr_exivar(o, v);
+    }
 }
 unsafe fn tr_object(o: *mut Header, v: &mut Visitor) {
     tr_basic(o, v);
@@ -705,6 +844,7 @@ unsafe fn fin_class(o: *mut Header) {
     fin_basic(o);
     let c = &mut *(o as *mut RClass);
     if !c.d.is_null() {
+        crate::class::unregister_class_data(c.d as *mut ClassData);
         drop(Box::from_raw(c.d as *mut ClassData));
     }
 }
@@ -762,6 +902,12 @@ unsafe fn tr_typed(o: *mut Header, v: &mut Visitor) {
 }
 unsafe fn fin_typed(o: *mut Header) {
     fin_basic(o);
+    if let Some(p) = &(*(o as *mut RTyped)).p {
+        let ext = p.external_size();
+        if ext != 0 {
+            jdruby_gc::adjust_external(-(ext as isize));
+        }
+    }
     std::ptr::drop_in_place(&mut (*(o as *mut RTyped)).p);
 }
 unsafe fn tr_internal(o: *mut Header, v: &mut Visitor) {
@@ -782,6 +928,14 @@ unsafe fn tr_internal(o: *mut Header, v: &mut Visitor) {
         INT_IVBUF => {
             let n = (*(o as *mut RIvBuf)).len as usize;
             v.visit_slice((o as *mut u8).add(IVBUF_SLOTS_OFFSET) as *mut Value, n);
+        }
+        INT_BTRAW => {
+            // word 2 of each record is the only Value (a method entry or nil)
+            let n = *((o as *const u8).add(16) as *const u64) as usize;
+            let d = (o as *mut u8).add(crate::exc::BT_DATA_OFFSET) as *mut Value;
+            for i in 0..n {
+                v.visit_slot(&mut *d.add(i * crate::exc::BT_WORDS + 2));
+            }
         }
         INT_THROW => {
             let t = &mut *(o as *mut RThrow);
@@ -807,8 +961,30 @@ fn describe_class(w: u64) -> String {
     }
 }
 
+/// GC diagnostics (verifier reports, crash1): class + String bytes / Hash
+/// size and first String keys (no Ruby calls, no allocation in the heap).
+fn describe_obj(w: u64) -> String {
+    let v = Value(w);
+    let mut s = describe_class(hdr(v).class.0);
+    let k = hdr(v).flags & 0xff;
+    if k == Kind::String as u64 {
+        let b: &[u8] = &rstr(v).s;
+        s += &format!(" {:?} (len {})", String::from_utf8_lossy(&b[..b.len().min(60)]), b.len());
+    } else if k == Kind::Hash as u64 {
+        let d = &rhash(v).h;
+        let (ba, bf, cap) = d.buf_info();
+        s += &format!(" live={} n={} cap={cap} buf={ba:#x} buf_flags={bf:#x}", d.live, d.entries().len());
+        for e in d.entries().iter().filter(|e| e.key.is_heap() && hdr(e.key).flags & 0xff == Kind::String as u64).take(3) {
+            let b: &[u8] = &rstr(e.key).s;
+            s += &format!(" key {:?}", String::from_utf8_lossy(&b[..b.len().min(30)]));
+        }
+    }
+    s
+}
+
 pub(crate) fn install_gc_hooks() {
     jdruby_gc::set_describe_hook(describe_class);
+    jdruby_gc::set_describe_obj_hook(describe_obj);
     use jdruby_gc::set_kind_hooks as k;
     k(Kind::Object as u8, Some(tr_object), None);
     k(Kind::Exception as u8, Some(tr_basic), None);

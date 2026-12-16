@@ -29,6 +29,15 @@ fn h_s_aref(th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
     let h = hash_new_class(c);
     if a.len() == 1 {
         if let Some(src) = check_hash(th, a[0])? {
+            if rhash(src).h.cmp_id {
+                // Hash[identity_hash] does not keep compare_by_identity: re-insert by eql?
+                let _g = root_scope();
+                root(h);
+                for (k, v) in hash_pairs(src) {
+                    hash_set(th, h, k, v)?;
+                }
+                return Ok(h);
+            }
             hash_copy_into(h, src);
             return Ok(h);
         }
@@ -211,7 +220,9 @@ fn h_eq(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Ok(Value::TRUE);
     }
     if !is_hash(o) {
-        if o.is_heap() && respond_to(o, intern("to_hash"), false) {
+        // rb_respond_to: respond_to_missing? counts (delegate_missing_to objects)
+        let r = o.is_heap() && (respond_to(o, intern("to_hash"), false) || call_str(th, o, "respond_to?", &[intern("to_hash")])?.truthy());
+        if r {
             return Ok(bool_v(call(th, o, sym::EQ, &[s])?.truthy()));
         }
         return Ok(Value::FALSE);
@@ -386,12 +397,54 @@ fn h_transform_keys(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "transform_keys", &[]);
     h_map_hash(th, s, b, true)
 }
+/// CRuby rb_hash_transform_keys_bang: rewrites the receiver key by key, so a
+/// `break` out of the block leaves the keys processed so far transformed.
+fn h_transform_keys_bang(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    let m = match a.first() {
+        Some(&m) => Some(expect_hash(th, m)?),
+        None if b.is_nil() => return enum_for(th, s, "transform_keys!", a),
+        None => None,
+    };
+    modify(th, s)?;
+    // flattened snapshot as a Ruby Array: keeps the pairs reachable once deleted from s
+    let mut flat = Vec::new();
+    for (k, v) in hash_pairs(s) { flat.push(k); flat.push(v); }
+    let pairs = ary_new(flat);
+    let new_keys = hash_new();
+    let n = ary_ref(pairs).len() / 2;
+    for i in 0..n {
+        let (k, v) = { let p = ary_ref(pairs); (p[2 * i], p[2 * i + 1]) };
+        let found = match m { Some(m) => hash_get(th, m, k)?, None => None };
+        let nk = match found {
+            Some(x) => x,
+            None if b.truthy() => yield1(th, b, k)?,
+            None => k,
+        };
+        if hash_get(th, new_keys, k)?.is_none() {
+            hash_delete(th, s, k)?;
+        }
+        hash_set(th, s, nk, v)?;
+        hash_set(th, new_keys, nk, Value::NIL)?;
+    }
+    Ok(s)
+}
 fn h_transform_values(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "transform_values", &[]);
     h_map_hash(th, s, b, false)
 }
 fn h_replace_with(th: &mut Thread, s: Value, n: Value) -> R {
     modify(th, s)?;
+    if s == n {
+        return Ok(s);
+    }
+    // CRuby rb_hash_replace copies the table (no rehash) and with it the source's
+    // compare_by_identity ({}.compare_by_identity.replace({}) compares by eql? again)
+    if is_hash(n) {
+        // hash_copy_into clears `s` itself, keeping its buffers when they fit
+        rhash(s).h.cmp_id = rhash(n).h.cmp_id;
+        hash_copy_into(s, n);
+        return Ok(s);
+    }
     hash_clear(s);
     for (k, v) in hash_pairs(n) {
         hash_set(th, s, k, v)?;
@@ -415,6 +468,7 @@ fn h_to_h(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
 }
 fn h_slice(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let h = hash_new();
+    rhash(h).h.cmp_id = rhash(s).h.cmp_id; // keeps compare_by_identity (empty hash: no rehash)
     for &k in a {
         if let Some(v) = hash_get(th, s, k)? {
             hash_set(th, h, k, v)?;
@@ -557,7 +611,21 @@ pub fn init() {
     def_private(hc, "initialize", -1, h_init);
     def_private(hc, "initialize_copy", 1, |th, s, a, _| { let o = a[0]; h_replace_with(th, s, o)?; hash_set_default(s, rhash(o).h.default); hash_set_default_proc(s, rhash(o).h.default_proc); Ok(s) });
     def_s(hc, "[]", -1, h_s_aref);
-    def_s(hc, "try_convert", 1, |th, _, a, _| Ok(check_hash(th, a[0])?.unwrap_or(Value::NIL)));
+    // rb_check_convert_type: #to_hash returning neither nil nor a Hash is a TypeError
+    def_s(hc, "try_convert", 1, |th, _, a, _| {
+        let v = a[0];
+        if is_hash(v) || !v.is_heap() {
+            return Ok(if is_hash(v) { v } else { Value::NIL });
+        }
+        match call_opt(th, v, sym::TO_HASH, &[])? {
+            Some(h) if is_hash(h) || h.is_nil() => Ok(h),
+            Some(h) => {
+                let (c, hc) = (class_name(obj_class(v)), class_name(obj_class(h)));
+                Err(th.type_error(&format!("can't convert {c} to Hash ({c}#to_hash gives {hc})")))
+            }
+            None => Ok(Value::NIL),
+        }
+    });
     for (n, ar, f) in [
         ("inspect", 0, h_inspect as RFn),
         ("to_s", 0, h_inspect),
@@ -601,7 +669,7 @@ pub fn init() {
         ("delete_if", 0, h_delete_if),
         ("transform_keys", -1, h_transform_keys),
         ("transform_values", 0, h_transform_values),
-        ("transform_keys!", -1, |th, s, a, b| { if a.is_empty() && b.is_nil() { return enum_for(th, s, "transform_keys!", a); } modify(th, s)?; let n = h_transform_keys(th, s, a, b)?; h_replace_with(th, s, n) }),
+        ("transform_keys!", -1, h_transform_keys_bang),
         ("transform_values!", 0, |th, s, _a, b| { need_block!(th, b, s, "transform_values!", &[]); modify(th, s)?; for (k, v) in hash_pairs(s) { let nv = yield1(th, b, v)?; hash_set(th, s, k, nv)?; } Ok(s) }),
         ("to_h", 0, h_to_h),
         ("to_hash", 0, |_, s, _, _| Ok(s)),

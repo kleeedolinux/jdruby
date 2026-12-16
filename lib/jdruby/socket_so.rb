@@ -374,6 +374,39 @@ class Socket < BasicSocket
     JDSock.getnameinfo(sa, flags)
   end
 
+  # deprecated gethostbyname(3)-style lookups (CRuby socket.c sock_s_gethostbyname/addr)
+  def self.gethostbyname(host)
+    warn "Socket.gethostbyname is deprecated; use Addrinfo.getaddrinfo instead.", uplevel: 1
+    host = host.to_s
+    return ["255.255.255.255", [], AF_INET, "\xFF\xFF\xFF\xFF".b] if host == "<broadcast>"
+    return ["0.0.0.0", [], AF_INET, "\0\0\0\0".b] if host == "<any>"
+    res = JDSock.getaddrinfo(host, nil, AF_UNSPEC, SOCK_STREAM, 0, AI_CANONNAME)
+    raise SocketError, "getaddrinfo: Name or service not known" if res.empty?
+    fam = res[0][0]
+    name = res[0][4] || host
+    addrs = res.select { |f, *| f == fam }.map do |f, _, _, sa, _|
+      f == AF_INET6 ? sa.byteslice(8, 16) : sa.byteslice(4, 4)
+    end
+    [name, [], fam, *addrs.uniq]
+  end
+
+  def self.gethostbyaddr(addr, family = nil)
+    warn "Socket.gethostbyaddr is deprecated; use Addrinfo#getnameinfo instead.", uplevel: 1
+    addr = addr.to_str
+    fam = family.nil? ? (addr.bytesize == 16 ? AF_INET6 : AF_INET) : __family(family)
+    sa = if fam == AF_INET6 && addr.bytesize == 16
+           [AF_INET6, 0, 0].pack("SnN") + addr + ("\0" * 4)
+         elsif fam == AF_INET && addr.bytesize == 4
+           [AF_INET, 0].pack("Sn") + addr + ("\0" * 8)
+         else
+           raise SocketError, "unknown address family / address length"
+         end
+    name = JDSock.getnameinfo(sa, NI_NAMEREQD)[0]
+    [name, [], fam, addr]
+  rescue SystemCallError
+    raise SocketError, "host not found"
+  end
+
   SERVICES = { "http" => 80, "https" => 443, "ftp" => 21, "ssh" => 22, "smtp" => 25, "domain" => 53, "telnet" => 23, "pop3" => 110, "imap" => 143 }.freeze
   private_constant :SERVICES
 
@@ -437,6 +470,130 @@ class Socket < BasicSocket
       lvl = { Socket::SOL_SOCKET => "SOCKET", Socket::IPPROTO_TCP => "TCP", Socket::IPPROTO_IP => "IP", Socket::IPPROTO_IPV6 => "IPV6" }[@level] || @level.to_s
       val = @data.bytesize == 4 ? int.to_s : @data.inspect
       "#<Socket::Option: #{fam} #{lvl} #{name ? name.to_s.sub(/\A[A-Z0-9]+_/, "") : @optname} #{val}>"
+    end
+  end
+
+  # Control message for sendmsg/recvmsg (CRuby ext/socket/ancdata.c). Family, level and
+  # type are Integers or names (Symbol/String/#to_str) resolved like rsock_family_arg,
+  # rsock_level_arg and rsock_cmsg_type_arg.
+  class AncillaryData
+    attr_reader :family, :level, :type, :data
+
+    def self.__name(x)
+      case x
+      when Symbol then x.to_s
+      when String then x
+      else
+        raise TypeError, "no implicit conversion of #{x.class} into Integer" unless x.respond_to?(:to_str)
+        x.to_str
+      end
+    end
+
+    def self.__family(f)
+      return f if f.is_a?(Integer)
+      n = __name(f).sub(/\A(AF_|PF_)/, "")
+      Socket.const_defined?("AF_#{n}") ? Socket.const_get("AF_#{n}") : raise(SocketError, "unknown protocol family: #{n}")
+    end
+
+    def self.__level(family, l)
+      return l if l.is_a?(Integer)
+      n = __name(l)
+      return Socket::SOL_SOCKET if n == "SOCKET" || n == "SOL_SOCKET"
+      if family == Socket::AF_INET || family == Socket::AF_INET6
+        n = n.sub(/\AIPPROTO_/, "")
+        return Socket.const_get("IPPROTO_#{n}") if Socket.const_defined?("IPPROTO_#{n}")
+      end
+      raise SocketError, "unknown protocol level: #{n}"
+    end
+
+    PREFIX = { Socket::SOL_SOCKET => "SCM_", Socket::IPPROTO_IP => "IP_", Socket::IPPROTO_IPV6 => "IPV6_",
+               Socket::IPPROTO_TCP => "TCP_", Socket::IPPROTO_UDP => "UDP_" }.freeze
+    private_constant :PREFIX
+
+    def self.__type(family, level, t)
+      return t if t.is_a?(Integer)
+      pre = PREFIX[level]
+      pre = nil if pre && pre != "SCM_" && family != Socket::AF_INET && family != Socket::AF_INET6
+      raise TypeError, "no implicit conversion of #{t.class} into Integer" unless pre
+      n = __name(t)
+      n = n.delete_prefix(pre)
+      Socket.const_defined?("#{pre}#{n}") ? Socket.const_get("#{pre}#{n}") : raise(SocketError, "unknown control message type: #{n}")
+    end
+
+    def initialize(family, level, type, data)
+      @family = AncillaryData.__family(family)
+      @level = AncillaryData.__level(@family, level)
+      @type = AncillaryData.__type(@family, @level, type)
+      @data = String.try_convert(data) || AncillaryData.__name(data)
+      @unix_rights = nil
+    end
+
+    def cmsg_is?(level, type)
+      l = AncillaryData.__level(@family, level)
+      t = AncillaryData.__type(@family, l, type)
+      @level == l && @type == t
+    end
+
+    def self.int(family, level, type, i) = new(family, level, type, [Integer(i)].pack("i"))
+
+    def int
+      raise TypeError, "size differ.  expected as sizeof(int)=4 but #{@data.bytesize}" unless @data.bytesize == 4
+      @data.unpack1("i")
+    end
+
+    def self.unix_rights(*ios)
+      fds = ios.map do |io|
+        raise TypeError, "IO expected" unless io.respond_to?(:to_io)
+        io.to_io.fileno
+      end
+      d = new(:UNIX, :SOCKET, :RIGHTS, fds.pack("i*"))
+      d.instance_variable_set(:@unix_rights, ios.map(&:to_io))
+      d
+    end
+
+    def unix_rights
+      raise TypeError, "SCM_RIGHTS ancillary data expected" unless @level == Socket::SOL_SOCKET && @type == Socket::SCM_RIGHTS
+      @unix_rights
+    end
+
+    def self.__in_addr(ai)
+      ai = Addrinfo.ip(ai) if ai.is_a?(String)
+      ai.ip_address.split(".").map(&:to_i).pack("C4")
+    end
+
+    def self.__sockaddr4(b) = [Socket::AF_INET, 0].pack("Sn") + b + ("\0" * 8)
+    def self.__sockaddr6(b) = [Socket::AF_INET6, 0, 0].pack("SnN") + b + ("\0" * 4)
+
+    def self.ip_pktinfo(addr, ifindex, spec_dst = addr)
+      new(:INET, :IP, :PKTINFO, [ifindex].pack("i") + __in_addr(spec_dst) + __in_addr(addr))
+    end
+
+    def ip_pktinfo
+      raise TypeError, "IP_PKTINFO ancillary data expected" unless @level == Socket::IPPROTO_IP && @type == Socket::IP_PKTINFO
+      ifindex = @data.unpack1("i")
+      spec = Addrinfo.new(AncillaryData.__sockaddr4(@data.byteslice(4, 4)))
+      addr = Addrinfo.new(AncillaryData.__sockaddr4(@data.byteslice(8, 4)))
+      [addr, ifindex, spec]
+    end
+
+    def self.ipv6_pktinfo(addr, ifindex)
+      sa = addr.respond_to?(:to_sockaddr) ? addr.to_sockaddr : Addrinfo.ip(addr).to_sockaddr
+      new(:INET6, :IPV6, :PKTINFO, sa.byteslice(8, 16) + [ifindex].pack("I"))
+    end
+
+    def ipv6_pktinfo
+      raise TypeError, "IPV6_PKTINFO ancillary data expected" unless @level == Socket::IPPROTO_IPV6 && @type == Socket::IPV6_PKTINFO
+      [Addrinfo.new(AncillaryData.__sockaddr6(@data.byteslice(0, 16))), @data.byteslice(16, 4).unpack1("I")]
+    end
+    def ipv6_pktinfo_addr = ipv6_pktinfo[0]
+    def ipv6_pktinfo_ifindex = ipv6_pktinfo[1]
+
+    def inspect
+      fam = Socket.constants.grep(/\AAF_/).find { |c| Socket.const_get(c) == @family }&.to_s&.delete_prefix("AF_") || @family.to_s
+      lvl = @level == Socket::SOL_SOCKET ? "SOCKET" : (Socket.constants.grep(/\AIPPROTO_/).find { |c| Socket.const_get(c) == @level }&.to_s&.delete_prefix("IPPROTO_") || @level.to_s)
+      pre = PREFIX[@level]
+      typ = pre && Socket.constants.find { |c| c.to_s.start_with?(pre) && Socket.const_get(c) == @type }&.to_s&.delete_prefix(pre) || @type.to_s
+      "#<Socket::AncillaryData: #{fam} #{lvl} #{typ} #{@data.inspect}>"
     end
   end
 end
@@ -772,6 +929,18 @@ class Addrinfo
   def ipv6_linklocal? = ipv6? && @sockaddr.getbyte(8) == 0xfe && (@sockaddr.getbyte(9) & 0xc0) == 0x80
   def ipv6_multicast? = ipv6? && @sockaddr.getbyte(8) == 0xff
   def ipv6_v4mapped? = ipv6? && @sockaddr.byteslice(8, 12) == ("\0" * 10 + "\xff\xff").b
+  # IN6_IS_ADDR_* (netinet/in.h), compat5
+  def ipv6_sitelocal? = ipv6? && @sockaddr.getbyte(8) == 0xfe && (@sockaddr.getbyte(9) & 0xc0) == 0xc0
+  def ipv6_unique_local? = ipv6? && (@sockaddr.getbyte(8) & 0xfe) == 0xfc
+  def ipv6_v4compat?
+    ipv6? && @sockaddr.byteslice(8, 12) == ("\0" * 12).b && @sockaddr.byteslice(20, 4).unpack1("N") > 1
+  end
+  def ipv6_mc_nodelocal? = __mc_scope?(1)
+  def ipv6_mc_linklocal? = __mc_scope?(2)
+  def ipv6_mc_sitelocal? = __mc_scope?(5)
+  def ipv6_mc_orglocal? = __mc_scope?(8)
+  def ipv6_mc_global? = __mc_scope?(0xe)
+  private def __mc_scope?(s) = ipv6_multicast? && (@sockaddr.getbyte(9) & 0x0f) == s
   def ipv6_to_ipv4
     return nil unless ipv6_v4mapped?
     Addrinfo.new(["AF_INET", ip_port, nil, @sockaddr.byteslice(20, 4).unpack("C4").join(".")])

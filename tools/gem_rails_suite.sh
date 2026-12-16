@@ -19,6 +19,10 @@ export PARALLEL_WORKERS=1 NO_FORK=1
 # (gem binstubs in the shared home carry the shebang of whichever slot installed them, often
 # deleted since: wrap the ones the tests call)
 BIN="$(mktemp -d)"; ln -sf "$JD" "$BIN/jdruby"
+# railties tests run `exe/rails` (#!/usr/bin/env ruby) as upstream does under the Ruby being
+# tested; on the box `ruby` is the system Ruby 3.2 (compat1: app_generator "inside existing
+# rails directory" got empty output from it)
+ln -sf "$JD" "$BIN/ruby"
 for b in bundle rails rake; do
   printf '#!/bin/sh\nexec "%s" "%s/bin/%s" "$@"\n' "$JD" "$GEM_HOME" "$b" > "$BIN/$b"; chmod +x "$BIN/$b"
 done

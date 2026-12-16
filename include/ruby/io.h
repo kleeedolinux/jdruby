@@ -46,7 +46,7 @@ int rb_io_extract_encoding_option(VALUE opt, rb_encoding **enc_p, rb_encoding **
 #define rb_io_check_writable(fptr) ((void)0)
 #define rb_io_check_char_readable(fptr) ((void)0)
 #define rb_io_check_byte_readable(fptr) ((void)0)
-#define rb_io_set_nonblock(fptr) ((void)0)
+void rb_io_set_nonblock(rb_io_t *fptr);
 #define rb_io_synchronized(fptr) ((void)0)
 /* GetOpenFile/RB_IO_POINTER: a per-IO rb_io_t snapshot (fd, mode) from jdruby-capi */
 rb_io_t *rb_jd_io_fptr(VALUE io);

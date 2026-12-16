@@ -182,7 +182,7 @@ fn int_arith(th: &mut Thread, a: Value, b: Value, op: IntOp, name: Value) -> R {
     if is_float(b) {
         let y = float_val(b);
         if op == IntOp::Mod && y == 0.0 {
-            return Ok(float_new(f64::NAN));
+            return Err(th.raise(vm().c.zero_division_error, "divided by 0"));
         }
         return Ok(float_new(float_binop(op, int_to_f64(a), y)));
     }
@@ -324,6 +324,9 @@ fn int_float_cmp(s: Value, f: f64) -> Option<std::cmp::Ordering> {
     if f.is_infinite() {
         return Some(if f > 0.0 { Less } else { Greater });
     }
+    if s.is_fixnum() && s.as_fixnum().unsigned_abs() < (1u64 << 53) {
+        return (s.as_fixnum() as f64).partial_cmp(&f); // exact in f64
+    }
     let t = f.trunc();
     let ti = num_traits::FromPrimitive::from_f64(t).unwrap_or_else(BigInt::zero);
     match big_of(s).cmp(&ti) {
@@ -360,6 +363,13 @@ fn i_cmp(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 fn num_eq(th: &mut Thread, s: Value, b: Value) -> R<bool> {
     if is_integer(s) && is_integer(b) {
         return Ok(int_cmp(s, b).is_eq());
+    }
+    // Integer vs Float: exact comparison (rb_integer_float_eq), no rounding of the bignum
+    if is_integer(s) && is_float(b) {
+        return Ok(int_float_cmp(s, float_val(b)).is_some_and(|o| o.is_eq()));
+    }
+    if is_float(s) && is_integer(b) {
+        return Ok(int_float_cmp(b, float_val(s)).is_some_and(|o| o.is_eq()));
     }
     if let (Some(x), Some(y)) = (num_to_f64(s), num_to_f64(b)) {
         if is_float(s) || is_float(b) {
@@ -783,6 +793,9 @@ fn i_divmod(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn i_remainder(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if is_float(a[0]) {
+        if float_val(a[0]) == 0.0 && !s.is_fixnum() {
+            return Err(th.raise(vm().c.zero_division_error, "divided by 0")); // bignum.c rb_big_remainder
+        }
         return Ok(float_new(int_to_f64(s) % float_val(a[0])));
     }
     let y = expect_integer(th, a[0])?;
@@ -792,11 +805,13 @@ fn i_remainder(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(int_from_big(big_of(s) % big_of(y)))
 }
 fn i_gcd(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let y = expect_integer(th, a[0])?;
+    if !is_integer(a[0]) { return Err(th.type_error("not an integer")); }
+    let y = a[0];
     Ok(int_from_big(big_of(s).gcd(&big_of(y))))
 }
 fn i_lcm(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let y = expect_integer(th, a[0])?;
+    if !is_integer(a[0]) { return Err(th.type_error("not an integer")); }
+    let y = a[0];
     Ok(int_from_big(big_of(s).lcm(&big_of(y))))
 }
 fn i_digits(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -1102,6 +1117,11 @@ fn r_rationalize(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 // ---- Float ---------------------------------------------------------------------------
 fn f_arith(th: &mut Thread, s: Value, b: Value, op: IntOp, name: Value) -> R {
     let x = float_val(s);
+    let y0 = num_to_f64(b).or_else(|| typed::<Rat>(b).map(|_| rat_to_f(b)));
+    if op == IntOp::Mod && y0 == Some(0.0) {
+        // flo_mod: a zero divisor raises (CRuby 4.0)
+        return Err(th.raise(vm().c.zero_division_error, "divided by 0"));
+    }
     match num_to_f64(b) {
         Some(y) => Ok(float_new(float_binop(op, x, y))),
         None => {
@@ -1591,8 +1611,8 @@ pub fn init() {
         let q = call(th, s, sym::DIV, &[a[0]])?;
         call_str(th, q, "floor", &[])
     });
-    def(num, "modulo", 1, num_modulo);
     def(num, "%", 1, num_modulo);
+    def_alias(num, "modulo", "%");
     def(num, "divmod", 1, |th, s, a, _| {
         let d = call_str(th, s, "div", &[a[0]])?;
         let m = num_modulo(th, s, a, Value::NIL)?;
@@ -1666,7 +1686,7 @@ pub fn init() {
         int_arith(th, s, a[0], IntOp::Div, sym::DIV)
     });
     def(int, "%", 1, i_mod);
-    def(int, "modulo", 1, i_mod);
+    def_alias(int, "modulo", "%");
     def(int, "**", 1, i_pow);
     def(int, "pow", -1, i_pow_mod);
     def(int, "-@", 0, |th, s, _, _| int_binop(th, IntOp::Sub, Value::fixnum(0), s));
@@ -1749,7 +1769,7 @@ pub fn init() {
     def(flt, "quo", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Div, sym::DIV));
     def(flt, "fdiv", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Div, sym::DIV));
     def(flt, "%", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Mod, sym::MOD));
-    def(flt, "modulo", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Mod, sym::MOD));
+    def_alias(flt, "modulo", "%");
     def(flt, "**", 1, |th, s, a, _| { let y = expect_f64(th, a[0])?; Ok(float_new(float_val(s).powf(y))) });
     def(flt, "pow", 1, |th, s, a, _| { let y = expect_f64(th, a[0])?; Ok(float_new(float_val(s).powf(y))) });
     def(flt, "-@", 0, |_, s, _, _| Ok(float_new(-float_val(s))));
@@ -1786,7 +1806,7 @@ pub fn init() {
     });
     def(flt, "rationalize", -1, f_rationalize);
     def(c.rational, "rationalize", -1, r_rationalize);
-    def(flt, "remainder", 1, |th, s, a, _| { let x = float_val(s); let y = expect_f64(th, a[0])?; Ok(float_new(x % y)) });
+    def(flt, "remainder", 1, |th, s, a, _| { let x = float_val(s); let y = expect_f64(th, a[0])?; if y == 0.0 { return Err(th.raise(vm().c.zero_division_error, "divided by 0")); } Ok(float_new(x % y)) });
     def(flt, "floor", -1, |th, s, a, _| f_round_common(th, s, a, 'f'));
     def(flt, "ceil", -1, |th, s, a, _| f_round_common(th, s, a, 'c'));
     def(flt, "round", -1, |th, s, a, _| f_round_common(th, s, a, 'r'));
@@ -1823,10 +1843,49 @@ pub fn init() {
     def(rat, "*", 1, |th, s, a, _| rat_binop(th, s, a[0], '*'));
     def(rat, "/", 1, |th, s, a, _| rat_binop(th, s, a[0], '/'));
     def(rat, "quo", 1, |th, s, a, _| rat_binop(th, s, a[0], '/'));
+    // rational.c nurat_expt
     def(rat, "**", 1, |th, s, a, _| {
         let r = typed::<Rat>(s).unwrap();
-        if a[0].is_fixnum() {
-            let e = a[0].as_fixnum();
+        let mut o = a[0];
+        // an integral Rational exponent counts as an Integer
+        if let Some(x) = typed::<Rat>(o) {
+            if x.den.is_one() {
+                o = int_from_big(x.num.clone());
+            }
+        }
+        if is_integer(o) && !o.is_fixnum() {
+            if r.den.is_one() && (r.num.is_one() || (-r.num.clone()).is_one()) {
+                let odd = big_of(o).is_odd();
+                return Ok(rat_make(if r.num.is_negative() && odd { -BigInt::one() } else { BigInt::one() }, BigInt::one()));
+            }
+            if r.num.is_zero() {
+                if big_of(o).is_negative() {
+                    return Err(th.raise(vm().c.zero_division_error, "divided by 0"));
+                }
+                return Ok(rat_make(BigInt::zero(), BigInt::one()));
+            }
+            return Err(th.arg_error("exponent is too large"));
+        }
+        if !o.is_fixnum() {
+            let neg = if is_float(o) {
+                None
+            } else if let Some(x) = typed::<Rat>(o) {
+                Some(x.num.is_negative())
+            } else {
+                return coerce_bin(th, s, o, intern("**"), "Rational");
+            };
+            if r.num.is_zero() && neg == Some(true) {
+                return Err(th.raise(vm().c.zero_division_error, "divided by 0"));
+            }
+            // a negative base with a non-integral exponent gives a Complex (rb_float_pow)
+            if r.num.is_negative() && !(is_float(o) && float_val(o).fract() == 0.0) {
+                let c = crate::complex::cpx_new(float_new(rat_to_f(s)), Value::fixnum(0));
+                return call(th, c, intern("**"), &[o]);
+            }
+            return call(th, float_new(rat_to_f(s)), intern("**"), &[o]);
+        }
+        {
+            let e = o.as_fixnum();
             let (n, d) = (Pow::pow(r.num.clone(), e.unsigned_abs() as u32), Pow::pow(r.den.clone(), e.unsigned_abs() as u32));
             if e < 0 {
                 if n.is_zero() {
@@ -1834,10 +1893,8 @@ pub fn init() {
                 }
                 return Ok(rat_make(d, n));
             }
-            return Ok(rat_make(n, d));
+            Ok(rat_make(n, d))
         }
-        let y = expect_f64(th, a[0])?;
-        Ok(float_new(rat_to_f(s).powf(y)))
     });
     def(rat, "-@", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(rat_make(-r.num.clone(), r.den.clone())) });
     def(rat, "==", 1, n_eq);

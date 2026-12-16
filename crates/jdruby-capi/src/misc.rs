@@ -97,6 +97,15 @@ pub unsafe extern "C" fn ruby_thread_has_gvl_p() -> c_int {
 pub unsafe extern "C" fn ruby_native_thread_p() -> c_int {
     1
 }
+/// Nonzero when the native stack is near its limit (gc.c ruby_stack_check; json 3.3
+/// checks it before recursing). compat5
+#[no_mangle]
+pub unsafe extern "C" fn ruby_stack_check() -> c_int {
+    let here = 0u8;
+    let sp = &here as *const u8 as usize;
+    let lim = th().stack_limit;
+    (lim != 0 && sp < lim + 64 * 1024) as c_int
+}
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_current() -> Value {
     ok(call(th(), vm().c.thread, intern("current"), &[]))
@@ -126,11 +135,13 @@ pub unsafe extern "C" fn rb_thread_alone() -> c_int {
     1
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_thread_wait_fd(_fd: c_int) -> c_int {
+pub unsafe extern "C" fn rb_thread_wait_fd(fd: c_int) -> c_int {
+    let _ = jdruby_runtime::sched_wait_fd(th(), fd, 1, None);
     1
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_thread_fd_writable(_fd: c_int) -> c_int {
+pub unsafe extern "C" fn rb_thread_fd_writable(fd: c_int) -> c_int {
+    let _ = jdruby_runtime::sched_wait_fd(th(), fd, 4, None);
     1
 }
 #[no_mangle]
@@ -420,6 +431,23 @@ pub unsafe extern "C" fn rb_jd_io_fptr(io: Value) -> *mut RbIoT {
     f.mode = 0x1 | 0x2 | if ok(call(t, io, intern("sync"), &[])).truthy() { 0x8 } else { 0 };
     p
 }
+/// io.c rb_io_set_nonblock: O_NONBLOCK on the descriptor (was a no-op macro: nio4r
+/// ByteBuffer#read_from then blocked the whole VM in read(2)). compat5
+#[no_mangle]
+pub unsafe extern "C" fn rb_io_set_nonblock(f: *mut RbIoT) {
+    if f.is_null() || (*f).fd < 0 {
+        return;
+    }
+    extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+    // Linux: F_GETFL 3, F_SETFL 4, O_NONBLOCK 0o4000
+    let fd = (*f).fd;
+    let fl = fcntl(fd, 3);
+    if fl >= 0 && fl & 0o4000 == 0 {
+        fcntl(fd, 4, fl | 0o4000);
+    }
+}
 #[no_mangle]
 pub unsafe extern "C" fn rb_io_check_closed_(io: Value) {
     let _ = io;
@@ -432,22 +460,49 @@ pub unsafe extern "C" fn rb_io_check_readable_(io: Value) {
 pub unsafe extern "C" fn rb_io_check_writable_(io: Value) {
     let _ = io;
 }
+/// rb_io_wait(io, events, timeout): waits through IO#wait(events, timeout), so the other
+/// green threads run meanwhile (it returned "ready" at once: pg's wait_for_notify spun in
+/// C forever and starved the thread that sends the NOTIFY). Ready events, false on timeout.
 #[no_mangle]
-pub unsafe extern "C" fn rb_io_wait(io: Value, _ev: Value, _t: Value) -> Value {
-    let _ = io;
-    Value::fixnum(1)
+pub unsafe extern "C" fn rb_io_wait(io: Value, ev: Value, t: Value) -> Value {
+    let r = ok(call(th(), io, intern("wait"), &[ev, t]));
+    if r.is_nil() { Value::FALSE } else { r }
+}
+/// rb_io_maybe_wait_*: after a failed non-blocking call, wait for the IO when errno says
+/// "try again" (EAGAIN/EWOULDBLOCK, EINTR); 1 = retry, 0 = give up (timeout / real error).
+unsafe fn maybe_wait(e: c_int, io: Value, ev: i64, t: Value) -> c_int {
+    match e {
+        4 => 1, // EINTR
+        11 => i32::from(rb_io_wait(io, Value::fixnum(ev), t).truthy()),
+        _ => 0,
+    }
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_io_maybe_wait_readable(_e: c_int, _io: Value, _t: Value) -> c_int {
-    1
+pub unsafe extern "C" fn rb_io_maybe_wait_readable(e: c_int, io: Value, t: Value) -> c_int {
+    maybe_wait(e, io, 1, t)
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_io_maybe_wait_writable(_e: c_int, _io: Value, _t: Value) -> c_int {
-    1
+pub unsafe extern "C" fn rb_io_maybe_wait_writable(e: c_int, io: Value, t: Value) -> c_int {
+    maybe_wait(e, io, 4, t)
 }
+/// rb_wait_for_single_fd(fd, RB_WAITFD_IN/PRI/OUT (1/2/4 = poll bits), struct timeval *):
+/// ready events, 0 on timeout, -1 when interrupted; other green threads run meanwhile.
 #[no_mangle]
-pub unsafe extern "C" fn rb_wait_for_single_fd(_fd: c_int, ev: c_int, _tv: *mut c_void) -> c_int {
-    ev
+pub unsafe extern "C" fn rb_wait_for_single_fd(fd: c_int, ev: c_int, tv: *mut c_void) -> c_int {
+    let dl = if tv.is_null() {
+        None
+    } else {
+        let p = tv as *const i64;
+        let d = std::time::Duration::from_secs((*p).max(0) as u64) + std::time::Duration::from_micros((*p.add(1)).max(0) as u64);
+        Some(std::time::Instant::now() + d)
+    };
+    match jdruby_runtime::sched_wait_fd(th(), fd, ev as i16, dl) {
+        Ok(r) => {
+            let r = r as c_int;
+            if r & 0x38 != 0 { ev } else { r & ev }
+        }
+        Err(_) => -1,
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_io_extract_encoding_option(_o: Value, _e: *mut c_void, _e2: *mut c_void, _f: *mut c_int) -> c_int {
@@ -620,7 +675,35 @@ pub unsafe extern "C" fn rb_struct_alloc(klass: Value, values: Value) -> Value {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_struct_aref(s: Value, i: Value) -> Value {
+    // a Range is a 3-member struct in CRuby (begin, end, excl): oj dumps it this way. compat5
+    if is_range(s) && i.is_fixnum() {
+        let r = rrange(s);
+        return match i.as_fixnum() {
+            0 => r.beg,
+            1 => r.end,
+            2 => if r.excl { Value::TRUE } else { Value::FALSE },
+            _ => Value::NIL,
+        };
+    }
+    if is_data_obj(s) && i.is_fixnum() {
+        // Data instances are T_STRUCT in CRuby too, but have no #[]: read the member
+        let m = rb_struct_members(s);
+        let k = i.as_fixnum();
+        let n = ary_ref(m).len() as i64;
+        let k = if k < 0 { k + n } else { k };
+        return match ary_ref(m).get(k.max(0) as usize).copied() {
+            Some(name) if k >= 0 => ok(call(th(), s, intern("public_send"), &[name])),
+            _ => Value::NIL,
+        };
+    }
     ok(call(th(), s, intern("[]"), &[i]))
+}
+/// An instance of a Data class (no Struct#[]: the C struct API reads its members).
+unsafe fn is_data_obj(s: Value) -> bool {
+    match path_lookup("Data") {
+        Some(d) => is_a(s, d),
+        None => false,
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_struct_aset(s: Value, i: Value, v: Value) -> Value {
@@ -628,18 +711,37 @@ pub unsafe extern "C" fn rb_struct_aset(s: Value, i: Value, v: Value) -> Value {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_struct_getmember(s: Value, id: ID) -> Value {
+    if is_range(s) || is_data_obj(s) {
+        let m = rb_struct_members(s);
+        if let Some(k) = ary_ref(m).iter().position(|&x| x == id2sym(id)) {
+            return rb_struct_aref(s, Value::fixnum(k as i64));
+        }
+    }
     ok(call(th(), s, intern("[]"), &[id2sym(id)]))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_struct_members(s: Value) -> Value {
+    if is_range(s) {
+        return ary_new(vec![intern("begin"), intern("end"), intern("excl")]);
+    }
     ok(call(th(), s, intern("members"), &[]))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_struct_s_members(c: Value) -> Value {
+    if is_class_or_module(c) && ok(call(th(), c, intern("<="), &[vm().c.range])).truthy() {
+        return ary_new(vec![intern("begin"), intern("end"), intern("excl")]);
+    }
     ok(call(th(), c, intern("members"), &[]))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_struct_size(s: Value) -> Value {
+    // RSTRUCT_LEN of a Range is 3 (begin, end, excl), of a Data its member count. compat5
+    if is_range(s) {
+        return Value::fixnum(3);
+    }
+    if is_data_obj(s) {
+        return Value::fixnum(ary_ref(rb_struct_members(s)).len() as i64);
+    }
     ok(call(th(), s, intern("size"), &[]))
 }
 

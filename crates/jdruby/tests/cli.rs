@@ -59,6 +59,24 @@ fn inline_and_exit_status() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("x (RuntimeError)"));
 }
 
+/// cg20: -W0 / -W1 / -W2 / -w / -W set `$VERBOSE` like CRuby (nil, false,
+/// true); -W:category is accepted.
+#[test]
+fn warning_level_flags() {
+    for (flags, want) in [
+        (&[][..], "false"),
+        (&["-W0"][..], "nil"),
+        (&["-W1"][..], "false"),
+        (&["-W2"][..], "true"),
+        (&["-w"][..], "true"),
+        (&["-W"][..], "true"),
+        (&["-W:no-deprecated"][..], "false"),
+    ] {
+        let o = Command::new(JD).args(flags).args(["-e", "p $VERBOSE"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), want, "{flags:?} stderr: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
 /// cg15: the baseline tier from the first call (no LLVM promotion): handlers,
 /// raise without handler, loops, fixnum overflow, redefined Integer#+, ivars,
 /// line numbers in backtraces; and a process that never promotes does not
@@ -294,6 +312,18 @@ fn fork_while_compiling_and_child_compiles() {
     assert!(err.contains("compiled only_in_child"), "children compiled nothing: {err}");
 }
 
+/// cg18: a forked child that baseline-compiles must not overwrite the code the
+/// parent compiled after the fork (shared memfd code pages; activerecord
+/// reaper_test SEGV / "uninitialized class variable" at wrong lines).
+#[test]
+fn fork_child_baseline_code_keeps_parent_code() {
+    let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/lang/02_methods/cg18_fork_baseline_code.rb");
+    for (tier, calls) in [("1", "30"), ("1", "2"), ("0", "30")] {
+        let o = Command::new(JD).arg(&f).env("JDRUBY_TIER", tier).env("JDRUBY_BASELINE_CALLS", calls).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "[431100, 431100, true, true]\n", "tier {tier} calls {calls}: status {:?} {}", o.status, String::from_utf8_lossy(&o.stderr));
+    }
+}
+
 /// A TracePoint enabled after a method was compiled still sees its calls
 /// and lines (its method entries go back to the interpreter while tracing).
 #[test]
@@ -464,7 +494,7 @@ fn coverage_counts_in_every_tier() {
             .env("JDRUBY_TIER", tier)
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&o.stdout), "[1, 100, nil, 1]\n", "tier {tier}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "[1, 100, nil, 101]\n", "tier {tier}: {}", String::from_utf8_lossy(&o.stderr));
     }
 }
 
@@ -476,10 +506,11 @@ fn tracepoint_sees_baseline_method() {
     let src = "def warm(x)\n  x + 1\nend\ns = 0\n200.times { |i| s += warm(i) }\n\
                ev = Hash.new(0)\ntp = TracePoint.new(:call, :return, :line) { |t| ev[t.event] += 1 if t.method_id == :warm }\n\
                tp.enable\n10.times { |i| s += warm(i) }\ntp.disable\n200.times { |i| s += warm(i) }\np [ev[:call], ev[:return], ev[:line], s]\n";
-    let f = tmp("tpbl.rb");
-    std::fs::write(&f, src).unwrap();
+    let dir = tmp("tpbl");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tpbl.rb"), src).unwrap();
     for (tier, log) in [("1", true), ("0", false)] {
-        let o = Command::new(JD).arg(&f).env("JDRUBY_TIER", tier).env("JDRUBY_BLLOG", "1").output().unwrap();
+        let o = Command::new(JD).arg("-I").arg(&dir).args(["-e", "require 'tpbl'"]).env("JDRUBY_TIER", tier).env("JDRUBY_BLLOG", "1").output().unwrap();
         let err = String::from_utf8_lossy(&o.stderr);
         if log {
             assert!(err.contains("jdruby baseline: warm"), "warm was not baseline-compiled: {err}");
@@ -497,4 +528,548 @@ fn aot_build_runs() {
     assert!(o.status.success(), "build: {}", String::from_utf8_lossy(&o.stderr));
     let o = Command::new(&exe).args(["x", "y"]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout), EXPECTED, "stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// cg18: `jdruby build` makes one self-contained executable. It is copied
+/// alone into an empty directory and run with an empty environment (no
+/// JDRUBY_LIB, no HOME, libLLVM pointed nowhere) and must print what CRuby
+/// prints for the same script. Returns (stdout, stderr, status).
+fn aot_isolated(script: &str, extra: &[&str], name: &str) -> (String, String, std::process::ExitStatus) {
+    aot_isolated_args(script, extra, name, &[], &[])
+}
+
+/// `aot_isolated` with run arguments and build-time environment.
+fn aot_isolated_args(script: &str, extra: &[&str], name: &str, args: &[&str], benv: &[(&str, &str)]) -> (String, String, std::process::ExitStatus) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tmp(&format!("aot-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("run")).unwrap();
+    let exe = dir.join(name);
+    let o = Command::new(JD).current_dir(&root).arg("build").arg(script).args(extra).arg("-o").arg(&exe).envs(benv.iter().copied()).output().unwrap();
+    assert!(o.status.success(), "build {script}: {}", String::from_utf8_lossy(&o.stderr));
+    let run_exe = dir.join("run").join(name);
+    std::fs::copy(&exe, &run_exe).unwrap();
+    std::fs::remove_file(&exe).unwrap();
+    let o = Command::new(&run_exe)
+        .args(args)
+        .current_dir(dir.join("run"))
+        .env_clear()
+        .env("JDRUBY_LLVM_LIB", "/nonexistent/libLLVM.so")
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .output()
+        .unwrap();
+    let r = (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned(), o.status);
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+#[test]
+fn aot_multi_file_app_isolated() {
+    let (out, err, st) = aot_isolated("tests/aot/multi/app.rb", &["--with", "tests/aot/multi/lib"], "multi");
+    assert!(st.success(), "status {st:?}: {err}");
+    assert_eq!(
+        out,
+        "hello AOT! from lib\n12.566\napp.rb\nembedded data file\ntrue\n{\"a\":[1,2,2]}\n{\"x\" => [true, nil, 1.5]}\n18\n6765\ntrue\ndata after end\n",
+        "stderr: {err}"
+    );
+}
+
+#[test]
+fn aot_eval_isolated() {
+    let (out, err, st) = aot_isolated("tests/aot/eval_app.rb", &[], "evalapp");
+    assert!(st.success(), "status {st:?}: {err}");
+    assert_eq!(out, "20\n5\n42\nCalc\n4072000\n[\"virt.rb\", 42]\n", "stderr: {err}");
+}
+
+#[test]
+fn aot_stdlib_isolated() {
+    let (out, err, st) = aot_isolated("tests/aot/stdlib_app.rb", &["--strip"], "stdapp");
+    assert!(st.success(), "status {st:?}: {err}");
+    assert_eq!(
+        out,
+        "{\"a\":1,\"b\":[3,7]}\n{\n  \"k\": [\n    1,\n    2,\n    3\n  ]\n}\n[1, {z: \"w\"}]\ntrue\n",
+        "stderr: {err}"
+    );
+}
+
+/// An AOT executable never loads libLLVM (it does not promote by default),
+/// also when the library exists, and embedded files appear under
+/// /jdruby-embedded/.
+#[test]
+fn aot_maps_no_llvm() {
+    let src = tmp("aotmaps.rb");
+    std::fs::write(
+        &src,
+        "def fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)\np fib(24)\n\
+         eval('def g(x) = x + 1'); s = 0; 30000.times { |i| s += g(i) }; p s\n\
+         p File.read('/proc/self/maps').include?('libLLVM')\np __FILE__.start_with?('/jdruby-embedded/')\n",
+    )
+    .unwrap();
+    let exe = tmp("aotmaps");
+    let o = Command::new(JD).arg("build").arg(&src).arg("-o").arg(&exe).output().unwrap();
+    assert!(o.status.success(), "build: {}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "46368\n450015000\nfalse\ntrue\n", "stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+const LIBS_APP_OUT: &str = "{\"n\":4,\"s\":[1,2,3]}\n{\"a\" => [1, 2.5, nil]}\n0,4,8,\nINFO: hello\nDEBUG: dbg\n2024-02-29T12:34:56Z\n2024\n981173106\ntrue\n";
+
+/// cg19: `--release` compiles every required file (json, set, optparse,
+/// erb, logger, time) ahead of time; the output is CRuby's and every
+/// required file is reported compiled.
+#[test]
+fn aot_release_libs_isolated() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let exe = tmp("libs-rel");
+    let o = Command::new(JD).current_dir(&root).args(["build", "--release", "tests/aot/libs_app.rb", "-o"]).arg(&exe).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "build: {err}");
+    let line = err.lines().find(|l| l.contains("required files compiled ahead of time")).unwrap_or_else(|| panic!("no coverage line: {err}"));
+    let w: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(w[2], w[4], "not every file compiled: {line}");
+    let _ = std::fs::remove_file(&exe);
+    let (out, err, st) = aot_isolated("tests/aot/libs_app.rb", &["--release"], "libsrel");
+    assert!(st.success(), "status {st:?}: {err}");
+    assert_eq!(out, LIBS_APP_OUT, "stderr: {err}");
+    // a default (fast) build gives the same output
+    let (out, err, st) = aot_isolated("tests/aot/libs_app.rb", &[], "libsdef");
+    assert!(st.success(), "status {st:?}: {err}");
+    assert_eq!(out, LIBS_APP_OUT, "stderr: {err}");
+}
+
+/// cg19: embedded directories are listable, `__FILE__ == $0`, ARGV,
+/// at_exit and the exit status.
+#[test]
+fn aot_dir_listing_isolated() {
+    for rel in [&[][..], &["--release"][..]] {
+        let mut extra = vec!["--with", "tests/aot/multi/lib"];
+        extra.extend_from_slice(rel);
+        let (out, err, st) = aot_isolated_args("tests/aot/dir_app.rb", &extra, "dirapp", &["a", "b"], &[]);
+        assert_eq!(st.code(), Some(3), "status {st:?}: {err}");
+        assert_eq!(
+            out,
+            "[\"greeter.rb\", \"shapes/circle.rb\", \"util.rb\"]\n[\"data.txt\", \"greeter.rb\", \"shapes\", \"util.rb\"]\n[\"circle.rb\"]\n\
+             [\".\", \"..\", \"circle.rb\"]\ntrue\ntrue\nfalse\n[\"data.txt\"]\n\"constant\"\ntrue\n[\"a\", \"b\"]\nat_exit ran\n",
+            "stderr: {err}"
+        );
+    }
+}
+
+/// cg19: signals, uncaught exceptions and `exit!` in an AOT executable.
+#[test]
+fn aot_signals_and_exit_codes() {
+    let cases: [(&str, &str, i32); 3] = [
+        ("Signal.trap('TERM') { puts 'term'; exit 7 }\nProcess.kill('TERM', Process.pid)\nsleep 5\nputs 'not reached'\n", "term\n", 7),
+        ("at_exit { puts 'bye' }\nraise ArgumentError, 'boom'\n", "bye\n", 1),
+        ("at_exit { puts 'skipped' }\n$stdout.flush\nexit!(4)\n", "", 4),
+    ];
+    for (i, (src, want, code)) in cases.iter().enumerate() {
+        let f = tmp(&format!("sig{i}.rb"));
+        let exe = tmp(&format!("sig{i}"));
+        std::fs::write(&f, src).unwrap();
+        let o = Command::new(JD).arg("build").arg(&f).arg("-o").arg(&exe).output().unwrap();
+        assert!(o.status.success(), "build: {}", String::from_utf8_lossy(&o.stderr));
+        let o = Command::new(&exe).env_clear().output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(String::from_utf8_lossy(&o.stdout), *want, "case {i}: {err}");
+        assert_eq!(o.status.code(), Some(*code), "case {i}: {err}");
+        if i == 1 {
+            assert!(err.contains("boom (ArgumentError)"), "{err}");
+        }
+        let _ = std::fs::remove_file(&exe);
+    }
+}
+
+/// cg19: a pure-Ruby gem (rack: Rack app served over TCPServer) and a C
+/// extension gem (msgpack) embedded with `--gem`. Needs an installed gem
+/// home with both (JDRUBY_TEST_GEM_HOME, default ~/jdruby/gems-test/home):
+/// skipped when absent.
+#[test]
+fn aot_gems_isolated() {
+    let home = std::env::var("JDRUBY_TEST_GEM_HOME")
+        .unwrap_or_else(|_| format!("{}/jdruby/gems-test/home", std::env::var("HOME").unwrap_or_default()));
+    let has = |g: &str| std::fs::read_dir(format!("{home}/gems")).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with(g)));
+    if !has("rack-3") || !has("msgpack-") {
+        eprintln!("aot_gems_isolated: skipped (no rack/msgpack in {home})");
+        return;
+    }
+    for rel in [&[][..], &["--release"][..]] {
+        let mut extra = vec!["--gem", "rack", "--gem", "msgpack", "--strip"];
+        extra.extend_from_slice(rel);
+        let (out, err, st) = aot_isolated_args("tests/aot/gem_app.rb", &extra, "gemapp", &[], &[("GEM_HOME", &home)]);
+        assert!(st.success(), "status {st:?}: {err}");
+        assert_eq!(out, "200\nhi 1\n4\nhi 2\n17\n{\"a\" => [1, 2.5, nil, \"s\"]}\n", "stderr: {err}");
+    }
+}
+
+/// cg19: the precompiled library (`jdruby build-lib`, next to the binary)
+/// runs required stdlib files compiled, with the same output; a stale
+/// entry (source changed) and `--interp` fall back to the source. Skipped
+/// when the library has not been built (it takes minutes on a cold cache).
+#[test]
+fn precomp_library_used_and_falls_back() {
+    let lib = std::path::Path::new(JD).with_file_name("jdruby-precomp.so");
+    if !lib.exists() {
+        eprintln!("precomp test: skipped ({} not built)", lib.display());
+        return;
+    }
+    let code = "require 'set'; require 'json'; puts JSON.generate(Set[3, 1].to_a), Set[1].include?(1)";
+    let run = |env: &[(&str, &str)], extra: &[&str]| {
+        let o = Command::new(JD).args(extra).args(["-e", code]).env("JDRUBY_PRECOMP_LOG", "1").envs(env.iter().copied()).output().unwrap();
+        (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (a, ea) = run(&[], &[]);
+    if ea.contains("precompiled library ignored") {
+        eprintln!("precomp test: skipped (library built by another jdruby: run jdruby build-lib)");
+        return;
+    }
+    let (b, eb) = run(&[("JDRUBY_PRECOMP", "0")], &[]);
+    let (c, ec) = run(&[], &["--interp"]);
+    assert_eq!(a, "[3,1]\ntrue\n", "{ea}");
+    assert_eq!(a, b, "{eb}");
+    assert_eq!(a, c, "{ec}");
+    assert!(ea.contains("jdruby: precompiled ") && ea.contains("/json/common.rb"), "no precompiled file used: {ea}");
+    assert!(!eb.contains("jdruby: precompiled ") && !ec.contains("jdruby: precompiled "));
+    // stale: a copy of a library file with other contents at the same path is not covered
+    let dir = tmp("precomp-stale");
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("shellwords.rb"), "puts 'my shellwords'\n").unwrap();
+    let o = Command::new(JD).arg("-I").arg(&dir).args(["-e", "require 'shellwords'"]).env("JDRUBY_PRECOMP_LOG", "1").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "my shellwords\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// cg19: violations of checked annotations raise at the point of violation
+/// (docs/annotations.md), in every tier.
+/// cg22 lazy lowering: method bodies of a required file are lowered on
+/// their first call; metadata works before that, a changed source raises.
+#[test]
+fn lazy_lowering_of_required_methods() {
+    let lib = tmp("cg22_lazy_lib.rb");
+    std::fs::write(&lib, "class L\n  def a(x, y = 1, *r, k:, &b) = [x, y, r, k]\n  def blk = [1, 2].map { |v| v * 2 }\n  def later = :later\nend\n").unwrap();
+    let main = format!(
+        "require {:?}\nm = L.instance_method(:a)\np m.parameters, m.arity, m.source_location[1]\nFile.write({:?}, File.read({:?}) + \"\\n# edited\\n\")\nbegin; p L.new.a(1, k: 2); rescue RuntimeError => e; p e.message.include?(\"source changed\"); end\n",
+        lib.display().to_string(),
+        lib.display().to_string(),
+        lib.display().to_string()
+    );
+    for (lazy, last) in [("1", "true"), ("0", "[1, 1, [], 2]")] {
+        for tier in ["0", "1"] {
+            std::fs::write(&lib, "class L\n  def a(x, y = 1, *r, k:, &b) = [x, y, r, k]\n  def blk = [1, 2].map { |v| v * 2 }\n  def later = :later\nend\n").unwrap();
+            // cg22's opt-in scheme: only without cg24 lazy defs
+            let o = Command::new(JD)
+                .args(["-e", &main])
+                .env("JDRUBY_TIER", tier)
+                .env("JDRUBY_LAZY_LOWER", lazy)
+                .env("JDRUBY_LAZY_WINDOW", "0")
+                .env("JDRUBY_LAZY_DEF", "0")
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout),
+                format!("[[:req, :x], [:opt, :y], [:rest, :r], [:keyreq, :k], [:block, :b]]\n-3\n2\n{last}\n"),
+                "lazy {lazy} tier {tier}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+    }
+}
+
+/// cg24 lazy defs: a file loaded by a relative path, then `Dir.chdir`, then
+/// changed on disk: its methods are lowered on the first call from the
+/// source read at load (kept in memory), with the right lines and frozen
+/// literals; `JDRUBY_LAZY_CHECK=1` compares every lazily lowered method with
+/// the eager lowering. (Replaces cg22's re-reading scheme test.)
+#[test]
+fn lazy_defs_after_chdir_and_edit() {
+    let lib = tmp("cg24_lazy_rel.rb");
+    let src = "# frozen_string_literal: true\nclass LR\n  def m(a, b = 2, *r, k: 1, &blk)\n    [a + b, 'lit'.frozen?, __LINE__, [1].map { |x| x + a }]\n  end\n  def e = :endless\n  def boom\n    raise 'x'\n  end\nend\n";
+    std::fs::write(&lib, src).unwrap();
+    let dir = lib.parent().unwrap();
+    let name = lib.file_name().unwrap().to_string_lossy().into_owned();
+    let code = format!(
+        "load '{name}'\nDir.chdir('/')\nFile.write({:?}, 'garbage(')\np LR.instance_method(:m).parameters\np LR.new.m(1), LR.new.e\nbegin; LR.new.boom; rescue => x; p x.backtrace[0][/\\d+:in/]; end\n",
+        lib.to_string_lossy()
+    );
+    for check in ["0", "1"] {
+        let o = Command::new(JD)
+            .current_dir(dir)
+            .args(["-e", &code])
+            .env("JDRUBY_LAZY_DEF", "1")
+            .env("JDRUBY_LAZY_CHECK", check)
+            .env("JDRUBY_HIR_CACHE", "0")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "[[:req, :a], [:opt, :b], [:rest, :r], [:key, :k], [:block, :blk]]\n[3, true, 4, [2]]\n:endless\n\"8:in\"\n",
+            "check={check} {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        std::fs::write(&lib, src).unwrap();
+    }
+    // installed-file mode (`JDRUBY_LAZY_SRC=disk`): the source is read again
+    // at the first call; unchanged works, changed raises (never wrong code)
+    let lib2 = tmp("cg24_lazy_disk.rb");
+    std::fs::write(&lib2, "class LD\n  def a = :a\n  def b\n    :b\n  end\nend\n").unwrap();
+    let code2 = format!(
+        "load {p:?}\nsleep 0.02\nFile.write({p:?}, File.read({p:?}).sub('def b', 'def c'))\nbegin; p LD.new.b; rescue RuntimeError => e; p e.message.include?('changed'); end\nload {p:?}\np LD.new.c\n",
+        p = lib2.to_string_lossy()
+    );
+    let o = Command::new(JD).args(["-e", &code2]).env("JDRUBY_LAZY_DEF", "1").env("JDRUBY_LAZY_SRC", "disk").env("JDRUBY_HIR_CACHE", "0").output().unwrap();
+    // (the edited file's `c` keeps `b`'s body)
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "true\n:b\n", "{}", String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_file(&lib2);
+    let _ = std::fs::remove_file(&lib);
+}
+
+/// cg24 HIR cache: a cold run writes the entry, a warm run uses it, an
+/// edited file is lowered again, a read-only cache directory is harmless.
+#[test]
+fn hir_cache_cold_warm_edit_readonly() {
+    let lib = tmp("cg24_cache_lib.rb");
+    let cache = tmp("cg24_cache_dir");
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).unwrap();
+    let run = |want: &str| {
+        let o = Command::new(JD)
+            .args(["-e", &format!("load {:?}; p CL.new.v", lib.to_string_lossy())])
+            .env("JDRUBY_LAZY_DEF", "1")
+            .env("XDG_CACHE_HOME", &cache)
+            .env("JDRUBY_MEM_STATS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{}", String::from_utf8_lossy(&o.stderr));
+        let e = String::from_utf8_lossy(&o.stderr).into_owned();
+        e.lines().find(|l| l.contains("hir_cache")).unwrap_or("").to_string()
+    };
+    std::fs::write(&lib, "class CL\n  def v = 1\n  def w\n    :w\n  end\nend\n").unwrap();
+    let a = run("1\n");
+    assert!(a.contains("misses=1 writes=1"), "{a}");
+    let b = run("1\n");
+    assert!(b.contains("hits=1 misses=0"), "{b}");
+    // same size, other content
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&lib, "class CL\n  def v = 2\n  def w\n    :w\n  end\nend\n").unwrap();
+    let c = run("2\n");
+    assert!(c.contains("misses=1"), "{c}");
+    // read-only cache directory: still runs, nothing written
+    let d = cache.join("jdruby-hir");
+    for e in std::fs::read_dir(&d).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let mut perm = std::fs::metadata(&d).unwrap().permissions();
+    perm.set_readonly(true);
+    std::fs::set_permissions(&d, perm.clone()).unwrap();
+    let r = run("2\n");
+    assert!(r.contains("writes=0"), "{r}");
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    std::fs::set_permissions(&d, perm).unwrap();
+    let _ = std::fs::remove_dir_all(&cache);
+    let _ = std::fs::remove_file(&lib);
+}
+
+/// cg22: `--enable/--disable-frozen-string-literal` (CRuby 4.0 semantics:
+/// the magic comment wins; the default is chilled), every tier.
+#[test]
+fn frozen_string_literal_switches() {
+    let src = "s = 'a'; p s.frozen?, 'a'.equal?('a')\nbegin; s << 'b'; p s; rescue FrozenError => e; p e.class; end\n";
+    let off = "# frozen_string_literal: false\ns = 'a'; p s.frozen?\n";
+    let on = "# frozen_string_literal: true\ns = 'a'; p s.frozen?\n";
+    for tier in ["0", "1", "2"] {
+        let run = |args: &[&str], code: &str| {
+            let mut a: Vec<&str> = args.to_vec();
+            a.extend(["-e", code]);
+            let o = Command::new(JD).args(&a).env("JDRUBY_TIER", tier).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        assert_eq!(run(&[], src), "false\nfalse\n\"ab\"\n", "tier {tier}");
+        for f in ["--enable-frozen-string-literal", "--enable=frozen-string-literal"] {
+            assert_eq!(run(&[f], src), "true\ntrue\nFrozenError\n", "tier {tier} {f}");
+            assert_eq!(run(&[f], off), "false\n", "tier {tier} {f}");
+        }
+        for f in ["--disable-frozen-string-literal", "--disable=frozen-string-literal"] {
+            assert_eq!(run(&[f], src), "false\nfalse\n\"ab\"\n", "tier {tier} {f}");
+            assert_eq!(run(&[f], on), "true\n", "tier {tier} {f}");
+        }
+    }
+}
+
+#[test]
+fn annotations_violations_raise() {
+    let pre = "# jdruby: typed\nrequire 'jdruby/annotations'\n";
+    let cases: [(&str, &str); 9] = [
+        ("class A; extend JDRuby::Annotations\n#: (Integer, Integer) -> Integer\ndef add(a, b) = a + b\nend\nbegin; A.new.add(1, 'x'); rescue TypeError => e; puts e.message; end\np A.new.add(1, 2)\n",
+         "add: parameter b must be Integer (got String)\n3\n"),
+        ("class A; extend JDRuby::Annotations\n#: (Float?) -> Float\ndef f(x) = x || 0.5\nend\np A.new.f(nil)\nbegin; A.new.f(1); rescue TypeError => e; puts e.message; end\n",
+         "0.5\nf: parameter x must be Float or nil (got Integer)\n"),
+        ("class A; extend JDRuby::Annotations\nfinal def k = 1\nend\nbegin; class A; def k = 2; end; rescue FrozenError => e; puts e.message; end\np A.new.k\n",
+         "can't redefine final method A#k\n1\n"),
+        ("class A; extend JDRuby::Annotations\nfinal def k = 1\nend\nclass B < A\nbegin; def k = 2; rescue FrozenError => e; puts e.message; end\nend\np B.new.k\n",
+         "can't override final method A#k in B\n1\n"),
+        ("class A; extend JDRuby::Annotations\ndef m = 1\nsealed!\nend\nbegin; class A; def m = 2; end; rescue JDRuby::SealedError => e; puts e.message; end\np A.new.m\n",
+         "can't add method m to sealed A\n1\n"),
+        ("class A; extend JDRuby::Annotations\ndef m = 1\nsealed!\nend\nbegin; A.send(:remove_method, :m); rescue JDRuby::SealedError => e; puts e.message; end\n",
+         "can't remove method m from sealed A\n"),
+        ("class A; extend JDRuby::Annotations\nsealed!\nend\nmodule M; end\nbegin; A.include(M); rescue JDRuby::SealedError => e; puts e.message; end\np A.ancestors.include?(M)\n",
+         "can't include into sealed A\nfalse\n"),
+        ("class A; extend JDRuby::Annotations\nsealed!\nend\nbegin; class A; alias_method :x, :to_s; end; rescue JDRuby::SealedError => e; puts e.message; end\n",
+         "can't add method x to sealed A\n"),
+        ("class A; extend JDRuby::Annotations\nsealed!\nend\neval('class B < A; end', binding, 'other.rb'); puts 'no'\n",
+         ""),
+    ];
+    for tier in ["0", "1", "2"] {
+        for (i, (src, want)) in cases.iter().enumerate() {
+            let o = Command::new(JD).args(["-e", &format!("{pre}{src}")]).env("JDRUBY_TIER", tier).output().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(String::from_utf8_lossy(&o.stdout), *want, "tier {tier} case {i}: {err}");
+            if i == 8 {
+                assert!(err.contains("can't subclass sealed A outside") && err.contains("SealedError"), "tier {tier}: {err}");
+            }
+        }
+    }
+}
+
+/// cg19: HIR release is on by default (run-once bodies of files that can be
+/// lowered again); output unchanged, `load` of the same file again works and
+/// the memory report lists never-called HIR. (A re-entered released body is
+/// re-lowered: jdruby_interp enter_once; no Ruby-level trigger is known.)
+#[test]
+fn hir_release_default_on() {
+    let dir = tmp("relower");
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("rel.rb"),
+        "class K\n  X = [1, 2].sum\n  def self.again = 1\n  $body = instance_exec { binding }\nend\nmodule Twice\n  def self.run = (1..2).map { |i| i * K::X }\nend\n",
+    )
+    .unwrap();
+    let o = Command::new(JD)
+        .arg("-I")
+        .arg(&dir)
+        .args(["-e", "require 'rel'; p Twice.run; load File.join($LOAD_PATH[0], 'rel.rb'); p K::X"])
+        .env("JDRUBY_MEM_STATS", "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "[3, 6]\n3\n", "{err}");
+    assert!(err.contains("never_called_hir="), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// cg25: -n / -p / -l / -a / -S and bundled switches (-lane, -ne, -we).
+#[test]
+fn loop_switches() {
+    use std::io::Write;
+    let run = |args: &[&str], input: &str| -> String {
+        let mut c = Command::new(JD).args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success(), "{args:?}");
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    assert_eq!(run(&["-ne", "print $_ if /b/"], "a\nb\nab\n"), "b\nab\n");
+    assert_eq!(run(&["-pe", "$_.upcase!; next if $_ =~ /B/; $_ << '!'"], "a\nb\n"), "A\n!");
+    // (print does not append $\ yet: core io, reported to compat1)
+    assert_eq!(run(&["-lane", "puts $F[1]"], "a b\nc d\n"), "b\nd\n");
+    assert_eq!(run(&["-l", "-n", "-e", "p $_.size"], "abc\nd\n"), "3\n1\n");
+    assert_eq!(run(&["-we", "p $VERBOSE"], ""), "true\n");
+    let d = tmp("spath");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("cg25_s.rb"), "puts :found\n").unwrap();
+    let o = Command::new(JD).args(["-S", "cg25_s.rb"]).env("RUBYPATH", &d).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "found\n");
+}
+
+/// cg19: `jdruby build --help` and clear build errors.
+#[test]
+fn aot_build_help_and_errors() {
+    let o = Command::new(JD).args(["build", "--help"]).output().unwrap();
+    assert!(o.status.success());
+    let out = String::from_utf8_lossy(&o.stdout);
+    for w in ["--release", "--with", "--strip", "--gem", "--gemfile", "-o FILE"] {
+        assert!(out.contains(w), "help lacks {w}: {out}");
+    }
+    let o = Command::new(JD).arg("build").output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("no script given"));
+    let f = tmp("gemerr.rb");
+    std::fs::write(&f, "p 1\n").unwrap();
+    let o = Command::new(JD).arg("build").arg(&f).args(["--gem", "no-such-gem-xyz", "-o"]).arg(tmp("gemerr")).env("GEM_HOME", tmp("nohome")).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("gem no-such-gem-xyz not installed"), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new(JD).arg("build").arg(&f).args(["--with", "/nonexistent-dir", "-o"]).arg(tmp("gemerr")).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("not a directory"));
+}
+
+/// cg26: with JDRUBY_TIER=2 and no reachable compile server, required files
+/// and evals are interpreted (they raised LoadError before).
+#[test]
+fn tier2_without_compile_server() {
+    let f = tmp("t2nosrv.rb");
+    std::fs::write(&f, "require \"set\"\np eval(\"1 + 1\")\np Set[3, 4].size\nclass C; end\nC.class_eval(\"def z = 7\")\np C.new.z\n").unwrap();
+    let o = Command::new(JD).arg(&f).env("JDRUBY_TIER", "2").env("JDRUBY_JIT_SERVER_EXE", "/nonexistent").output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "2\n2\n7\n", "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// cg27: the String#== operator fast path stays off for subclasses with
+/// their own ==, other encodings, and after String#== is redefined.
+#[test]
+fn string_eq_fast_path_redef() {
+    let src = "class S < String; def ==(o) = :sub; end\ndef t(a, b) = a == b\nr = []\n40.times { r = [t(\"a\", \"a\"), t(\"a\", \"b\"), t(S.new(\"a\"), \"a\"), t(\"\\xff\".b, \"\\xff\".force_encoding(\"ISO-8859-1\")), t(\"a\".b, \"a\")] }\np r\nclass String; def ==(o) = :redef; end\np t(\"a\", \"b\")\n";
+    for tier in ["0", "1", "2"] {
+        let o = Command::new(JD).args(["-e", src]).env("JDRUBY_TIER", tier).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "[true, false, :sub, false, true]\n:redef\n", "tier {tier}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+/// cg27: identity `==`/`!=` fast path, Array any?/all?/none?/one? walk and
+/// the direct initialize_copy of dup keep user overrides working.
+#[test]
+fn ident_ops_array_pred_dup() {
+    let src = "class A; end\nclass B; def ==(o) = true; end\nclass C < Array; def each = yield(:c); end\nclass D < Hash; def initialize_copy(o) = (super; self[:copied] = 1); end\nclass E; def initialize_dup(o) = (@d = 1; super); attr_reader :d; end\ndef t(a, b) = [a == b, a != b]\nr = nil\n40.times { r = [t(nil, nil), t(:a, :b), t(A, A), t(A.new, 1), t(B.new, 1), [1, nil].any?, [1, 2].all? { _1 > 1 }, [].none?, [1, :x].one?(Symbol), C.new([1]).any? { _1 == :c }, D.new.dup[:copied], E.new.dup.d, [1, 2].dup] }\np r\nclass Object; def ==(o) = :redef; end\np nil == 1, A.new != 1\n";
+    for tier in ["0", "1", "2"] {
+        let o = Command::new(JD).args(["-e", src]).env("JDRUBY_TIER", tier).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "[[true, false], [false, true], [true, false], [false, true], [true, false], true, false, true, true, false, 1, 1, [1, 2]]\n:redef\nfalse\n",
+            "tier {tier}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
+/// cg27: caller / caller_locations with Integer arguments (streamed) give
+/// the same lines as the full path (CRuby 4.0.9 output).
+#[test]
+fn caller_streamed() {
+    let src = "def a = b\ndef b = [caller(0, 2).size, caller_locations(1, 1).map(&:label), caller(1).size, caller(5), caller(3), caller(2, 0), caller_locations(0)[0].lineno, caller(1..1)]\np a\n";
+    let o = Command::new(JD).args(["-e", src]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "[2, [\"Object#a\"], 2, nil, [], [], 2, [\"-e:1:in 'Object#a'\"]]\n", "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// cg27: Thread.each_caller_location streams frames: an early return and a
+/// length limit give the same locations as CRuby 4.0.9.
+#[test]
+fn each_caller_location_streamed() {
+    let src = "def a = b\ndef b\n  Thread.each_caller_location { |l| p l.label; return 1 if l.lineno == 1 }\nend\np a\ndef c = Thread.each_caller_location(0, 2) { |l| p [l.lineno, l.label] }\nc\n";
+    let o = Command::new(JD).args(["-e", src]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "\"Object#a\"\n1\n[6, \"Object#c\"]\n[7, \"<main>\"]\n", "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// A SyntaxError from eval has backtrace lines and backtrace_locations whose
+/// first entry is the eval caller (CRuby 4.0.9).
+#[test]
+fn eval_syntax_error_locations() {
+    let o = Command::new(JD).args(["-e", "e = begin; eval \"class Foo; yield; end\"; rescue SyntaxError => x; x; end; p [e.class, e.backtrace.is_a?(Array), e.backtrace_locations.first.lineno]"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "[SyntaxError, true, 1]\n", "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// cg26: `/#{x}/o` builds its Regexp once per site, in every tier.
+#[test]
+fn regexp_once_flag() {
+    for t in ["0", "1", "2"] {
+        let o = Command::new(JD).env("JDRUBY_TIER", t).args(["-e", "r = []; 3.times { |i| r << /a#{i}/o }; p r.map(&:source), r.uniq.size; def m(x) = /x#{x}/o; p m(1), m(2)"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "[\"a0\", \"a0\", \"a0\"]\n1\n/x1/\n/x1/\n", "tier {t}: {}", String::from_utf8_lossy(&o.stderr));
+    }
 }

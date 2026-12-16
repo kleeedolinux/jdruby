@@ -443,6 +443,7 @@ void rb_memerror(void) __attribute__((noreturn));
 
 /* ---- GC ------------------------------------------------------------------------------ */
 void rb_gc_register_address(VALUE *);
+int ruby_stack_check(void);
 void rb_gc_unregister_address(VALUE *);
 void rb_global_variable(VALUE *);
 void rb_gc_register_mark_object(VALUE);

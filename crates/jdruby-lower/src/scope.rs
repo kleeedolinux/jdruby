@@ -34,9 +34,20 @@ pub struct Captures {
     /// optimiser demotes such slots back to registers when every block of
     /// the function was inlined.
     pub all_locals: HashSet<Key>,
+    /// yj6: locals assigned anywhere (by scope owning the local). A
+    /// parameter not in here keeps its entry value for the whole call.
+    pub written: HashMap<Key, HashSet<Vec<u8>>>,
 }
 
 impl Captures {
+    /// yj6: a never-assigned local in the env (closures or Proc#binding),
+    /// no full env: may stay in a register with a lazily filled env slot.
+    /// Also when closures name it (they read it via lowering's LazyBlk path).
+    pub fn lazy_blk_ok(&self, k: Key, name: &[u8]) -> bool {
+        !self.full_env.contains(&k)
+            && (self.all_locals.contains(&k) || self.captured.get(&k).is_some_and(|s| s.contains(name)))
+            && !self.written.get(&k).is_some_and(|s| s.contains(name))
+    }
     pub fn is_captured(&self, k: Key, name: &[u8]) -> bool {
         self.full_env.contains(&k)
             || self.all_locals.contains(&k)
@@ -75,6 +86,27 @@ impl V {
         if depth > 0 || crossed {
             self.out.captured.entry(self.stack[i].0).or_default().insert(name.to_vec());
         }
+    }
+    /// An assignment to `name` (also records the access).
+    fn write(&mut self, name: &[u8], depth: u32) {
+        self.access(name, depth);
+        if self.stack.is_empty() {
+            return;
+        }
+        let mut i = self.stack.len() - 1;
+        while self.stack[i].1 && i > 0 {
+            i -= 1;
+        }
+        for _ in 0..depth {
+            if i == 0 {
+                return;
+            }
+            i -= 1;
+            while self.stack[i].1 && i > 0 {
+                i -= 1;
+            }
+        }
+        self.out.written.entry(self.stack[i].0).or_default().insert(name.to_vec());
     }
     fn mark_full(&mut self) {
         for (k, _) in self.stack.iter().rev() {
@@ -181,22 +213,22 @@ impl<'pr> Visit<'pr> for V {
         self.access(n.name().as_slice(), n.depth());
     }
     fn visit_local_variable_write_node(&mut self, n: &prism::LocalVariableWriteNode<'pr>) {
-        self.access(n.name().as_slice(), n.depth());
+        self.write(n.name().as_slice(), n.depth());
         prism::visit_local_variable_write_node(self, n);
     }
     fn visit_local_variable_target_node(&mut self, n: &prism::LocalVariableTargetNode<'pr>) {
-        self.access(n.name().as_slice(), n.depth());
+        self.write(n.name().as_slice(), n.depth());
     }
     fn visit_local_variable_and_write_node(&mut self, n: &prism::LocalVariableAndWriteNode<'pr>) {
-        self.access(n.name().as_slice(), n.depth());
+        self.write(n.name().as_slice(), n.depth());
         prism::visit_local_variable_and_write_node(self, n);
     }
     fn visit_local_variable_or_write_node(&mut self, n: &prism::LocalVariableOrWriteNode<'pr>) {
-        self.access(n.name().as_slice(), n.depth());
+        self.write(n.name().as_slice(), n.depth());
         prism::visit_local_variable_or_write_node(self, n);
     }
     fn visit_local_variable_operator_write_node(&mut self, n: &prism::LocalVariableOperatorWriteNode<'pr>) {
-        self.access(n.name().as_slice(), n.depth());
+        self.write(n.name().as_slice(), n.depth());
         prism::visit_local_variable_operator_write_node(self, n);
     }
     fn visit_call_node(&mut self, n: &prism::CallNode<'pr>) {

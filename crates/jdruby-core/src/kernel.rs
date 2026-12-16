@@ -53,10 +53,29 @@ fn k_puts(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     write_out(th, &out)?;
     Ok(Value::NIL)
 }
+/// Kernel#print = $stdout.print: no arguments prints $_; $, between arguments, $\ after
+/// (cg25: `-l` sets $\, so `print` must honour it)
 fn k_print(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let mut out = Vec::new();
-    for &v in a {
+    let ofs = gvar_raw("$,");
+    let line;
+    let a = if a.is_empty() {
+        line = [last_line(th)];
+        &line[..]
+    } else {
+        a
+    };
+    for (k, &v) in a.iter().enumerate() {
+        if k > 0 && !ofs.is_nil() {
+            let s = to_s(th, ofs)?;
+            out.extend_from_slice(&rstr(s).s);
+        }
         let s = to_s(th, v)?;
+        out.extend_from_slice(&rstr(s).s);
+    }
+    let ors = gvar_raw("$\\");
+    if !ors.is_nil() {
+        let s = to_s(th, ors)?;
         out.extend_from_slice(&rstr(s).s);
     }
     write_out(th, &out)?;
@@ -411,7 +430,9 @@ fn k_hash(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     }
     match check_hash(th, v)? {
         Some(h) => Ok(h),
-        None => Err(raise_conv(th, v, "Hash")),
+        // object.c rb_Hash: "can't convert X into Hash" (not the implicit-conversion text;
+        // dry-types constrained_spec). compat5
+        None => Err(th.type_error(format!("can't convert {} into Hash", class_name(obj_class(v))))),
     }
 }
 
@@ -442,10 +463,9 @@ pub fn make_exception(th: &mut Thread, a: &[Value]) -> R {
         }
         r
     };
-    if a.len() > 2 {
-        let bt = a[2];
-        let bt = if is_string(bt) { ary_new(vec![bt]) } else { bt };
-        ivar_set_raw(e, sym::IV_BT, bt);
+    if a.len() > 2 && !a[2].is_nil() {
+        // as Exception#set_backtrace: Strings leave backtrace_locations nil, Locations keep it
+        call(th, e, intern("set_backtrace"), &[a[2]])?;
     }
     Ok(e)
 }
@@ -531,6 +551,8 @@ fn k_block_given(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
 fn k_catch(th: &mut Thread, _s: Value, a: &[Value], b: Value) -> R {
     let tag = if a.is_empty() { new_object(vm().c.object) } else { a[0] };
     th.catch_tags.push(tag);
+    // a throw out of a rescue clause skips its $! restore: restore it here (compat5)
+    let errinfo = th.errinfo;
     let r = yield1(th, b, tag);
     th.catch_tags.pop();
     match r {
@@ -540,6 +562,7 @@ fn k_catch(th: &mut Thread, _s: Value, a: &[Value], b: Value) -> R {
                 if t.kind == THROW_CATCH && t.tag == tag {
                     let v = t.val;
                     th.clear_pending();
+                    th.errinfo = errinfo;
                     return Ok(v);
                 }
             }
@@ -605,8 +628,24 @@ fn k_at_exit(th: &mut Thread, _s: Value, _a: &[Value], b: Value) -> R {
     if b.is_nil() {
         return Err(th.arg_error("called without a block"));
     }
-    vm().at_exit.push(b);
+    // pinned procs (Fiber scheduler close, trap(:EXIT)) stay last, i.e. run first
+    let v = &mut vm().at_exit;
+    let mut n = v.len();
+    while n > 0 && is_pinned(v[n - 1]) {
+        n -= 1;
+    }
+    v.insert(n, b);
     Ok(b)
+}
+static mut PINNED: Vec<u64> = Vec::new();
+fn is_pinned(p: Value) -> bool {
+    unsafe { (*(&raw const PINNED)).contains(&p.0) }
+}
+/// Register an at_exit proc that runs before every handler registered with at_exit
+/// (CRuby closes the Fiber scheduler and runs trap(:EXIT) before the end procs).
+pub fn pin_at_exit(p: Value) {
+    unsafe { (*(&raw mut PINNED)).push(p.0) };
+    vm().at_exit.push(p);
 }
 fn k_require(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let n = path_arg(th, a[0])?;
@@ -723,6 +762,9 @@ fn k_load(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     Ok(Value::TRUE)
 }
 fn k_caller(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    if let Some(bt) = caller_lines_streamed(th, a)? {
+        return Ok(ary_collect(bt.into_iter().map(str_from)));
+    }
     let all = backtrace(th, 1);
     let Some((start, n)) = caller_range(th, a, all.len())? else { return Ok(Value::NIL) };
     Ok(ary_collect(all.into_iter().skip(start).take(n).map(str_from)))
@@ -791,6 +833,12 @@ fn with_deadline(th: &mut Thread, _s: Value, a: &[Value], b: Value) -> R {
 }
 fn k_sleep(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let t0 = std::time::Instant::now();
+    // a non-blocking fiber under a Fiber scheduler sleeps through scheduler.kernel_sleep
+    let sch = crate::conc::current_scheduler();
+    if !sch.is_nil() {
+        call_str(th, sch, "kernel_sleep", a)?;
+        return Ok(fix(t0.elapsed().as_secs_f64().round() as i64));
+    }
     match argo(a, 0) {
         None => sleep_until_deadline(th, None)?,
         Some(v) if v.is_nil() => sleep_until_deadline(th, None)?,
@@ -819,13 +867,55 @@ fn k_sleep(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 }
 // ---- caller_locations ---------------------------------------------------------------
 /// Thread::Backtrace::Location from a "path:line:in 'label'" string.
-pub fn location_new(line: &str) -> Value {
+/// yj8: Thread::Backtrace::Location = one typed object holding its line;
+/// path/lineno/label are parsed when asked and Strings made only then
+/// (was an Object + 3-4 Strings per frame: BacktraceCleaner per SQL query).
+/// `JDRUBY_LOC_IVARS=1`: the old eager ivar object.
+pub struct Loc {
+    pub line: Box<str>,
+}
+impl Payload for Loc {
+    fn clone_payload(&self) -> Option<Box<dyn Payload>> {
+        Some(Box::new(Loc { line: self.line.clone() }))
+    }
+}
+fn loc_class() -> Value {
+    static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let c = C.load(std::sync::atomic::Ordering::Relaxed);
+    if c != 0 {
+        return Value(c);
+    }
     let c = const_get_own(vm().c.thread, intern("Backtrace")).and_then(|b| const_get_own(b, intern("Location"))).unwrap();
-    let o = new_object(c);
+    C.store(c.0, std::sync::atomic::Ordering::Relaxed);
+    c
+}
+fn loc_ivars() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_LOC_IVARS").as_deref() == Ok("1"))
+}
+/// (path, lineno, label) of a backtrace line.
+pub fn loc_parts(line: &str) -> (&str, i64, &str) {
     // "(eval at FILE:LINE)" paths contain ':' themselves
     let skip = if line.starts_with("(eval at ") { line.find(')').map_or(0, |i| i + 1) } else { 0 };
-    let (path, rest) = match line[skip..].find(':') {
-        Some(i) => (&line[..skip + i], &line[skip + i + 1..]),
+    // the path ends at the first ":<digits>" followed by ':' or the end ("c:/x.rb:27:in ..."
+    // has a drive-letter colon)
+    let b = line.as_bytes();
+    let mut cut = None;
+    let mut i = skip;
+    while let Some(j) = line[i..].find(':').map(|j| i + j) {
+        let mut k = j + 1;
+        while k < b.len() && b[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k > j + 1 && (k == b.len() || b[k] == b':') {
+            cut = Some(j);
+            break;
+        }
+        i = j + 1;
+    }
+    let cut = cut.or_else(|| line[skip..].find(':').map(|j| skip + j));
+    let (path, rest) = match cut {
+        Some(i) => (&line[..i], &line[i + 1..]),
         None => (line, ""),
     };
     let (lno, rest) = match rest.find(':') {
@@ -833,11 +923,40 @@ pub fn location_new(line: &str) -> Value {
         None => (rest, ""),
     };
     let label = rest.strip_prefix("in ").map(|l| l.trim_matches('\'').trim_matches('`')).unwrap_or("");
+    (path, lno.parse().unwrap_or(0), label)
+}
+pub fn location_new(line: &str) -> Value {
+    let c = loc_class();
+    if !loc_ivars() {
+        return typed_new(c, Kind::Data, Box::new(Loc { line: line.into() }));
+    }
+    let o = new_object(c);
+    let (path, lno, label) = loc_parts(line);
     ivar_set_raw(o, intern("@path"), str_from(path));
-    ivar_set_raw(o, intern("@lineno"), fix(lno.parse().unwrap_or(0)));
+    ivar_set_raw(o, intern("@lineno"), fix(lno));
     ivar_set_raw(o, intern("@label"), if label.is_empty() { Value::NIL } else { str_from(label) });
     ivar_set_raw(o, intern("@to_s"), str_from(line));
     o
+}
+/// The backtrace line of a Location (None: not a Location).
+pub fn location_line(v: Value) -> Option<String> {
+    if let Some(l) = typed::<Loc>(v) {
+        return Some(l.line.to_string());
+    }
+    let t = ivar_get(v, intern("@to_s"));
+    if is_string(t) { Some(str_lossy(t)) } else { None }
+}
+fn loc_get(s: Value, which: u8) -> Value {
+    if let Some(l) = typed::<Loc>(s) {
+        let (path, lno, label) = loc_parts(&l.line);
+        return match which {
+            0 => str_from(path),
+            1 => fix(lno),
+            2 => if label.is_empty() { Value::NIL } else { str_from(label) },
+            _ => str_from(&*l.line),
+        };
+    }
+    ivar_get(s, intern(["@path", "@lineno", "@label", "@to_s"][which as usize]))
 }
 /// (start, count) of `caller(*a)` / `caller_locations(*a)` over `total` frames (CRuby
 /// ec_backtrace_range): negative level/size raise, nil size = all, a negative range
@@ -885,7 +1004,41 @@ fn caller_range(th: &mut Thread, a: &[Value], total: usize) -> R<Option<(usize, 
     };
     Ok(if start > total { None } else { Some((start, n)) })
 }
+/// cg27: `caller(start, n)` / `caller_locations(start, n)` with Integer
+/// arguments build only the lines they return (Rails boot calls
+/// `caller_locations(1, 1)` constantly; the full backtrace with a lossy
+/// file-name conversion per frame was ~2% of boot). None = take the full path
+/// (Range argument, or no line at all, which may mean nil).
+fn caller_lines_streamed(th: &mut Thread, a: &[Value]) -> R<Option<Vec<String>>> {
+    if a.len() > 2 || a.first().is_some_and(|v| !v.is_fixnum()) || a.get(1).is_some_and(|v| !v.is_fixnum() && !v.is_nil()) {
+        return Ok(None);
+    }
+    let start = match a.first() { Some(v) => v.as_fixnum(), None => 1 };
+    let n = match a.get(1) { Some(v) if v.is_fixnum() => v.as_fixnum(), _ => i64::MAX };
+    if start < 0 || n < 0 {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    let mut left = n as u64;
+    if left > 0 {
+        let _: Result<(), ()> = jdruby_runtime::exc::backtrace_each(th, 1 + start as usize, |l| {
+            out.push(l);
+            left -= 1;
+            Ok(left > 0)
+        });
+    }
+    Ok(if out.is_empty() { None } else { Some(out) })
+}
 fn k_caller_locations(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    if let Some(bt) = caller_lines_streamed(th, a)? {
+        let _g = root_scope();
+        let out = root(ary_new(vec![]));
+        for l in bt {
+            let loc = location_new(&l);
+            ary_push(out, loc);
+        }
+        return Ok(out);
+    }
     let all = backtrace(th, 1);
     let Some((start, n)) = caller_range(th, a, all.len())? else { return Ok(Value::NIL) };
     let bt: Vec<String> = all.into_iter().skip(start).collect();
@@ -917,13 +1070,13 @@ pub fn init_location() {
     let loc = define_class_under(bt, "Location", vm().c.object);
     undef_method(singleton_class_of(loc).unwrap(), sym::NEW);
     for (n, f) in [
-        ("path", (|_, s, _, _| Ok(ivar_get(s, intern("@path")))) as RFn),
-        ("absolute_path", |_, s, _, _| { let p = ivar_get(s, intern("@path")); if !is_string(p) { return Ok(Value::NIL); } let ps = str_lossy(p); if ps.starts_with('-') || ps.starts_with('(') || ps.starts_with('<') { return Ok(Value::NIL); } Ok(str_from(crate::io::expand_path(&ps, None))) }),
-        ("lineno", |_, s, _, _| Ok(ivar_get(s, intern("@lineno")))),
-        ("label", |_, s, _, _| Ok(ivar_get(s, intern("@label")))),
-        ("base_label", |_, s, _, _| { let l = ivar_get(s, intern("@label")); if !is_string(l) { return Ok(l); } let l = str_lossy(l); let l = l.rsplit(['#', '.']).next().unwrap_or(&l).to_string(); let l = l.trim_start_matches("block in ").trim_start_matches("rescue in ").trim_start_matches("ensure in ").to_string(); Ok(str_from(l)) }),
-        ("to_s", |_, s, _, _| Ok(ivar_get(s, intern("@to_s")))),
-        ("inspect", |th, s, _, _| { let t = ivar_get(s, intern("@to_s")); call_str(th, t, "inspect", &[]) }),
+        ("path", (|_, s, _, _| Ok(loc_get(s, 0))) as RFn),
+        ("absolute_path", |_, s, _, _| { let p = loc_get(s, 0); if !is_string(p) { return Ok(Value::NIL); } let ps = str_lossy(p); if ps.starts_with('-') || ps.starts_with('(') || ps.starts_with('<') { return Ok(Value::NIL); } Ok(str_from(crate::io::expand_path(&ps, None))) }),
+        ("lineno", |_, s, _, _| Ok(loc_get(s, 1))),
+        ("label", |_, s, _, _| Ok(loc_get(s, 2))),
+        ("base_label", |_, s, _, _| { let l = loc_get(s, 2); if !is_string(l) { return Ok(l); } let l = str_lossy(l); let l = l.rsplit(['#', '.']).next().unwrap_or(&l).to_string(); let l = l.trim_start_matches("block in ").trim_start_matches("rescue in ").trim_start_matches("ensure in ").to_string(); Ok(str_from(l)) }),
+        ("to_s", |_, s, _, _| Ok(loc_get(s, 3))),
+        ("inspect", |th, s, _, _| { let t = loc_get(s, 3); call_str(th, t, "inspect", &[]) }),
     ] {
         def(loc, n, 0, f);
     }
@@ -1021,13 +1174,14 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
             let n = str_new_class(&rstr(v).s, str_enc(v), cls);
             // #clone keeps a chilled String chilled (#dup does not)
             if clone.is_some() && clone != Some(Some(Value::FALSE)) {
-                hdr(n).flags |= hdr(v).flags & (jdruby_runtime::entry::FL_CHILLED | jdruby_runtime::entry::FL_CHILLED_SYM);
+                jdruby_gc::fl_set(n, hdr(v).flags & (jdruby_runtime::entry::FL_CHILLED | jdruby_runtime::entry::FL_CHILLED_SYM));
             }
             n
         }
         k if k == Kind::Array as u8 => ary_new_class(ary(v).clone(), cls),
         k if k == Kind::Hash as u8 => {
-            let h = hash_new_class(cls);
+            // sized for the copy (inline storage up to 8 entries, no buffer regrowth)
+            let h = jdruby_runtime::obj::hash_with_capacity_class(rhash(v).h.entries().len(), cls);
             hash_copy_into(h, v);
             hash_set_default(h, rhash(v).h.default);
             hash_set_default_proc(h, rhash(v).h.default_proc);
@@ -1037,7 +1191,7 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
             let r = rrange(v);
             let n = range_new(r.beg, r.end, r.excl);
             hdr(n).class = cls;
-            hdr(n).flags &= !FL_FROZEN;
+            jdruby_gc::fl_clear(n, FL_FROZEN);
             n
         }
         k if k == Kind::Proc as u8 => {
@@ -1059,6 +1213,24 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
         },
     };
     ivar_copy(n, v);
+    // rb_obj_clone: the singleton class is copied before initialize_clone/_copy runs,
+    // so the copy's initialize_copy sees singleton methods and extended modules (compat5)
+    if clone.is_some() && hdr(v).flags & FL_SINGLETON != 0 && !is_class_or_module(v) {
+        let _g = root_scope();
+        root(n);
+        let sc = singleton_class_of(v).unwrap();
+        let nsc = singleton_class_of(n).unwrap();
+        for (k, me) in cdata(sc).mtable.clone() {
+            cdata(nsc).mtable.insert(k, me);
+        }
+        cdata(nsc).includes = cdata(sc).includes.clone();
+        for (k, c) in cdata(sc).consts.clone() {
+            cdata(nsc).consts.insert(k, c);
+        }
+        remember_obj(nsc);
+        vm().hier_serial += 1;
+        vm().method_serial += 1;
+    }
     // rb_obj_dup: initialize_dup (whose default calls initialize_copy); clone uses
     // initialize_clone instead (k_clone)
     match clone {
@@ -1077,7 +1249,26 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
             }
         }
         None => {
-            call(th, n, intern("initialize_dup"), &[v])?;
+            // cg27: the default Kernel#initialize_dup only calls initialize_copy:
+            // call that directly (Rails: ~770k dup per server run, two lookups
+            // each). Not while c_call/c_return are traced (the event would go).
+            static IDUP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let idup = Value(*IDUP.get_or_init(|| intern("initialize_dup").0));
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let fast = *ON.get_or_init(|| !std::env::var("JDRUBY_DUP_FAST").is_ok_and(|v| v == "0"))
+                && !trace_on(trace_ev::C_CALL | trace_ev::C_RETURN)
+                && find_method(class_of(n), idup).is_some_and(|me| rme(me).kind == MeKind::Builtin && rme(me).owner == vm().c.kernel);
+            let fast_me = if fast { find_method(class_of(n), sym::INITIALIZE_COPY) } else { None };
+            match fast_me {
+                Some(me) => {
+                    let _g = root_scope();
+                    root(n);
+                    invoke(th, n, me, &[v], Value::NIL, false)?;
+                }
+                None => {
+                    call(th, n, idup, &[v])?;
+                }
+            }
         }
     }
     Ok(n)
@@ -1095,20 +1286,6 @@ fn k_clone(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Ok(s);
     }
     let n = obj_copy(th, s, Some(fr))?;
-    if hdr(s).flags & FL_SINGLETON != 0 && !is_class_or_module(s) {
-        let sc = singleton_class_of(s).unwrap();
-        let nsc = singleton_class_of(n).unwrap();
-        for (k, me) in cdata(sc).mtable.clone() {
-            cdata(nsc).mtable.insert(k, me);
-        }
-        cdata(nsc).includes = cdata(sc).includes.clone();
-        for (k, v) in cdata(sc).consts.clone() {
-            cdata(nsc).consts.insert(k, v);
-        }
-        remember_obj(nsc);
-        vm().hier_serial += 1;
-        vm().method_serial += 1;
-    }
     let keep = match fr {
         Some(Value::FALSE) => false,
         Some(Value::TRUE) => true,
@@ -1356,7 +1533,19 @@ fn k_then(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     yield1(th, b, s)
 }
 pub fn default_inspect(th: &mut Thread, s: Value) -> R {
-    let iv = ivar_list(s);
+    let mut iv = ivar_list(s);
+    // Ruby 4.0: a (private) #instance_variables_to_inspect picks the ivars shown
+    let sel = intern("instance_variables_to_inspect");
+    if !iv.is_empty() && find_method(class_of(s), sel).is_some() {
+        let r = call(th, s, sel, &[])?;
+        if !r.is_nil() {
+            if !is_array(r) {
+                return Err(th.type_error(format!("Expected #instance_variables_to_inspect to return an Array or nil, but it returned {}", class_name(obj_class(r)))));
+            }
+            let want: Vec<Value> = ary_ref(r).iter().copied().collect();
+            iv.retain(|(k, _)| want.iter().any(|w| w.is_static_sym() && *w == *k));
+        }
+    }
     let cname = class_name(obj_class(s));
     if iv.is_empty() {
         return Ok(str_from(any_to_s(s)));
@@ -1545,7 +1734,23 @@ fn k_remove_ivar(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 /// `klass` is given, a lexical scope (def target / constant scope) of `klass`.
 pub fn eval_string(th: &mut Thread, src: Value, self_: Value, klass: Option<Value>, binding: Value, file: Option<Value>, line: Option<Value>) -> R {
     let src = expect_str(th, src)?;
-    let code = rstr(src).s.clone();
+    let mut code: Vec<u8> = rstr(src).s.to_vec();
+    let mut line_adj: i64 = 0;
+    // CRuby: the source encoding of eval'ed code is the String's encoding (literals take
+    // it, multibyte characters are checked by it) unless the code has its own magic
+    // comment: given to the parser as a magic comment line placed before line 1 (compat4)
+    let enc = str_enc(src);
+    if enc != ENC_UTF8 {
+        let name = if enc == ENC_BINARY { "binary" } else { crate::string::enc_info(enc).name };
+        let first = code.split(|&c| c == b'\n').next().unwrap_or(&[]);
+        let has_magic = first.starts_with(b"#") && (first.windows(6).any(|w| w == b"coding") || first.starts_with(b"#!"));
+        if !has_magic && !name.starts_with("UTF-16") && !name.starts_with("UTF-32") {
+            let mut v = format!("# encoding: {name}\n").into_bytes();
+            v.extend_from_slice(&code);
+            code = v;
+            line_adj = 1;
+        }
+    }
     let file = match file {
         Some(f) if !f.is_nil() => expect_string(th, f)?,
         _ => {
@@ -1557,7 +1762,7 @@ pub fn eval_string(th: &mut Thread, src: Value, self_: Value, klass: Option<Valu
     let line = match line {
         Some(l) if !l.is_nil() => expect_int(th, l)?,
         _ => 1,
-    };
+    } - line_adj;
     let Some(hook) = vm().hooks.eval else {
         return Err(th.raise(vm().c.not_implemented_error, "eval is not available (no compiler hook)"));
     };
@@ -1600,12 +1805,40 @@ fn k_eval(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let self_ = match binding_payload(binding) { Some(b) => b.self_, None => self_ };
     eval_string(th, a[0], self_, None, binding, argo(a, 2), argo(a, 3))
 }
+/// `-n`/`-p` Kernel#chomp/chop/sub/gsub: `$_ = $_.op(*a)` on the caller's `$_`
+/// (TypeError when `$_` is not a String, as rb_lastline_get + StringValue).
+fn loop_line_op(th: &mut Thread, op: &str, a: &[Value], b: Value) -> R {
+    let l = last_line(th);
+    if !is_string(l) {
+        return Err(th.type_error(format!("$_ value need to be String ({} given)", if l.is_nil() { "nil".to_string() } else { class_name(obj_class(l)) })));
+    }
+    let r = call_blk(th, l, intern(op), a, b)?;
+    set_last_line(th, r);
+    Ok(r)
+}
+fn def_mf_private(k: Value, name: &str, arity: i32, f: RFn) {
+    def_private(k, name, arity, f);
+}
+/// The caller's binding with `self` replaced and no cref of its own: string
+/// class_eval/module_eval/instance_eval see the caller's local variables (CRuby
+/// eval_under uses the caller's scope; faraday's Options.memoized reads `key`).
+pub fn caller_binding_as(th: &mut Thread, self_: Value) -> R {
+    let bnd = crate::proc_::make_binding(th, caller_frame(th))?;
+    if let Some(p) = binding_payload(bnd) {
+        p.self_ = self_;
+        p.cref = Value::NIL;
+    }
+    Ok(bnd)
+}
 fn k_instance_eval(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     if b.is_nil() {
         if !a.is_empty() {
             check_args(th, a, 1, 3)?;
             let target = singleton_class_of(s).unwrap_or_else(|| class_of(s));
-            return eval_string(th, a[0], s, Some(target), Value::NIL, argo(a, 1), argo(a, 2));
+            let bnd = caller_binding_as(th, s)?;
+            let _g = root_scope();
+            root(bnd);
+            return eval_string(th, a[0], s, Some(target), bnd, argo(a, 1), argo(a, 2));
         }
         return Err(raise_argc(th, 0, 1, 3));
     }
@@ -1741,7 +1974,15 @@ pub fn warn_deprecated(th: &mut Thread, msg: &str) -> R<()> {
     };
     let m = str_from(format!("{}{}\n", pre, msg));
     let w = vm().c.warning;
-    call(th, w, intern("warn"), &[m])?;
+    // rb_warn_deprecated -> rb_warn_category: category: :deprecated unless warn takes 1 arg
+    let wm = call(th, w, intern("method"), &[intern("warn")])?;
+    if call(th, wm, intern("arity"), &[])? == Value::fixnum(1) {
+        call(th, w, intern("warn"), &[m])?;
+    } else {
+        let h = hash_new();
+        hash_set(th, h, intern("category"), intern("deprecated"))?;
+        call_kw(th, w, intern("warn"), &[m, h], Value::NIL, true)?;
+    }
     Ok(())
 }
 fn warning_warn(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
@@ -1824,8 +2065,19 @@ fn k_warn(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     }
     Ok(Value::NIL)
 }
-fn k_gets(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
-    let line = crate::io::stdin_gets(th)?;
+/// Kernel#gets = ARGF.gets(*args) (files named in ARGV, then stdin); the plain no-argument
+/// read of stdin with an empty ARGV keeps its fast path. Sets the caller's `$_`.
+fn k_gets(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    let kw = th.take_kw();
+    let argv = const_get_own(vm().c.object, intern("ARGV")).unwrap_or(Value::NIL);
+    let argv_empty = !is_array(argv) || ary_ref(argv).is_empty();
+    let argf_used = const_get_own(vm().c.object, intern("ARGF")).is_some();
+    let line = if a.is_empty() && argv_empty && !argf_used {
+        crate::io::stdin_gets(th)?
+    } else {
+        let argf = jdruby_runtime::entry::const_get_in(th, vm().c.object, intern("ARGF"), false)?;
+        call_kw(th, argf, intern("gets"), a, Value::NIL, kw)?
+    };
     set_last_line(th, line);
     Ok(line)
 }
@@ -1855,8 +2107,8 @@ fn k_printf(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 fn k_binding(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
     let b = crate::proc_::make_binding(th, caller_frame(th))?;
     if let Some(l) = backtrace(th, 1).into_iter().next() {
-        let loc = location_new(&l);
-        let sl = ary_new(vec![ivar_get(loc, intern("@path")), ivar_get(loc, intern("@lineno"))]);
+        let (path, lno, _) = loc_parts(&l);
+        let sl = ary_new(vec![str_from(path), fix(lno)]);
         ivar_set_raw(b, intern("__srcloc"), sl);
     }
     Ok(b)
@@ -1974,7 +2226,14 @@ pub fn init() {
     def(bo, "instance_exec", -1, k_instance_exec);
     def_private(bo, "method_missing", -1, |th, s, a, _| {
         let n = if a.is_empty() { intern("?") } else { a[0] };
-        Err(raise_no_method(th, s, n, false, None))
+        // reached via `super` from a user method_missing (ActiveModel attribute methods):
+        // a private/protected method of that name means the call failed on visibility
+        let visi = if is_symbol(n) {
+            find_method(class_of(s), n).filter(|&m| !matches!(rme(m).kind, MeKind::Undef)).map(|m| rme(m).visi).filter(|v| matches!(v, Visi::Private | Visi::Protected))
+        } else {
+            None
+        };
+        Err(raise_no_method(th, s, n, false, visi))
     });
     for h in ["singleton_method_added", "singleton_method_removed", "singleton_method_undefined"] {
         def_private(bo, h, 1, |_, _, _, _| Ok(Value::NIL));
@@ -2036,6 +2295,34 @@ pub fn init() {
         Ok(s)
     });
     def_private(k, "initialize_dup", 1, |th, s, a, _| call(th, s, sym::INITIALIZE_COPY, a));
+    // yj6: a closure reading its method's lazy `&blk` parameter before the
+    // env slot is filled (jdruby-lower read_local_x, FUNC_BLK_LAZY_ENV): the
+    // home method's block; arg: may be kept (escape a frame block first)
+    def_private(k, "__jd_outer_blk", 1, |th, _, a, _| {
+        let fr = caller_frame(th);
+        let v = if fr.is_null() || unsafe { (*fr).meta.is_null() } {
+            Value::NIL
+        } else {
+            let f = unsafe { &*fr };
+            match unsafe { (*f.meta).kind } {
+                FuncKind::Method => f.blk,
+                FuncKind::Block | FuncKind::Lambda if is_proc(f.data) => rproc(f.data).outer_blk,
+                _ => Value::NIL,
+            }
+        };
+        Ok(if a[0].truthy() { block_escape(v) } else { v })
+    });
+    // `ruby -n` / `-p` define private Kernel#chomp/chop/sub/gsub working on the caller's
+    // `$_` (ruby.c rb_define_global_function when -n/-p); the driver's loop wrapper calls
+    // this first (compat3: core/kernel/chomp_spec, chop_spec, sub_spec, gsub_spec)
+    def_private(k, "__jd_loop_methods", 0, |_, _, _, _| {
+        let k = vm().c.kernel;
+        def_mf_private(k, "chomp", -1, |th, _, a, _| loop_line_op(th, "chomp", a, Value::NIL));
+        def_mf_private(k, "chop", 0, |th, _, a, _| loop_line_op(th, "chop", a, Value::NIL));
+        def_mf_private(k, "sub", -1, |th, _, a, b| loop_line_op(th, "sub", a, b));
+        def_mf_private(k, "gsub", -1, |th, _, a, b| loop_line_op(th, "gsub", a, b));
+        Ok(Value::NIL)
+    });
     def_private(k, "initialize_clone", -1, |th, s, a, _| {
         let kw = th.take_kw();
         let n = if kw { a.len().saturating_sub(1) } else { a.len() };
@@ -2161,7 +2448,7 @@ fn init_trace() {
     });
     def_private(k, "__jd_trace_proc", 0, |_, _, _, _| {
         let fr = trace_frame();
-        Ok(if !fr.is_null() && is_proc(unsafe { (*fr).data }) { unsafe { (*fr).data } } else { Value::NIL })
+        Ok(if !fr.is_null() && is_proc(unsafe { (*fr).data }) { block_escape(unsafe { (*fr).data }) } else { Value::NIL })
     });
     def_private(k, "__jd_trace_in", 1, |_, _, a, _| Ok(Value::from_bool(trace_set_in(a[0].truthy()))));
     fn stf(th: &mut Thread, _: Value, a: &[Value], _: Value) -> R {

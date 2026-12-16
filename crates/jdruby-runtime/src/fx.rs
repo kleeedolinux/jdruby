@@ -32,10 +32,20 @@ pub type FxHashSet<K> = std::collections::HashSet<K, FxBuild>;
 
 /// Byte-string hash used for `String#hash` and symbol interning (FNV-1a + mix).
 pub fn hash_bytes(b: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &x in b {
-        h ^= x as u64;
-        h = h.wrapping_mul(0x100_0000_01b3);
+    // cg27: 8 bytes per step (was byte-at-a-time FNV-1a: String#hash and
+    // every String Hash key; 22% of fstr_frozen). In-process values only.
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (b.len() as u64).wrapping_mul(K);
+    let mut c = b.chunks_exact(8);
+    for w in &mut c {
+        let x = u64::from_le_bytes(w.try_into().unwrap());
+        h = (h ^ x).wrapping_mul(K).rotate_left(31);
+    }
+    let r = c.remainder();
+    if !r.is_empty() {
+        let mut t = [0u8; 8];
+        t[..r.len()].copy_from_slice(r);
+        h = (h ^ u64::from_le_bytes(t)).wrapping_mul(K).rotate_left(31);
     }
     mix(h)
 }

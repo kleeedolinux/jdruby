@@ -107,13 +107,22 @@ fn e_each(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     }
     call_blk(th, r, m, &args, b)
 }
+/// What an internal iteration over `s` calls: its source method, or `s.each` when the
+/// arguments end in keywords (enum_for(:m, k: v)), which e_each passes as keywords.
+fn iter_src(s: Value) -> (Value, Value, Vec<Value>) {
+    if ivar_get(s, intern("__kw")).truthy() {
+        return (s, sym::EACH, vec![]);
+    }
+    let e = en(s);
+    (e.recv, e.meth, e.args.clone())
+}
 fn fill_buffer(th: &mut Thread, s: Value) -> R<Value> {
     let e = en(s);
     if e.buffer.truthy() {
         return Ok(e.buffer);
     }
     let out = ary_new(vec![]);
-    let (r, m, args) = (e.recv, e.meth, e.args.clone());
+    let (r, m, args) = iter_src(s);
     let res = iterate(th, r, m, &args, &mut |th, xs| {
         ary_push(out, pack_args(xs));
         if ary(out).len() >= 1_000_000 {
@@ -133,6 +142,10 @@ fn stop_iteration(th: &mut Thread) -> Exc {
 // hands every element to `next` via coro_yield. `__peek` = [value] when peeked,
 // `__done` = true once the iteration finished (its return value in `__result`).
 fn ext_body(th: &mut Thread, s: Value, _arg: Value) -> R {
+    if typed::<Lazy>(s).is_some() {
+        // a Lazy has its own payload: external iteration walks its #each
+        return with_block(th, &mut |th, xs| coro_yield(th, pack_args(xs)), |th, p| call_blk(th, s, sym::EACH, &[], p));
+    }
     let e = en(s);
     let (r, m, args) = (e.recv, e.meth, e.args.clone());
     if e.recv.is_nil() && e.buffer.truthy() {
@@ -158,6 +171,7 @@ fn ext_advance(th: &mut Thread, s: Value) -> R {
         let fc = const_get_own(vm().c.object, intern("Fiber")).filter(|v| v.is_heap()).unwrap_or(vm().c.object);
         co = coro_new(fc, ext_body, s);
         ivar_set_raw(s, intern("__coro"), co);
+        crate::conc::fiber_inherit_storage(th, co, None)?;
     } else {
         // Enumerator#feed: the value the suspended yield returns
         let f = ivar_get(s, intern("__feed"));
@@ -228,7 +242,7 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
             }
             Err(th.type_error(format!("can't iterate from {}", class_name(obj_class(en_)))))
         }
-        "each" | "map" | "each_with_index" | "select" | "reject" | "filter_map" | "flat_map" | "each_entry" | "collect" | "filter" | "sort_by" | "min_by" | "max_by" | "group_by" | "partition" | "each_index" | "reverse_each" | "each_char" | "chars" | "each_codepoint" | "select!" | "filter!" | "reject!" | "keep_if" | "delete_if" | "transform_values" | "transform_values!" | "transform_keys" | "transform_keys!" | "each_pair" | "each_key" | "each_value" | "map!" | "collect!" | "sort_by!" => {
+        "each" | "map" | "each_with_index" | "each_with_object" | "select" | "reject" | "filter_map" | "flat_map" | "each_entry" | "collect" | "filter" | "sort_by" | "min_by" | "max_by" | "group_by" | "partition" | "each_index" | "reverse_each" | "each_char" | "chars" | "each_codepoint" | "select!" | "filter!" | "reject!" | "keep_if" | "delete_if" | "transform_values" | "transform_values!" | "transform_keys" | "transform_keys!" | "each_pair" | "each_key" | "each_value" | "map!" | "collect!" | "sort_by!" => {
             if is_array(r) || is_hash(r) || is_string(r) {
                 return call(th, r, sym::SIZE, &[]);
             }
@@ -237,6 +251,8 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
             }
             Ok(Value::NIL)
         }
+        // string.c rb_str_each_byte_size (evaluated lazily: the current bytesize)
+        "each_byte" | "bytes" if is_string(r) => Ok(Value::fixnum(rstr(r).s.len() as i64)),
         "permutation" if is_array(r) => {
             let n = ary_ref(r).len() as i64;
             let k = match e.args.first() { None => n, Some(v) if v.is_nil() => n, Some(&v) => expect_int(th, v)? };
@@ -323,8 +339,7 @@ fn e_with_index(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         return make_enum(th, s, intern("with_index"), a.to_vec(), Value::NIL);
     }
     let mut i = off;
-    let e = en(s);
-    let (r, m, args) = (e.recv, e.meth, e.args.clone());
+    let (r, m, args) = iter_src(s);
     iterate(th, r, m, &args, &mut |th, xs| {
         let v = yield_(th, b, &[pack_args(xs), fix(i)])?;
         i += 1;
@@ -334,8 +349,7 @@ fn e_with_index(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 fn e_with_object(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "with_object", a);
     let memo = a[0];
-    let e = en(s);
-    let (r, m, args) = (e.recv, e.meth, e.args.clone());
+    let (r, m, args) = iter_src(s);
     iterate(th, r, m, &args, &mut |th, xs| yield_(th, b, &[pack_args(xs), memo]))?;
     Ok(memo)
 }
@@ -366,6 +380,7 @@ fn e_alloc(_th: &mut Thread, c: Value) -> R {
     Ok(typed_new(c, Kind::Enumerator, Box::new(Enum { recv: Value::NIL, meth: Value::NIL, args: vec![], buffer: Value::NIL, pos: 0, size: Value::NIL })))
 }
 fn e_initialize(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    crate::util::frozen_check(th, s)?;
     if a.len() > 1 {
         return Err(raise_argc(th, a.len(), 0, 1));
     }
@@ -383,6 +398,7 @@ fn e_initialize(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     Ok(s)
 }
 fn list_initialize(th: &mut Thread, s: Value, a: &[Value], src_class: &str) -> R {
+    crate::util::frozen_check(th, s)?;
     let (a, _kw) = kwargs(th, a);
     let Some(e) = typed::<Enum>(s) else { return Err(th.type_error("wrong argument type (expected enumerator)")) };
     let src = new_object(hidden_class(src_class));
@@ -393,6 +409,9 @@ fn list_initialize(th: &mut Thread, s: Value, a: &[Value], src_class: &str) -> R
     Ok(s)
 }
 fn uninit(th: &mut Thread, s: Value) -> R<()> {
+    if let Some(l) = typed::<Lazy>(s) {
+        return if l.src.is_nil() { Err(th.arg_error("uninitialized enumerator")) } else { Ok(()) };
+    }
     if typed::<Enum>(s).is_none_or(|e| e.meth.is_nil()) {
         return Err(th.arg_error("uninitialized enumerator"));
     }
@@ -639,6 +658,7 @@ pub fn make_lazy(_th: &mut Thread, src: Value) -> R {
 }
 /// Enumerator::Lazy.new(obj, size = nil) { |yielder, *values| ... }
 fn lazy_initialize(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    crate::util::frozen_check(th, s)?; // rb_check_frozen (FrozenError on a frozen instance)
     if a.is_empty() || a.len() > 2 {
         return Err(raise_argc(th, a.len(), 1, 2));
     }
@@ -1195,6 +1215,7 @@ pub fn init() {
     def_alias(lzc, "collect", "map");
     def(lzc, "select", 0, |th, s, _, b| { lazy_need(th, b, "select")?; lazy_add(th, s, 1, b) });
     def_alias(lzc, "filter", "select");
+    def_alias(lzc, "find_all", "select");
     def(lzc, "reject", 0, |th, s, _, b| { lazy_need(th, b, "reject")?; lazy_add(th, s, 2, b) });
     def(lzc, "take_while", 0, |th, s, _, b| { lazy_need(th, b, "take_while")?; lazy_add(th, s, 3, b) });
     def(lzc, "drop_while", 0, |th, s, _, b| { lazy_need(th, b, "drop_while")?; lazy_add(th, s, 4, b) });

@@ -22,6 +22,7 @@ pub mod num;
 pub mod obj;
 pub mod sym;
 pub mod vm;
+pub mod vfs;
 
 pub use jdruby_abi::*;
 pub use args::*;
@@ -61,8 +62,8 @@ pub fn unr(r: R) -> Value {
     }
 }
 
-pub const PROC_ENV_OFFSET: usize = 24;
-pub const PROC_SELF_OFFSET: usize = 32;
+pub const PROC_ENV_OFFSET: usize = jdruby_abi::PROC_ENV_OFFSET;
+pub const PROC_SELF_OFFSET: usize = jdruby_abi::PROC_SELF_OFFSET;
 
 #[cfg(test)]
 mod tests;

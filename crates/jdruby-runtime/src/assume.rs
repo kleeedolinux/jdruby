@@ -61,6 +61,94 @@ pub extern "C" fn jd_rt_assume_dep(word: *mut u32, name: u64) {
     ANY.store(true, Relaxed);
 }
 
+/// Frozen literal of a `frozen_string_literal` site (`flags` as
+/// `jd_rt_str_new`, bit 2 set): the interned fstring, pinned so that a
+/// literal site may cache its address for good (interpreter op cell, LLVM
+/// per-site global; the fstring table keeps it alive, so the site slots
+/// are not GC roots). Called once per site on first evaluation.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_fstr_site(th: *mut crate::ThreadHead, ptr: *const u8, len: usize, flags: u64) -> Value {
+    let v = crate::jd_rt_str_new(th, ptr, len, flags | 2);
+    jdruby_gc::pin_permanent(v);
+    v
+}
+
+/// Bit of `Inst::Regexp` opts set by lowering for a regexp literal whose
+/// source is a constant (no interpolation): its Regexp is built once and
+/// reused (cg23). Every tier masks it off before `jd_rt_regexp_new`.
+pub const RE_STATIC: u64 = 1 << 30;
+
+/// (hash of source bytes + site, encoding, options | site << 32) -> [(source bytes, Regexp)]
+type ReLits = HashMap<(u64, u64, u64), Vec<(Box<[u8]>, Value)>>;
+static RE_LITS: Mutex<Option<ReLits>> = Mutex::new(None);
+
+/// GC roots: the cached literal Regexps live for the whole process.
+unsafe fn re_lit_roots(v: &mut jdruby_gc::Visitor) {
+    if let Some(m) = RE_LITS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for l in m.values() {
+            for &(_, x) in l {
+                v.visit_value(x);
+            }
+        }
+    }
+}
+
+/// Build constant regexp literals once per site (default ON since cg25;
+/// `JDRUBY_RE_CACHE=0`: a new Regexp at every evaluation, the old behaviour).
+pub fn re_cache() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_RE_CACHE").as_deref() != Ok("0"))
+}
+
+/// A regexp literal (`opts` with `RE_STATIC`): the frozen Regexp built on
+/// its first evaluation, pinned for the life of the process. `opts` bits
+/// 32..63 are the literal's site (byte offset in its file, `Inst::Regexp`
+/// `site`): the key is (site, source bytes, encoding, options), so one site
+/// gives the same object in every tier and two sites give distinct objects
+/// (`/a/.equal?(/a/)` is false, as in CRuby; only two identical literals at
+/// the same byte offset of two files share one). Callers keep the result in
+/// a per-site slot (interpreter `Op::ReLit`, compiled code `@..fs` slots), so
+/// this lookup runs once per site and tier. Without `RE_STATIC`,
+/// `Regexp.new` as before.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_regexp_lit(th: *mut crate::ThreadHead, src: Value, opts: u64) -> Value {
+    let site = opts >> 32;
+    let opts = opts & 0xffff_ffff;
+    let o = opts & !RE_STATIC;
+    if opts & RE_STATIC == 0 || !re_cache() || !crate::obj::is_string(src) {
+        let v = crate::entry::jd_rt_regexp_new(th, src, o);
+        // every regexp literal is frozen (CRuby 3+), interpolated ones too
+        if v != Value::UNDEF && !v.is_nil() {
+            crate::obj::freeze(v);
+        }
+        return v;
+    }
+    let b: &[u8] = crate::obj::str_bytes(src);
+    let h = {
+        use std::hash::{Hash, Hasher};
+        let mut s = std::collections::hash_map::DefaultHasher::new();
+        b.hash(&mut s);
+        site.hash(&mut s);
+        s.finish()
+    };
+    let key = (h, crate::obj::str_enc(src), o | (site << 32));
+    if let Some(l) = RE_LITS.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+        if let Some((_, v)) = l.iter().find(|(k, _)| &k[..] == b) {
+            return *v;
+        }
+    }
+    let bytes: Box<[u8]> = b.into();
+    let v = crate::entry::jd_rt_regexp_new(th, src, o);
+    if v != Value::UNDEF && !v.is_nil() {
+        crate::obj::freeze(v);
+        jdruby_gc::pin_permanent(v);
+        static ROOT: std::sync::Once = std::sync::Once::new();
+        ROOT.call_once(|| jdruby_gc::add_root_provider(re_lit_roots));
+        RE_LITS.lock().unwrap().get_or_insert_with(HashMap::new).entry(key).or_default().push((bytes, v));
+    }
+    v
+}
+
 /// Names of the core iterators whose builtins never take their block's
 /// binding: the same list as jdruby-opt `envdemote::NO_SPILL` (the runtime
 /// does not depend on the optimiser; crates/jdruby tests/cli.rs
@@ -181,7 +269,7 @@ pub fn method_changed(name: Value) {
     resolution_changed(name)
 }
 
-fn resolution_changed(name: Value) {
+pub fn resolution_changed(name: Value) {
     if !ANY.load(Relaxed) {
         return;
     }
@@ -234,6 +322,9 @@ pub fn op_bit(c: Value, name: Value) -> u32 {
             "[]" | "[]=" => REDEF_HASH_INDEX,
             _ => 0,
         }
+    } else if c == cc.string && name == sym::EQ {
+        // entry.rs jd_rt_op_eq String fast path (cg27)
+        REDEF_STRING
     } else if c == cc.basic_object && name == sym::NOT {
         REDEF_NOT
     } else {

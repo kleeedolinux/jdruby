@@ -138,6 +138,49 @@ Useful switches:
 | `JDRUBY_GC_STATS=1` | print collector statistics and pause percentiles at exit |
 | `JDRUBY_MEM_STATS=1` | print a memory breakdown at exit |
 | `JDRUBY_GC_STRESS=1`, `JDRUBY_GC_VERIFY=1`, `JDRUBY_GC_CHECK=1` | collector stress and self-checking modes |
+| `JDRUBY_RELEASE_HIR=0` | keep the compiler IR of run-once bodies (default: released, rebuilt from source if entered again) |
+| `JDRUBY_PRECOMP=0` / `=path` | do not use / use this precompiled library (see below) |
+
+## Building a standalone executable
+
+`jdruby build` turns a script into one self-contained executable, like a
+Rust binary: the app, every file it requires with a literal name, jdruby's
+`lib/`, the stdlib files and C extensions it uses and the gems you name are
+embedded (read-only, under `/jdruby-embedded/...`), linked with the
+runtime, the interpreter and the baseline JIT. It needs no Ruby, no
+`JDRUBY_LIB` and no libLLVM at run time (`ldd`: libc, libm, libgcc only).
+
+```sh
+jdruby build app.rb -o app                 # fast build: the main script is LLVM-compiled
+jdruby build --release app.rb -o app       # -O3, and every required .rb file compiled too
+jdruby build app.rb --with lib/ --strip    # embed a directory, strip symbols
+GEM_HOME=... jdruby build app.rb --gem rack --gem msgpack
+jdruby build app.rb --gemfile Gemfile      # every gem of Gemfile.lock
+jdruby build --help
+```
+
+* Files loaded by computed names need `--with DIR`; embedded directories
+  can be listed (`Dir.glob`, `Dir.children`, `Dir.each_child`,
+  `Dir.entries`, `File.directory?`).
+* Gems are taken from `GEM_HOME`/`GEM_PATH` (with their runtime
+  dependencies, or the exact versions of `Gemfile.lock`); C extensions built
+  by jdruby are embedded and written once to `$XDG_CACHE_HOME/jdruby-ext/`
+  on first `require`. RubyGems itself is not booted (`Gem::Specification`
+  queries do not work).
+* `$0` is the embedded main script, so `if __FILE__ == $0` holds; `ARGV`,
+  exit codes, signals and `at_exit` behave as with `jdruby app.rb`.
+* `--release` reports its coverage (`N of M required files compiled ahead
+  of time (F of G functions)`); a file that does not compile runs in the
+  interpreter + baseline tier. Compiled objects are cached in
+  `~/.cache/jdruby-build/` (`JDRUBY_BUILD_CACHE=0`: off), so rebuilding an
+  app after a change recompiles only the changed files.
+
+`jdruby build-lib` compiles all of `lib/` and the stdlib once into
+`jdruby-precomp.so` next to the `jdruby` binary (about 3 minutes cold, 1482
+files); `jdruby` then runs required library files from it instead of
+lowering and interpreting them (a changed source file or another jdruby
+build falls back to the source; `--interp`, TracePoint and Coverage never
+use it).
 
 ## Roadmap
 

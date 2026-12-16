@@ -44,6 +44,10 @@ pub struct Tlab {
     /// but no end bits yet.
     pub recorded: usize,
     pub ov_recorded: usize,
+    /// Bytes of holes left without the heap lock (`heap::alloc_slow` local
+    /// hole switch), added to `Stats::allocated_bytes` at the next locked
+    /// slow path / retire.
+    pub acc_bytes: usize,
 }
 
 #[repr(C)]
@@ -55,6 +59,10 @@ pub struct ThreadRec {
     pub regs: [u64; NREGS],
     pub state: AtomicU8,
     pub remset: Vec<*mut Header>,
+    /// Bumped by every `enter_blocking`: a thread still BLOCKING with the
+    /// number seen at an earlier scan did not run Ruby code in between, so
+    /// its stack above `sp` is unchanged (collect.rs `young_scan_skip`).
+    pub block_seq: AtomicU64,
 }
 
 pub struct Threads {
@@ -120,6 +128,7 @@ pub unsafe fn park(rec: *mut ThreadRec) {
 pub unsafe fn enter_blocking(rec: *mut ThreadRec) {
     (*rec).sp = capture(&mut (*rec).regs);
     let g = lock(&THREADS);
+    (*rec).block_seq.fetch_add(1, Ordering::Relaxed);
     set_state(&g, rec, BLOCKING);
     CV.notify_all();
 }
@@ -136,6 +145,111 @@ unsafe fn interrupt_word(th: *mut ThreadHead) -> &'static AtomicU64 {
     AtomicU64::from_ptr(&mut (*th).interrupt)
 }
 
+// ---- Watchdog (`JDRUBY_GC_WATCHDOG_MS`) ----------------------------------
+//
+// With the variable set (milliseconds, > 0): a stop-the-world request that
+// is not answered by every mutator, or a pause (any collection phase) that
+// does not end, within that time prints the state of every mutator and of
+// the collector to stderr and aborts, so a hang becomes a diagnosable
+// failure. The pause is watched by a helper thread (started with the first
+// pause) because a livelocked collector never returns to check itself.
+
+/// Watchdog limit in ns (0 = off).
+pub fn watchdog_ns() -> u64 {
+    static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| {
+        std::env::var("JDRUBY_GC_WATCHDOG_MS").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).saturating_mul(1_000_000)
+    })
+}
+
+fn mono_ns() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+}
+
+/// Start of the running pause (`mono_ns`; 0 = no pause).
+pub static WD_PAUSE_T0: AtomicU64 = AtomicU64::new(0);
+/// Kind of the running pause (collect.rs `P_*`) and the phase it is in
+/// (`PH_*`, set by `timed`; u8::MAX = outside a timed phase).
+pub static WD_KIND: AtomicU8 = AtomicU8::new(0);
+pub static WD_PHASE: AtomicU8 = AtomicU8::new(u8::MAX);
+/// Pauses ended so far (progress counter).
+pub static WD_PAUSES: AtomicU64 = AtomicU64::new(0);
+
+fn state_name(s: u8) -> &'static str {
+    match s {
+        RUNNING => "RUNNING",
+        PARKED => "PARKED",
+        BLOCKING => "BLOCKING",
+        _ => "?",
+    }
+}
+
+/// Print one line per registered thread (caller holds the THREADS lock).
+pub unsafe fn dump_threads(g: &Threads, me: *mut ThreadRec) {
+    for (i, &r) in g.list.iter().enumerate() {
+        let th = (*r).th;
+        let intr = if th.is_null() { 0 } else { interrupt_word(th).load(Ordering::Relaxed) };
+        eprintln!(
+            "JDGC watchdog:   mutator #{i} rec={r:p}{} state={} sp={:#x} stack_base={:#x} interrupt={intr:#x} remset={}",
+            if r == me { " (collector)" } else { "" },
+            state_name((*r).state.load(Ordering::Relaxed)),
+            (*r).sp,
+            (*r).stack_base,
+            (*r).remset.len()
+        );
+    }
+}
+
+fn wd_header(what: &str, age_ns: u64) {
+    let ph = WD_PHASE.load(Ordering::Relaxed);
+    eprintln!(
+        "JDGC watchdog: {what} for {} ms (limit {} ms); pause kind={} phase={} requested={} pauses_done={} thread={:?}",
+        age_ns / 1_000_000,
+        watchdog_ns() / 1_000_000,
+        WD_KIND.load(Ordering::Relaxed),
+        if ph == u8::MAX { "-".to_string() } else { ph.to_string() },
+        REQUESTED.load(Ordering::Relaxed),
+        WD_PAUSES.load(Ordering::Relaxed),
+        std::thread::current().name().unwrap_or("?")
+    );
+}
+
+/// Pause start/end hooks (collect.rs `pause_begin`/`pause_end`).
+pub fn wd_pause_begin(kind: u8) {
+    let lim = watchdog_ns();
+    if lim == 0 {
+        return;
+    }
+    WD_KIND.store(kind, Ordering::Relaxed);
+    WD_PHASE.store(u8::MAX, Ordering::Relaxed);
+    WD_PAUSE_T0.store(mono_ns(), Ordering::Release);
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _ = std::thread::Builder::new().name("jdgc-watchdog".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_nanos((lim / 4).max(1_000_000)));
+            let t0 = WD_PAUSE_T0.load(Ordering::Acquire);
+            // 1.5x: an unanswered stop request is reported by `stop_world`
+            // itself (with the full thread list) first
+            if t0 != 0 && mono_ns().saturating_sub(t0) > lim + lim / 2 {
+                wd_header("collection pause made no progress", mono_ns() - t0);
+                match THREADS.try_lock() {
+                    Ok(g) => unsafe { dump_threads(&g, core::ptr::null_mut()) },
+                    // the collector holds it for the whole pause (expected)
+                    Err(_) => eprintln!("JDGC watchdog:   THREADS lock held by the collector (thread list not readable)"),
+                }
+                std::process::abort();
+            }
+        });
+    });
+}
+pub fn wd_pause_end() {
+    if watchdog_ns() != 0 {
+        WD_PAUSE_T0.store(0, Ordering::Release);
+        WD_PAUSES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Called with the heap lock held. Returns with every other thread stopped.
 pub unsafe fn stop_world(me: *mut ThreadRec) -> MutexGuard<'static, Threads> {
     let mut g = lock(&THREADS);
@@ -145,12 +259,24 @@ pub unsafe fn stop_world(me: *mut ThreadRec) -> MutexGuard<'static, Threads> {
             interrupt_word((*r).th).fetch_or(INTERRUPT_GC, Ordering::SeqCst);
         }
     }
+    let lim = watchdog_ns();
+    let t0 = mono_ns();
     loop {
         let all = g.list.iter().all(|&r| r == me || (*r).state.load(Ordering::Acquire) != RUNNING);
         if all {
             return g;
         }
-        g = CV.wait(g).unwrap_or_else(|e| e.into_inner());
+        if lim == 0 {
+            g = CV.wait(g).unwrap_or_else(|e| e.into_inner());
+        } else {
+            g = CV.wait_timeout(g, std::time::Duration::from_nanos((lim / 4).max(1_000_000))).unwrap_or_else(|e| e.into_inner()).0;
+            let age = mono_ns() - t0;
+            if age > lim && !g.list.iter().all(|&r| r == me || (*r).state.load(Ordering::Acquire) != RUNNING) {
+                wd_header("stop-the-world request not answered", age);
+                dump_threads(&g, me);
+                std::process::abort();
+            }
+        }
     }
 }
 
@@ -180,6 +306,7 @@ pub unsafe fn register(th: *mut ThreadHead, stack_base: usize) {
         regs: [0; NREGS],
         state: AtomicU8::new(RUNNING),
         remset: Vec::new(),
+        block_seq: AtomicU64::new(0),
     }));
     let mut g = lock(&THREADS);
     while REQUESTED.load(Ordering::Acquire) {

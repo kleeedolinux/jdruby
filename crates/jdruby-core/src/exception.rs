@@ -108,7 +108,7 @@ fn e_set_backtrace(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Err(th.type_error("backtrace must be an Array of String or an Array of Thread::Backtrace::Location"));
     }
     let locs = is_array(v) && !ary_ref(v).is_empty() && ary_ref(v).iter().all(|&x| is_loc(x));
-    let bt = if is_string(v) { ary_new(vec![v]) } else if locs { ary_collect(ary_ref(v).to_vec().into_iter().map(|l| ivar_get(l, intern("@to_s")))) } else { v };
+    let bt = if is_string(v) { ary_new(vec![v]) } else if locs { ary_collect(ary_ref(v).to_vec().into_iter().map(|l| crate::kernel::location_line(l).map_or(Value::NIL, |t| str_from(&t)))) } else { v };
     ivar_set_raw(s, sym::IV_BT, bt);
     ivar_set_raw(s, intern("__bt_locs"), if locs { v } else { Value::FALSE });
     Ok(bt)

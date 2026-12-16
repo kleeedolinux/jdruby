@@ -26,6 +26,25 @@ pub fn module_dup(_th: &mut Thread, v: Value) -> R {
     nd.prepends = d.prepends.clone();
     nd.cvars = d.cvars.clone();
     nd.alloc = d.alloc;
+    // rb_mod_init_copy: the singleton class (singleton methods, extended modules) is copied
+    if hdr(v).flags & FL_SINGLETON != 0 {
+        let sv = hdr(v).class;
+        if let Some(sn) = jdruby_runtime::class::singleton_class_of(n) {
+            let (sd, snd) = (cdata(sv), cdata(sn));
+            for (k, me) in sd.mtable.clone() {
+                let m = me_dup(me);
+                rme(m).owner = sn;
+                wb(m, sn);
+                snd.mtable.insert(k, m);
+            }
+            snd.includes = sd.includes.clone();
+            snd.prepends = sd.prepends.clone();
+            for x in snd.includes.iter().chain(snd.prepends.iter()) {
+                wb(sn, *x);
+            }
+            vm().hier_serial += 1;
+        }
+    }
     remember_obj(n);
     ivar_copy(n, v);
     vm().method_serial += 1;
@@ -444,6 +463,9 @@ fn set_visi(th: &mut Thread, s: Value, a: &[Value], v: Visi) -> R {
     Ok(if a.len() == 1 { a[0] } else { ary_new(a.to_vec()) })
 }
 fn m_module_function(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    if is_class(s) {
+        return Err(th.type_error("module_function must be called for modules"));
+    }
     if a.is_empty() {
         let c = cref_of(caller_frame(th));
         if rcref(c).klass == s {
@@ -455,12 +477,24 @@ fn m_module_function(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let sc = singleton_class(th, s)?;
     for &n in a {
         let n = expect_sym(th, n)?;
-        let me = match find_method(s, n) {
+        // rb_mod_modfunc: a module also finds Object's (Kernel's) methods
+        let own = find_method(s, n);
+        let me = match own.or_else(|| find_method(vm().c.object, n)) {
             Some(m) => m,
             None => return Err(raise_name_error(th, format!("undefined method '{}' for module '{}'", sym_str(n), class_name(s)), n, s)),
         };
+        if own.is_none() {
+            // found in Object: the module gets its own private copy (rb_export_method)
+            let mp = me_dup(me);
+            rme(mp).visi = Visi::Private;
+            rme(mp).owner = s;
+            add_method(s, n, mp);
+        }
         let m2 = me_dup(me);
         rme(m2).visi = Visi::Public;
+        // the copy belongs to the singleton class (as entry.rs define_compiled does):
+        // rspec-mocks only stashes/restores methods owned by the singleton class
+        rme(m2).owner = sc;
         add_method(sc, n, m2);
         set_visibility(th, s, n, Visi::Private)?;
     }
@@ -607,7 +641,8 @@ fn m_const_defined(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         let sym = intern(p);
         // a registered autoload counts as defined unless it is running now or its feature
         // is already provided / being required without defining the constant (CRuby)
-        let pending = |k: Value| cdata(k).autoload.get(&sym.0).is_some_and(|path| !autoload_in_progress(k, sym) && !resolve_feature(path).is_some_and(|f| feature_provided(&f)));
+        // (other threads see an autoload running in one thread as still defined)
+        let pending = |k: Value| cdata(k).autoload.get(&sym.0).is_some_and(|path| autoload_in_progress_elsewhere(k, sym) || !autoload_in_progress(k, sym) && !resolve_feature(path).is_some_and(|f| feature_provided(&f)));
         let v = if inherit {
             const_lookup(cur, sym).or_else(|| {
                 let mut chain: Vec<Value> = ancestors(cur).to_vec();
@@ -635,10 +670,14 @@ fn m_constants(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
             break;
         }
         for &k in cdata(m).const_order.iter() {
-            if cdata(m).consts.contains_key(&k) && !cdata(m).private_consts.contains(&k) && !out.contains(&Value(k)) {
+            if (cdata(m).consts.contains_key(&k) || cdata(m).autoload.contains_key(&k)) && !cdata(m).private_consts.contains(&k) && !out.contains(&Value(k)) {
                 out.push(Value(k));
             }
         }
+        // registered autoloads count as constants (also while one is running)
+        let mut al: Vec<u64> = cdata(m).autoload.keys().copied().filter(|k| !cdata(m).private_consts.contains(k) && !out.contains(&Value(*k))).collect();
+        al.sort_unstable();
+        out.extend(al.into_iter().map(Value));
     }
     Ok(ary_new(out))
 }
@@ -765,7 +804,10 @@ fn m_class_eval(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     if b.is_nil() {
         if !a.is_empty() {
             check_args(th, a, 1, 3)?;
-            return crate::kernel::eval_string(th, a[0], s, Some(s), Value::NIL, argo(a, 1), argo(a, 2));
+            let bnd = crate::kernel::caller_binding_as(th, s)?;
+            let _g = root_scope();
+            root(bnd);
+            return crate::kernel::eval_string(th, a[0], s, Some(s), bnd, argo(a, 1), argo(a, 2));
         }
         return Err(raise_argc(th, 0, 1, 3));
     }
@@ -815,6 +857,8 @@ pub(crate) fn m_autoload(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R
     }
     check_frozen(th, s)?;
     cdata(s).autoload.insert(n.0, p);
+    // a constant cached further up the lookup chain must not be served any more
+    vm().const_serial += 1;
     jdruby_runtime::entry::const_site_record(th, s, n);
     const_added_hook(th, s, n)?;
     Ok(Value::NIL)
@@ -830,6 +874,10 @@ pub fn m_autoload_p(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let chain = if inherit { ary(call_str(th, s, "ancestors", &[])?).clone() } else { vec![s] };
     for c in chain {
         if let Some(p) = cdata(c).autoload.get(&n.0) {
+            // other threads still see the path of an autoload running in one thread
+            if autoload_in_progress_elsewhere(c, n) {
+                return Ok(str_from(p.clone()));
+            }
             // nil once the constant exists or the feature is provided / being required
             if const_get_own(c, n).is_some() || resolve_feature(p).is_some_and(|f| feature_provided(&f)) {
                 return Ok(Value::NIL);

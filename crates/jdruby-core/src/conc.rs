@@ -55,7 +55,41 @@ fn thread_body(th: &mut Thread, data: Value, _arg: Value) -> R {
     let d = ary_ref(data).to_vec();
     let (t, b, args) = (d[0], d[1], ary_ref(d[2]).to_vec());
     let _ = trace_fire(th, trace_ev::THREAD_BEGIN, std::ptr::null_mut(), Value::NIL);
-    let r = call_proc(th, b, &args, Value::NIL);
+    let mut r = call_proc(th, b, &args, Value::NIL);
+    // release the mutexes this thread still holds, waking scheduler waiters
+    let h = iv(t, "__held");
+    if is_array(h) && !ary_ref(h).is_empty() {
+        let p = th.head.pending;
+        for m in ary_ref(h).to_vec() {
+            if iv(m, "__owner") == t {
+                set(m, "__owner", Value::NIL);
+                let w = iv(m, "__fwait");
+                if is_array(w) && !ary_ref(w).is_empty() {
+                    let e = ary_ref(w)[0];
+                    let (f, sch) = (ary_ref(e)[0], ary_ref(e)[1]);
+                    let _ = call_str(th, sch, "unblock", &[m, f]);
+                }
+            }
+        }
+        ary(h).clear();
+        th.head.pending = p;
+    }
+    // fibers joining this thread through their scheduler get scheduler.unblock
+    let w = iv(t, "__fjoin");
+    if is_array(w) && !ary_ref(w).is_empty() {
+        let p = th.head.pending;
+        for e in ary_ref(w).to_vec() {
+            let (f, sch, jt) = (ary_ref(e)[0], ary_ref(e)[1], ary_ref(e)[2]);
+            let _ = call_str(th, sch, "unblock", &[jt, f]);
+            th.head.pending = p;
+        }
+    }
+    if r.is_ok() && !iv(t, "__scheduler").is_nil() {
+        // a thread's scheduler is closed when the thread finishes (it runs what is left)
+        if let Err(e) = scheduler_close(th, t) {
+            r = Err(e);
+        }
+    }
     if r.is_ok() {
         // TracePoint :thread_end (only on a normal end: hooks must not run with a pending exit)
         let _ = trace_fire(th, trace_ev::THREAD_END, std::ptr::null_mut(), Value::NIL);
@@ -82,6 +116,12 @@ fn thread_body(th: &mut Thread, data: Value, _arg: Value) -> R {
                 th.head.pending = Value::NIL;
                 let _ = crate::io::write_err(th, msg.as_bytes());
                 th.head.pending = p;
+            }
+            // abort_on_exception (the thread's or Thread.abort_on_exception): the
+            // exception is raised in the main thread too (CRuby rb_threadptr_raise main)
+            let abort = iv(t, "__abort").truthy() || ivar_get(vm().c.thread, intern("__abort_all")).truthy();
+            if abort {
+                sched_interrupt(Value::NIL, p);
             }
         }
     }
@@ -119,18 +159,42 @@ fn t_list(_th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
     }
     Ok(ary_new(live))
 }
+/// There is no preemption: a thread that polls another one's status in a busy loop
+/// (`Thread.list.each {...} while t.alive?`) would starve it forever. Every 256th poll
+/// of another thread's status gives the others a turn, as a CRuby time slice would.
+fn spin_yield(th: &mut Thread, t: Value) -> R<()> {
+    static mut POLLS: u32 = 0;
+    if t != current() {
+        let n = unsafe {
+            POLLS = POLLS.wrapping_add(1);
+            POLLS
+        };
+        if n % 256 == 0 {
+            sched_pass(th)?;
+        }
+    }
+    Ok(())
+}
 fn t_status_v(t: Value) -> Value {
     if t == main_thread_obj() {
-        return str_from("run");
+        return str_from(if t != current() && sched_main_blocked() { "sleep" } else { "run" });
     }
+    // a killed thread still running its ensure blocks is "aborting"
+    // (CRuby THREAD_TO_KILL; AR rolls back a transaction on it)
+    let killed = iv(t, "__killed").truthy();
     if t == current() {
-        return str_from("run");
+        return str_from(if killed { "aborting" } else { "run" });
     }
     let ctx = ctx_of(t);
     if ctx.is_nil() {
         return Value::FALSE;
     }
-    sched_status(ctx)
+    let st = sched_status(ctx);
+    // ...but one that sleeps inside such an ensure block is "sleep" (CRuby)
+    if killed && st.truthy() && str_lossy(st) != "sleep" {
+        return str_from("aborting");
+    }
+    st
 }
 fn t_inspect_str(t: Value) -> String {
     let st = t_status_v(t);
@@ -175,22 +239,7 @@ fn t_kill(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 fn t_raise(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     // like Kernel#raise: `cause:` is taken out, other keywords stay a Hash message
     // (they used to land in the backtrace slot)
-    let (mut a, kw) = kwargs(th, a);
-    let cause = kw_get(th, kw, "cause")?;
-    if let Some(h) = kw {
-        let rest = call(th, h, intern("dup"), &[])?;
-        call(th, rest, intern("delete"), &[intern("cause")])?;
-        if hash_len(rest) > 0 {
-            a.push(rest);
-        }
-    }
-    let e = crate::kernel::make_exception(th, &a)?;
-    let e = if a.is_empty() && !is_exception(e) { exc_new(vm().c.runtime_error, "unhandled exception") } else { e };
-    if let Some(c) = cause {
-        if is_exception(e) {
-            ivar_set_raw(e, sym::IV_CAUSE, c);
-        }
-    }
+    let e = raise_args_exc(th, a)?;
     if s == current() {
         return Err(raise_value(th, e));
     }
@@ -211,6 +260,35 @@ fn t_join(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if ctx.is_nil() {
         return Ok(s);
     }
+    let sch = current_scheduler();
+    if !sch.is_nil() && sched_alive(ctx) {
+        // scheduler.block(thread, timeout); the finishing thread calls
+        // scheduler.unblock(joiner's thread, fiber) (thread_body)
+        let _g = root_scope();
+        let entry = root(ary_new(vec![fiber_current(), sch, current()]));
+        let mut w = iv(s, "__fjoin");
+        if !is_array(w) {
+            w = ary_new(vec![]);
+            set(s, "__fjoin", w);
+        }
+        ary_push(w, entry);
+        let tv = a.first().copied().unwrap_or(Value::NIL);
+        let mut r = Ok(());
+        while sched_alive(ctx) && !dl.is_some_and(|d| Instant::now() >= d) {
+            if let Err(e) = call_str(th, sch, "block", &[s, tv]) {
+                r = Err(e);
+                break;
+            }
+        }
+        let w = iv(s, "__fjoin");
+        if let Some(p) = ary_ref(w).iter().position(|&x| x == entry) {
+            ary(w).remove(p);
+        }
+        r?;
+        if sched_alive(ctx) {
+            return Ok(Value::NIL);
+        }
+    }
     match sched_join(th, ctx, dl)? {
         None => Ok(Value::NIL),
         Some(_) => Ok(s),
@@ -229,7 +307,15 @@ fn t_value(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 /// Kernel#sleep backend: lets other green threads run.
 pub fn sleep_for(th: &mut Thread, d: Option<Duration>) -> R<()> {
     match d {
-        Some(d) => sched_sleep(th, d),
+        // Thread#wakeup/#run ends a timed sleep early too
+        Some(d) if !sched_others_alive() => sched_sleep(th, d),
+        Some(d) => {
+            let t = current();
+            set(t, "__wakeup", Value::FALSE);
+            let end = Instant::now() + d;
+            sched_wait(th, &mut || iv(t, "__wakeup").truthy() || Instant::now() >= end, Some(end))?;
+            Ok(())
+        }
         None => {
             let t = current();
             set(t, "__wakeup", Value::FALSE);
@@ -251,25 +337,92 @@ pub fn sleep_for(th: &mut Thread, d: Option<Duration>) -> R<()> {
     }
 }
 fn mutex_lock(th: &mut Thread, s: Value) -> R {
+    // a loop that only locks and unlocks never blocks: give the others a turn now and
+    // then (a CRuby time slice; Thread#raise reaches it: ruby/spec core/mutex/lock)
+    static mut LOCKS: u32 = 0;
+    let n = unsafe {
+        LOCKS = LOCKS.wrapping_add(1);
+        LOCKS
+    };
+    if n % 1024 == 0 && sched_others_alive() {
+        sched_pass(th)?;
+    }
     let cur = current();
     let o = iv(s, "__owner");
     if o.truthy() {
+        let sch = current_scheduler();
         if o == cur {
-            return Err(th.raise(vm().c.thread_error, "deadlock; recursive locking"));
+            if iv(s, "__ofib") == coro_current() {
+                return Err(th.raise(vm().c.thread_error, "deadlock; recursive locking"));
+            }
+            if sch.is_nil() {
+                return Err(th.raise(vm().c.thread_error, "deadlock; lock already owned by another fiber belonging to the same thread"));
+            }
         }
-        sched_wait(th, &mut || !iv(s, "__owner").truthy(), None)?;
+        if !sch.is_nil() {
+            // scheduler.block(mutex, nil) until Mutex#unlock calls scheduler.unblock
+            let _g = root_scope();
+            let entry = root(ary_new(vec![fiber_current(), sch]));
+            let mut w = iv(s, "__fwait");
+            if !is_array(w) {
+                w = ary_new(vec![]);
+                set(s, "__fwait", w);
+            }
+            ary_push(w, entry);
+            let mut r = Ok(());
+            while iv(s, "__owner").truthy() {
+                if let Err(e) = call_str(th, sch, "block", &[s, Value::NIL]) {
+                    r = Err(e);
+                    break;
+                }
+            }
+            let w = iv(s, "__fwait");
+            if let Some(p) = ary_ref(w).iter().position(|&x| x == entry) {
+                ary(w).remove(p);
+            }
+            r?;
+        } else {
+            sched_wait(th, &mut || !iv(s, "__owner").truthy(), None)?;
+        }
     }
     set(s, "__owner", cur);
+    set(s, "__ofib", coro_current());
+    // a thread that dies holding mutexes releases them (CRuby rb_threadptr_unlock_all_locking_mutexes)
+    if cur != main_thread_obj() {
+        let mut h = iv(cur, "__held");
+        if !is_array(h) {
+            h = ary_new(vec![]);
+            set(cur, "__held", h);
+        }
+        ary_push(h, s);
+    }
     Ok(s)
 }
+/// The running fiber holds Mutex `s` (CRuby 3.0+: Mutex ownership is per Fiber; `__ofib`
+/// is the owning coroutine, nil for a thread's root). compat4
+fn mutex_mine(s: Value) -> bool {
+    iv(s, "__owner") == current() && iv(s, "__ofib") == coro_current()
+}
 fn mutex_unlock(th: &mut Thread, s: Value) -> R {
-    if iv(s, "__owner") != current() {
+    if !mutex_mine(s) {
         if iv(s, "__owner").truthy() {
             return Err(th.raise(vm().c.thread_error, "Attempt to unlock a mutex which is locked by another thread/fiber"));
         }
         return Err(th.raise(vm().c.thread_error, "Attempt to unlock a mutex which is not locked"));
     }
     set(s, "__owner", Value::NIL);
+    let h = iv(current(), "__held");
+    if is_array(h) {
+        if let Some(p) = ary_ref(h).iter().rposition(|&x| x == s) {
+            ary(h).remove(p);
+        }
+    }
+    let w = iv(s, "__fwait");
+    if is_array(w) && !ary_ref(w).is_empty() {
+        let e = ary_ref(w)[0];
+        let (f, sch) = (ary_ref(e)[0], ary_ref(e)[1]);
+        call_str(th, sch, "unblock", &[s, f])?;
+    }
     Ok(s)
 }
 fn q_items(s: Value) -> Value {
@@ -294,7 +447,10 @@ fn q_push(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
         let tmo = kw_get(th, kw, "timeout")?;
         let dl = deadline_of(th, tmo)?;
-        let ok = sched_wait(th, &mut || iv(s, "__closed").truthy() || (ary_ref(q_items(s)).len() as i64) < iv(s, "__max").as_fixnum(), dl)?;
+        q_waiting(s, 1);
+        let r = sched_wait(th, &mut || iv(s, "__closed").truthy() || (ary_ref(q_items(s)).len() as i64) < iv(s, "__max").as_fixnum(), dl);
+        q_waiting(s, -1);
+        let ok = r?;
         if !ok {
             return Ok(Value::NIL);
         }
@@ -303,7 +459,21 @@ fn q_push(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
     }
     ary_push(q_items(s), a[0]);
+    // wake a fiber waiting through its scheduler
+    let w = iv(s, "__fwait");
+    if is_array(w) && !ary_ref(w).is_empty() {
+        let e = ary(w).remove(0);
+        let (f, sch) = (ary_ref(e)[0], ary_ref(e)[1]);
+        call_str(th, sch, "unblock", &[s, f])?;
+    }
     Ok(s)
+}
+/// Queue#num_waiting bookkeeping: threads blocked in pop (or push of a full SizedQueue).
+fn q_waiting(s: Value, d: i64) -> i64 {
+    let n = iv(s, "__nw");
+    let n = if n.is_fixnum() { n.as_fixnum() } else { 0 } + d;
+    set(s, "__nw", fix(n.max(0)));
+    n
 }
 fn q_pop(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
@@ -317,7 +487,43 @@ fn q_pop(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
         let t = kw_get(th, kw, "timeout")?;
         let dl = deadline_of(th, t)?;
-        let ok = sched_wait(th, &mut || !ary_ref(q_items(s)).is_empty() || iv(s, "__closed").truthy(), dl)?;
+        let sch = current_scheduler();
+        if !sch.is_nil() {
+            // a non-blocking fiber waits through scheduler.block(queue, timeout); a push
+            // calls scheduler.unblock(queue, fiber) (CRuby rb_fiber_scheduler_block)
+            let _g = root_scope();
+            let entry = root(ary_new(vec![fiber_current(), sch]));
+            let mut w = iv(s, "__fwait");
+            if !is_array(w) {
+                w = ary_new(vec![]);
+                set(s, "__fwait", w);
+            }
+            ary_push(w, entry);
+            q_waiting(s, 1);
+            let tv = t.unwrap_or(Value::NIL);
+            let mut r = Ok(());
+            while ary_ref(q_items(s)).is_empty() && !iv(s, "__closed").truthy() && !dl.is_some_and(|d| Instant::now() >= d) {
+                if let Err(e) = call_str(th, sch, "block", &[s, tv]) {
+                    r = Err(e);
+                    break;
+                }
+            }
+            q_waiting(s, -1);
+            let w = iv(s, "__fwait");
+            if let Some(p) = ary_ref(w).iter().position(|&x| x == entry) {
+                ary(w).remove(p);
+            }
+            r?;
+            if ary_ref(q_items(s)).is_empty() {
+                return Ok(Value::NIL);
+            }
+            let items = q_items(s);
+            return Ok(ary(items).remove(0));
+        }
+        q_waiting(s, 1);
+        let r = sched_wait(th, &mut || !ary_ref(q_items(s)).is_empty() || iv(s, "__closed").truthy(), dl);
+        q_waiting(s, -1);
+        let ok = r?;
         if !ok || ary_ref(q_items(s)).is_empty() {
             return Ok(Value::NIL);
         }
@@ -338,7 +544,10 @@ fn cv_wait(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
     ary_push(w, token);
     call_str(th, m, "unlock", &[])?;
-    let r = sched_wait(th, &mut || ary_ref(token)[0].truthy(), dl);
+    // Thread#wakeup/#run is a (spurious) wakeup of the waiter, as in CRuby
+    let me = current();
+    set(me, "__wakeup", Value::FALSE);
+    let r = sched_wait(th, &mut || ary_ref(token)[0].truthy() || iv(me, "__wakeup").truthy(), dl);
     let w = iv(s, "__waiters");
     if let Some(p) = ary_ref(w).iter().position(|&x| x == token) {
         ary(w).remove(p);
@@ -372,15 +581,211 @@ fn pack(a: &[Value]) -> Value {
 fn fiber_body(th: &mut Thread, data: Value, arg: Value) -> R {
     // first resume: the transfer value is the args array
     let args = if is_array(arg) { ary_ref(arg).to_vec() } else { vec![arg] };
-    call_proc(th, data, &args, Value::NIL)
+    // Fiber#kill before the first resume: the block never runs
+    if iv(coro_current(), "__fkill").truthy() {
+        return Ok(Value::NIL);
+    }
+    let r = call_proc(th, data, &args, Value::NIL);
+    if r.is_err() && is_kill_token(th.pending()) && iv(coro_current(), "__fkill").truthy() {
+        // Fiber#kill (not Thread#kill: that one ends the whole thread): ensure blocks
+        // ran; the fiber ends with nil
+        th.clear_pending();
+        return Ok(Value::NIL);
+    }
+    r
+}
+/// Fiber#transfer request left by a fiber that switched away (target, value): the
+/// code that resumed it (Fiber#resume or a root-level transfer) runs the target next.
+static mut TRANSFER_REQ: Option<(Value, Value)> = None;
+fn fiber_error_cls() -> Value {
+    const_get_own(vm().c.object, intern("FiberError")).unwrap()
+}
+/// Fiber#transfer(*args): switch to `f` without a resume/yield pairing. A transferred
+/// fiber that finishes returns control to whoever started the transfer chain.
+fn f_transfer(th: &mut Thread, f: Value, a: &[Value], _b: Value) -> R {
+    let cur = fiber_current();
+    let is_root = coro_payload(cur).is_none() || cur == root_fiber();
+    let created = coro_state(f) == Some(CoroState::Created);
+    let v = if created { ary_new(a.to_vec()) } else { pack(a) };
+    if f == cur {
+        return Ok(pack(a));
+    }
+    let f_root = coro_payload(f).is_none() || f == root_fiber();
+    if !f_root {
+        match coro_state(f) {
+            Some(CoroState::Done) => return Err(th.raise(fiber_error_cls(), "dead fiber called")),
+            _ if coro_in_chain(f) => return Err(th.raise(fiber_error_cls(), "attempt to transfer to a resuming fiber")),
+            Some(CoroState::Suspended) if !iv(f, "__transferred").truthy() => return Err(th.raise(fiber_error_cls(), "attempt to transfer to a yielding fiber")),
+            _ => {}
+        }
+    }
+    if is_root {
+        if f_root {
+            return Ok(pack(a));
+        }
+        set(f, "__transferred", Value::TRUE);
+        let r = coro_resume(th, f, v)?;
+        return transfer_loop(th, r);
+    }
+    // from inside a fiber: hand the request to our resumer and wait to be transferred back
+    set(cur, "__transferred", Value::TRUE);
+    unsafe { TRANSFER_REQ = Some((f, v)) };
+    let r = coro_yield(th, Value::NIL)?;
+    Ok(r)
+}
+/// After a resume returned: run pending transfer requests until one goes to a root fiber
+/// or a transferred fiber finishes; returns the final value.
+fn transfer_loop(th: &mut Thread, mut r: Value) -> R {
+    let _g = root_scope();
+    while let Some((f, v)) = unsafe { TRANSFER_REQ.take() } {
+        if coro_payload(f).is_none() || f == root_fiber() {
+            return Ok(v);
+        }
+        root(v);
+        set(f, "__transferred", Value::TRUE);
+        r = coro_resume(th, f, v)?;
+    }
+    Ok(r)
+}
+/// Fiber#kill (3.3): unwinds the fiber (its ensure blocks run) and terminates it.
+fn f_kill(th: &mut Thread, f: Value, _a: &[Value], _b: Value) -> R {
+    let Some(st) = coro_state(f) else {
+        // a root fiber: killing it kills its thread
+        let t = current();
+        return call_str(th, t, "kill", &[]).map(|_| f);
+    };
+    match st {
+        CoroState::Done => Ok(f),
+        CoroState::Running if f == coro_current() => {
+            set(f, "__fkill", Value::TRUE);
+            th.head.pending = kill_token();
+            Err(Exc)
+        }
+        CoroState::Running => Err(th.raise(const_get_own(vm().c.object, intern("FiberError")).unwrap(), "attempt to kill a resumed fiber")),
+        _ => {
+            if coro_in_chain(f) {
+                return Err(th.raise(const_get_own(vm().c.object, intern("FiberError")).unwrap(), "attempt to kill a resuming fiber"));
+            }
+            set(f, "__fkill", Value::TRUE);
+            coro_resume(th, f, Value::NIL)?;
+            Ok(f)
+        }
+    }
 }
 fn f_new(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
-    let (_a, _kw) = kwargs(th, a);
+    let (_a, kw) = kwargs(th, a);
     if b.is_nil() {
         return Err(th.arg_error("tried to create Proc object without a block"));
     }
+    let given = match kw {
+        Some(h) => hash_get(th, h, intern("storage"))?,
+        None => None,
+    };
+    // Fiber.new(blocking: false) is the default: the fiber uses the thread's scheduler
+    let blocking = match kw {
+        Some(h) => hash_get(th, h, intern("blocking"))?.is_some_and(|v| v.truthy()),
+        None => false,
+    };
     let f = coro_new(c, fiber_body, b);
+    set(f, "__blocking", bool_v(blocking));
+    fiber_inherit_storage(th, f, given)?;
+    set(f, "__fthread", current());
+    // Fiber#inspect shows where the block was written ("#<Fiber:0x... file:line (created)>")
+    let loc = call_str(th, b, "source_location", &[])?;
+    if is_array(loc) && ary_ref(loc).len() == 2 {
+        let (fl, ln) = (ary_ref(loc)[0], ary_ref(loc)[1]);
+        set(f, "__floc", str_from(format!("{}:{}", str_lossy(fl), ln.as_fixnum())));
+    }
     Ok(f)
+}
+/// Kernel#raise's argument rules (`cause:` keyword, other keywords a Hash message):
+/// the exception Thread#raise and Fiber#raise deliver.
+fn raise_args_exc(th: &mut Thread, a: &[Value]) -> R {
+    let (mut a, kw) = kwargs(th, a);
+    let cause = kw_get(th, kw, "cause")?;
+    if let Some(h) = kw {
+        let rest = call(th, h, intern("dup"), &[])?;
+        call(th, rest, intern("delete"), &[intern("cause")])?;
+        if hash_len(rest) > 0 {
+            a.push(rest);
+        }
+    }
+    // same checks as Kernel#raise (kernel.rs k_raise / eval.c exc_setup_cause)
+    if cause.is_some() && a.is_empty() {
+        return Err(th.arg_error("only cause is given with no arguments"));
+    }
+    if let Some(c) = cause {
+        if !c.is_nil() && !is_exception(c) {
+            return Err(th.type_error("exception object expected"));
+        }
+    }
+    let e = crate::kernel::make_exception(th, &a)?;
+    let e = if a.is_empty() && !is_exception(e) { exc_new(vm().c.runtime_error, "unhandled exception") } else { e };
+    if let Some(c) = cause {
+        if is_exception(e) {
+            if c.is_nil() || c == e {
+                if !ivar_defined(e, sym::IV_CAUSE) {
+                    ivar_set_raw(e, sym::IV_CAUSE, Value::NIL);
+                }
+            } else {
+                let mut x = c;
+                let mut guard = 0;
+                while is_exception(x) && guard < 100_000 {
+                    guard += 1;
+                    if x == e {
+                        return Err(th.arg_error("circular causes"));
+                    }
+                    x = ivar_get(x, sym::IV_CAUSE);
+                }
+                ivar_set_raw(e, sym::IV_CAUSE, c);
+            }
+        }
+    }
+    Ok(e)
+}
+/// Fiber#raise(...): raises the exception in the fiber where it is suspended in
+/// Fiber.yield (it resumes it), or at once when the fiber is the current one.
+fn f_raise(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    let fe = const_get_own(vm().c.object, intern("FiberError")).unwrap_or(vm().c.runtime_error);
+    let ft = iv(s, "__fthread");
+    if ft.truthy() && ft != current() {
+        return Err(th.raise(fe, "fiber called across threads"));
+    }
+    let cur = s == root_fiber() || s == coro_current();
+    if !cur {
+        match coro_state(s) {
+            Some(CoroState::Created) => return Err(th.raise(fe, "cannot raise exception on unborn fiber")),
+            Some(CoroState::Done) | None => return Err(th.raise(fe, "attempt to resume a terminated fiber")),
+            _ => {}
+        }
+    }
+    let e = raise_args_exc(th, a)?;
+    if cur {
+        return Err(raise_value(th, e));
+    }
+    set(s, "__fraise", e);
+    coro_resume(th, s, Value::NIL)
+}
+/// Fiber.yield: returns the next resume's value, or raises what Fiber#raise sent.
+fn f_yield(th: &mut Thread, a: &[Value]) -> R {
+    let me = coro_current();
+    if !me.is_nil() && iv(me, "__transferred").truthy() {
+        return Err(th.raise(fiber_error_cls(), "attempt to yield on a not resumed fiber"));
+    }
+    let r = coro_yield(th, pack(a))?;
+    let c = coro_current();
+    if !c.is_nil() && iv(c, "__fkill").truthy() {
+        th.head.pending = kill_token();
+        return Err(Exc);
+    }
+    if !c.is_nil() {
+        let e = iv(c, "__fraise");
+        if e.truthy() {
+            set(c, "__fraise", Value::NIL);
+            return Err(raise_value(th, e));
+        }
+    }
+    Ok(r)
 }
 fn root_fiber() -> Value {
     gvar_raw("$%root_fiber")
@@ -405,9 +810,18 @@ pub fn init() {
         }
         let start = match a.first() { Some(&v) if !v.is_nil() => expect_int(th, v)?.max(0) as usize, _ => 1 };
         let n = match a.get(1) { Some(&v) if !v.is_nil() => expect_int(th, v)?.max(0) as usize, _ => usize::MAX };
-        for l in backtrace(th, 1 + start).into_iter().take(n) {
+        // streamed: a block that returns early builds only the lines it saw
+        let mut left = n;
+        let thp: *mut Thread = th;
+        jdruby_runtime::exc::backtrace_each(unsafe { &*thp }, 1 + start, |l| {
+            if left == 0 {
+                return Ok(false);
+            }
+            left -= 1;
+            let th = unsafe { &mut *thp };
             yield1(th, b, crate::kernel::location_new(&l))?;
-        }
+            Ok(left > 0)
+        })?;
         Ok(Value::NIL)
     });
     def_s(tc, "main", 0, |_, _, _, _| Ok(main_thread_obj()));
@@ -422,14 +836,14 @@ pub fn init() {
     def_s(tc, "pending_interrupt?", -1, |_, _, _, _| Ok(Value::FALSE));
     def(tc, "join", -1, t_join);
     def(tc, "value", 0, t_value);
-    def(tc, "alive?", 0, |_, s, _, _| { let st = t_status_v(s); Ok(bool_v(st.truthy())) });
+    def(tc, "alive?", 0, |th, s, _, _| { spin_yield(th, s)?; let st = t_status_v(s); Ok(bool_v(st.truthy())) });
     def(tc, "stop?", 0, |_, s, _, _| { let st = t_status_v(s); Ok(bool_v(!st.truthy() || (is_string(st) && str_lossy(st) == "sleep"))) });
-    def(tc, "status", 0, |_, s, _, _| Ok(t_status_v(s)));
-    def(tc, "[]", 1, |th, s, a, _| { let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(hash_get(th, iv(s, "__locals"), k)?.unwrap_or(Value::NIL)) });
-    def(tc, "[]=", 2, |th, s, a, _| { let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; hash_set(th, iv(s, "__locals"), k, a[1])?; Ok(a[1]) });
-    def(tc, "fetch", -1, |th, s, a, b| { if a.is_empty() || a.len() > 2 { return Err(raise_argc(th, a.len(), 1, 2isize)); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; match hash_get(th, iv(s, "__locals"), k)? { Some(v) => Ok(v), None if b.truthy() => yield1(th, b, k), None if a.len() > 1 => Ok(a[1]), None => { let e = exc_new(vm().c.key_error, &format!("key not found: {}", inspect_str(th, k)?)); Err(raise_value(th, e)) } } });
-    def(tc, "key?", 1, |th, s, a, _| { let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(bool_v(hash_get(th, iv(s, "__locals"), k)?.is_some())) });
-    def(tc, "keys", 0, |th, s, _, _| call_str(th, iv(s, "__locals"), "keys", &[]));
+    def(tc, "status", 0, |th, s, _, _| { spin_yield(th, s)?; Ok(t_status_v(s)) });
+    def(tc, "[]", 1, |th, s, a, _| { let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(hash_get(th, tlocals(s), k)?.unwrap_or(Value::NIL)) });
+    def(tc, "[]=", 2, |th, s, a, _| { let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; hash_set(th, tlocals(s), k, a[1])?; Ok(a[1]) });
+    def(tc, "fetch", -1, |th, s, a, b| { if a.is_empty() || a.len() > 2 { return Err(raise_argc(th, a.len(), 1, 2isize)); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; match hash_get(th, tlocals(s), k)? { Some(v) => Ok(v), None if b.truthy() => yield1(th, b, k), None if a.len() > 1 => Ok(a[1]), None => { let e = exc_new(vm().c.key_error, &format!("key not found: {}", inspect_str(th, k)?)); Err(raise_value(th, e)) } } });
+    def(tc, "key?", 1, |th, s, a, _| { let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(bool_v(hash_get(th, tlocals(s), k)?.is_some())) });
+    def(tc, "keys", 0, |th, s, _, _| call_str(th, tlocals(s), "keys", &[]));
     def(tc, "thread_variable_get", 1, |th, s, a, _| { let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(Value::NIL); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(hash_get(th, h, k)?.unwrap_or(Value::NIL)) });
     def(tc, "thread_variable_set", 2, |th, s, a, _| { let mut h = iv(s, "__tvars"); if !is_hash(h) { h = hash_new(); set(s, "__tvars", h); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; hash_set(th, h, k, a[1])?; Ok(a[1]) });
     def(tc, "thread_variable?", 1, |th, s, a, _| { let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(Value::FALSE); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(bool_v(hash_get(th, h, k)?.is_some())) });
@@ -482,17 +896,21 @@ pub fn init() {
     const_set(c.object, intern("Mutex"), mc);
     def(mc, "lock", 0, |th, s, _, _| mutex_lock(th, s));
     def(mc, "unlock", 0, |th, s, _, _| mutex_unlock(th, s));
-    def(mc, "try_lock", 0, |_, s, _, _| { if iv(s, "__owner").truthy() { return Ok(Value::FALSE); } set(s, "__owner", current()); Ok(Value::TRUE) });
+    def(mc, "try_lock", 0, |_, s, _, _| { if iv(s, "__owner").truthy() { return Ok(Value::FALSE); } set(s, "__owner", current()); set(s, "__ofib", coro_current()); Ok(Value::TRUE) });
     def(mc, "locked?", 0, |_, s, _, _| Ok(bool_v(iv(s, "__owner").truthy())));
-    def(mc, "owned?", 0, |_, s, _, _| Ok(bool_v(iv(s, "__owner") == current())));
+    def(mc, "owned?", 0, |_, s, _, _| Ok(bool_v(mutex_mine(s))));
     def(mc, "synchronize", 0, |th, s, _, b| {
         if b.is_nil() {
             return Err(th.raise(vm().c.thread_error, "must be called with a block"));
         }
         mutex_lock(th, s)?;
         let r = call_proc(th, b, &[], Value::NIL);
-        if iv(s, "__owner") == current() {
-            set(s, "__owner", Value::NIL);
+        if mutex_mine(s) {
+            // keep a pending exception of the block across the unlock (it may call
+            // a scheduler's #unblock)
+            let p = th.head.pending;
+            mutex_unlock(th, s)?;
+            th.head.pending = p;
         }
         r
     });
@@ -602,7 +1020,7 @@ pub fn init() {
     def_private(qc, "initialize", -1, |th, s, a, _| { if let Some(&v) = a.first() { let v = crate::enumerable::to_vec(th, v)?; set(s, "__q", ary_new(v)); } Ok(Value::NIL) });
     for (n, ar, f) in [
         ("push", -1, q_push as RFn),
-        ("<<", 1, q_push),
+        ("<<", -1, q_push),
         ("enq", -1, q_push),
         ("pop", -1, q_pop),
         ("shift", -1, q_pop),
@@ -613,7 +1031,7 @@ pub fn init() {
         ("clear", 0, |_, s, _, _| { ary(q_items(s)).clear(); Ok(s) }),
         ("close", 0, |_, s, _, _| { set(s, "__closed", Value::TRUE); Ok(s) }),
         ("closed?", 0, |_, s, _, _| Ok(bool_v(iv(s, "__closed").truthy()))),
-        ("num_waiting", 0, |_, _, _, _| Ok(Value::fixnum(0))),
+        ("num_waiting", 0, |_, s, _, _| Ok(fix(q_waiting(s, 0)))),
         ("freeze", 0, |th, s, _, _| { let n = class_name(obj_class(s)); Err(th.type_error(format!("cannot freeze #<{}:0x{:016x}>", n, s.0))) }),
     ] {
         def(qc, n, ar, f);
@@ -637,25 +1055,235 @@ pub fn init() {
     gvar_define("$%root_fiber", new_object(fib), None, None);
     undef_method(singleton_class_of(fib).unwrap(), intern("allocate"));
     def_s(fib, "new", -1, f_new);
-    def_s(fib, "yield", -1, |th, _, a, _| coro_yield(th, pack(a)));
-    def_s(fib, "current", 0, |_, _, _, _| { let c = coro_current(); Ok(if c.is_nil() || is_a(c, vm().c.object) && !is_a(c, const_get_own(vm().c.object, intern("Fiber")).unwrap()) { root_fiber() } else { c }) });
+    def_s(fib, "yield", -1, |th, _, a, _| f_yield(th, a));
+    def(fib, "raise", -1, f_raise);
+    def(fib, "kill", 0, f_kill);
+    def_s(fib, "current", 0, |_, _, _, _| Ok(fiber_current()));
     def_s(fib, "[]", 1, |th, _, a, _| { let h = fiber_storage(); Ok(hash_get(th, h, a[0])?.unwrap_or(Value::NIL)) });
     def_s(fib, "[]=", 2, |th, _, a, _| { let h = fiber_storage(); hash_set(th, h, a[0], a[1])?; Ok(a[1]) });
-    def_s(fib, "current_scheduler", 0, |_, _, _, _| Ok(Value::NIL));
-    def_s(fib, "scheduler", 0, |_, _, _, _| Ok(Value::NIL));
-    def_s(fib, "blocking?", 0, |_, _, _, _| Ok(fix(1)));
+    def_s(fib, "current_scheduler", 0, |_, _, _, _| Ok(current_scheduler()));
+    def_s(fib, "scheduler", 0, |_, _, _, _| Ok(iv(current(), "__scheduler")));
+    def_s(fib, "blocking?", 0, |_, _, _, _| Ok(if fiber_blocking(fiber_current()) { fix(1) } else { Value::FALSE }));
+    def_s(fib, "set_scheduler", 1, |th, _, a, _| set_scheduler(th, a[0]));
+    unsafe {
+        jdruby_runtime::sched::FIBER_BLOCK_HOOK = Some(fiber_block_hook);
+        jdruby_runtime::sched::FIBER_IO_HOOK = Some(fiber_io_hook);
+    }
+    def_s(fib, "schedule", -1, |th, _, a, b| {
+        let s = iv(current(), "__scheduler");
+        if s.is_nil() {
+            return Err(th.raise(vm().c.runtime_error, "No scheduler is available!"));
+        }
+        let kw = th.kw;
+        th.kw = kw;
+        call_blk(th, s, intern("fiber"), a, b)
+    });
+    // Fiber.blocking { |fiber| }: the block runs as if the current fiber were blocking
+    def_s(fib, "blocking", 0, |th, _, _, b| {
+        let f = fiber_current();
+        if fiber_blocking(f) {
+            return yield1(th, b, f);
+        }
+        let d = iv(f, "__blkdepth");
+        set(f, "__blkdepth", fix(if d.is_fixnum() { d.as_fixnum() } else { 0 } + 1));
+        let r = yield1(th, b, f);
+        let d = iv(f, "__blkdepth");
+        set(f, "__blkdepth", fix((if d.is_fixnum() { d.as_fixnum() } else { 1 } - 1).max(0)));
+        r
+    });
     def(fib, "resume", -1, |th, s, a, _| {
         if s == root_fiber() {
             return Err(th.raise(const_get_own(vm().c.object, intern("FiberError")).unwrap(), "attempt to resume the current fiber"));
         }
+        if iv(s, "__transferred").truthy() && coro_state(s) != Some(CoroState::Done) {
+            return Err(th.raise(const_get_own(vm().c.object, intern("FiberError")).unwrap(), "attempt to resume a transferring fiber"));
+        }
         let arg = if coro_state(s) == Some(CoroState::Created) { ary_new(a.to_vec()) } else { pack(a) };
-        coro_resume(th, s, arg)
+        let r = coro_resume(th, s, arg)?;
+        transfer_loop(th, r)
     });
+    def(fib, "transfer", -1, f_transfer);
     def(fib, "alive?", 0, |_, s, _, _| Ok(bool_v(s == root_fiber() || coro_alive(s))));
-    def(fib, "blocking?", 0, |_, _, _, _| Ok(Value::FALSE));
+    def(fib, "blocking?", 0, |_, s, _, _| Ok(bool_v(fiber_blocking(s))));
     def(fib, "storage", 0, |_, _, _, _| Ok(fiber_storage()));
-    def(fib, "inspect", 0, |_, s, _, _| { let st = if s == root_fiber() { "resumed" } else { match coro_state(s) { Some(CoroState::Created) => "created", Some(CoroState::Running) => "resumed", Some(CoroState::Suspended) => "suspended", _ => "terminated" } }; Ok(str_from(format!("#<Fiber:0x{:016x} ({})>", s.0, st))) });
+    // a root fiber (main thread's or a Thread's, no coroutine of its own) is "resumed"
+    def(fib, "inspect", 0, |_, s, _, _| {
+        let st = if s == root_fiber() || coro_payload(s).is_none() { "resumed" } else { match coro_state(s) { Some(CoroState::Created) => "created", Some(CoroState::Running) => "resumed", Some(CoroState::Suspended) => "suspended", _ => "terminated" } };
+        let loc = iv(s, "__floc");
+        let loc = if is_string(loc) { format!(" {}", str_lossy(loc)) } else { String::new() };
+        Ok(str_from(format!("#<Fiber:0x{:016x}{} ({})>", s.0, loc, st)))
+    });
     vm().builtin_features.insert("fiber".into(), |_| Ok(()));
+}
+/// The running Fiber object (a Thread's root fiber when no Fiber.new fiber runs).
+pub fn fiber_current() -> Value {
+    let c = coro_current();
+    let fc = const_get_own(vm().c.object, intern("Fiber")).unwrap();
+    if !(c.is_nil() || is_a(c, vm().c.object) && !is_a(c, fc)) {
+        return c;
+    }
+    // each Thread has its own root fiber (IsolatedExecutionState :fiber in a new Thread)
+    let t = current();
+    if t == main_thread_obj() {
+        return root_fiber();
+    }
+    let mut r = iv(t, "__root_fiber");
+    if r.is_nil() {
+        r = new_object(fc);
+        set(t, "__root_fiber", r);
+    }
+    r
+}
+/// Root fibers and Fiber.new(blocking: true) are blocking; so is any fiber inside
+/// Fiber.blocking { }. Only non-blocking fibers use the scheduler.
+fn fiber_blocking(f: Value) -> bool {
+    if f == root_fiber() || coro_payload(f).is_none() || iv(f, "__blocking").truthy() {
+        return true;
+    }
+    let d = iv(f, "__blkdepth");
+    d.is_fixnum() && d.as_fixnum() > 0
+}
+/// Fiber.current_scheduler: the thread's scheduler while a non-blocking fiber runs.
+pub fn current_scheduler() -> Value {
+    let s = iv(current(), "__scheduler");
+    if s.is_nil() || fiber_blocking(fiber_current()) {
+        return Value::NIL;
+    }
+    s
+}
+/// Fiber.set_scheduler: validates the hooks, closes the previous scheduler
+/// (#scheduler_close, else #close) and installs the new one for this thread. The main
+/// thread's scheduler is closed at exit, before at_exit handlers registered earlier.
+fn set_scheduler(th: &mut Thread, s: Value) -> R {
+    if !s.is_nil() {
+        for m in ["block", "unblock", "kernel_sleep", "io_wait"] {
+            if !respond_to(s, intern(m), true) {
+                return Err(th.arg_error(format!("Scheduler must implement #{}", m)));
+            }
+        }
+    }
+    // CRuby 4.0 rb_fiber_scheduler_set
+    if !s.is_nil() && !respond_to(s, intern("fiber_interrupt"), true) {
+        crate::kernel::warn_at_caller(th, "Scheduler should implement #fiber_interrupt", false)?;
+    }
+    let t = current();
+    scheduler_close(th, t)?;
+    set(t, "__scheduler", s);
+    if !s.is_nil() && t == main_thread_obj() && scheduler_exit_hook().is_nil() {
+        let top = vm().main_obj;
+        let pr = call_str(th, top, "eval", &[str_from("proc { Fiber.set_scheduler(nil) if Fiber.scheduler }")])?;
+        crate::kernel::pin_at_exit(pr);
+        SCHED_HOOK.store(pr.0, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(s)
+}
+/// jdruby_runtime::FIBER_BLOCK_HOOK: Mutex/Thread#join/ConditionVariable/IO waits of a
+/// non-blocking fiber go through scheduler.block(nil, timeout) (CRuby
+/// rb_fiber_scheduler_block); the wait re-checks its condition after each return.
+fn fiber_block_hook(th: &mut Thread, dl: Option<Instant>) -> Option<R<()>> {
+    let sch = current_scheduler();
+    if sch.is_nil() {
+        return None;
+    }
+    let t = match dl {
+        Some(d) => float_new(d.saturating_duration_since(Instant::now()).as_secs_f64()),
+        None => Value::NIL,
+    };
+    Some(call_str(th, sch, "block", &[Value::NIL, t]).map(|_| ()))
+}
+/// jdruby_runtime::FIBER_IO_HOOK: scheduler.io_wait(io, events, timeout) for an fd wait
+/// of a non-blocking fiber (poll bits <-> IO::READABLE 1 / PRIORITY 2 / WRITABLE 4).
+fn fiber_io_hook(th: &mut Thread, fd: i32, ev: i16, dl: Option<Instant>) -> Option<R<i16>> {
+    let sch = current_scheduler();
+    if sch.is_nil() {
+        return None;
+    }
+    let r = (|| -> R<i16> {
+        let mode = str_from(if ev & 0x4 != 0 { "w" } else { "r" });
+        let io = call(th, vm().c.io, intern("for_fd"), &[fix(fd as i64), mode])?;
+        call_str(th, io, "autoclose=", &[Value::FALSE])?;
+        let mut want = 0i64;
+        if ev & 0x1 != 0 { want |= 1; }
+        if ev & 0x2 != 0 { want |= 2; }
+        if ev & 0x4 != 0 { want |= 4; }
+        let t = match dl {
+            Some(d) => float_new(d.saturating_duration_since(Instant::now()).as_secs_f64()),
+            None => Value::NIL,
+        };
+        let got = call_str(th, sch, "io_wait", &[io, fix(want), t])?;
+        if !got.is_fixnum() {
+            return Ok(if got.truthy() { ev } else { 0 });
+        }
+        let g = got.as_fixnum();
+        let mut rev = 0i16;
+        if g & 1 != 0 { rev |= 0x1; }
+        if g & 2 != 0 { rev |= 0x2; }
+        if g & 4 != 0 { rev |= 0x4; }
+        Ok(rev)
+    })();
+    Some(r)
+}
+static SCHED_HOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(Value::NIL.0);
+/// The at_exit proc that closes the main thread's Fiber scheduler (nil if none yet).
+pub fn scheduler_exit_hook() -> Value {
+    Value(SCHED_HOOK.load(std::sync::atomic::Ordering::Relaxed))
+}
+/// Close thread `t`'s scheduler (if any) and unset it.
+pub fn scheduler_close(th: &mut Thread, t: Value) -> R<()> {
+    let old = iv(t, "__scheduler");
+    if old.is_nil() {
+        return Ok(());
+    }
+    // the close hook runs with the scheduler still visible (CRuby closes, then clears)
+    let r = if respond_to(old, intern("scheduler_close"), true) {
+        call_str(th, old, "scheduler_close", &[]).map(|_| ())
+    } else if respond_to(old, intern("close"), true) {
+        call_str(th, old, "close", &[]).map(|_| ())
+    } else {
+        Ok(())
+    };
+    set(t, "__scheduler", Value::NIL);
+    r
+}
+/// The current non-thread Fiber (Fiber.new / Enumerator#next), if one is running.
+fn inner_fiber() -> Option<Value> {
+    let c = coro_current();
+    if c.is_nil() || coro_payload(c).is_none() || sched_current() == c {
+        return None;
+    }
+    Some(c)
+}
+/// Thread#[] storage: fiber-local, as in CRuby. For the current thread inside a Fiber
+/// it is that fiber's own Hash; otherwise the thread's (root fiber's) Hash.
+fn tlocals(t: Value) -> Value {
+    if t == current() {
+        if let Some(c) = inner_fiber() {
+            let mut h = iv(c, "__flocals");
+            if !is_hash(h) {
+                h = hash_new();
+                set(c, "__flocals", h);
+            }
+            return h;
+        }
+    }
+    iv(t, "__locals")
+}
+/// A new Fiber's storage: a copy of the creating fiber's (Fiber.new storage: true, the
+/// default), or the given Hash.
+pub fn fiber_inherit_storage(th: &mut Thread, f: Value, given: Option<Value>) -> R<()> {
+    let h = match given {
+        Some(h) if is_hash(h) => h,
+        Some(v) if v.is_nil() || v == Value::FALSE => return Ok(()),
+        _ => {
+            let cur = fiber_storage();
+            if hash_len(cur) == 0 {
+                return Ok(());
+            }
+            call_str(th, cur, "dup", &[])?
+        }
+    };
+    set(f, "__fstore", h);
+    Ok(())
 }
 /// Fiber storage (Fiber[] / Fiber[]=): one Hash per coroutine (root: a global).
 fn fiber_storage() -> Value {

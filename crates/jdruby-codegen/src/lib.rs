@@ -7,6 +7,10 @@
 pub mod emit;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub mod llvm_dl;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub mod oop_link;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub mod oop_server;
 
 /// Whether libLLVM is mapped in this process (always true where it is
 /// linked normally).
@@ -21,6 +25,31 @@ pub fn llvm_loaded() -> bool {
 pub fn llvm_trim() {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     llvm_dl::trim();
+}
+
+/// Whether JITs should compile in the out-of-process compile server
+/// (`oop_server`; `JDRUBY_JIT_SERVER=0`: in-process).
+pub fn jit_server_enabled() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    return oop_server::enabled();
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Starts the compile server in the background (no-op when it is off), so
+/// the first compile does not wait for its start and LLVM load.
+pub fn jit_server_prestart(opt: u32) {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    oop_server::prestart(std::env::var("JDRUBY_CGLEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(opt));
+}
+
+/// Call first in `main`: when this process is the compile server
+/// (`--compile-server` with `oop_server::ENV` set), serves and exits.
+pub fn compile_server_dispatch() {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if std::env::var_os(oop_server::ENV).is_some() && std::env::args_os().nth(1).is_some_and(|a| a == "--compile-server") {
+        oop_server::server_main();
+    }
 }
 
 pub use emit::{emit_module, EmitOpts};
@@ -139,6 +168,12 @@ fn llvm_cl_opts() {
 }
 
 fn machine(o: u32, reloc: RelocMode) -> Result<TargetMachine, String> {
+    machine_cm(o, reloc, CodeModel::Default)
+}
+
+/// `machine` with a code model (the compile server: `Large` + static, the
+/// code MCJIT generates: absolute 64-bit addresses, no GOT or PLT stubs).
+fn machine_cm(o: u32, reloc: RelocMode, cm: CodeModel) -> Result<TargetMachine, String> {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     llvm_dl::jd_llvm_load();
     Target::initialize_native(&InitializationConfig::default())?;
@@ -147,7 +182,7 @@ fn machine(o: u32, reloc: RelocMode) -> Result<TargetMachine, String> {
     let t = Target::from_triple(&triple).map_err(|e| e.to_string())?;
     let cpu = TargetMachine::get_host_cpu_name().to_string();
     let feat = TargetMachine::get_host_cpu_features().to_string();
-    t.create_target_machine(&triple, &cpu, &feat, level(o), reloc, CodeModel::Default)
+    t.create_target_machine(&triple, &cpu, &feat, level(o), reloc, cm)
         .ok_or_else(|| "cannot create target machine".to_string())
 }
 
@@ -211,9 +246,15 @@ pub type Resolver = dyn Fn(&str) -> Option<usize>;
 
 /// In-process JIT: one MCJIT engine, many modules (one per `Program`).
 pub struct Jit {
-    ctx: &'static Context,
+    /// In-process LLVM (created on first local compile in remote mode).
+    ctx: Option<&'static Context>,
     ee: Option<ExecutionEngine<'static>>,
-    tm: TargetMachine,
+    tm: Option<TargetMachine>,
+    /// Compile in the compile server (`oop_server`) and link here; cleared
+    /// when the server is unreachable (then everything compiles locally).
+    remote: bool,
+    /// `remote`: symbols of the module linked last.
+    last_syms: std::collections::HashMap<String, usize>,
     n: u32,
     opt: u32,
     resolve: Box<Resolver>,
@@ -235,9 +276,64 @@ pub struct Jit {
 
 impl Jit {
     pub fn new(opt: u32, resolve: Box<Resolver>) -> Result<Jit, String> {
-        let ctx: &'static Context = Box::leak(Box::new(Context::create()));
-        let tm = machine(opt, RelocMode::Default)?;
-        Ok(Jit { ctx, ee: None, tm, n: 0, opt, resolve, dump_llvm: false, record_syms: false, syms: vec![], programs: vec![], fresh_ee: false, last_mod: None })
+        let mut j = Self::blank(opt, resolve);
+        j.local()?;
+        Ok(j)
+    }
+
+    /// A JIT that compiles in the out-of-process compile server and never
+    /// loads libLLVM here unless the server is unreachable (`oop_server`).
+    /// Elsewhere than x86-64 Linux: the same as `new`.
+    pub fn new_remote(opt: u32, resolve: Box<Resolver>) -> Result<Jit, String> {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            let mut j = Self::blank(opt, resolve);
+            j.remote = true;
+            Ok(j)
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        Self::new(opt, resolve)
+    }
+
+    fn blank(opt: u32, resolve: Box<Resolver>) -> Jit {
+        Jit {
+            ctx: None,
+            ee: None,
+            tm: None,
+            remote: false,
+            last_syms: Default::default(),
+            n: 0,
+            opt,
+            resolve,
+            dump_llvm: false,
+            record_syms: false,
+            syms: vec![],
+            programs: vec![],
+            fresh_ee: false,
+            last_mod: None,
+        }
+    }
+
+    /// Creates the in-process LLVM context and target machine.
+    fn local(&mut self) -> Result<(), String> {
+        if self.tm.is_none() {
+            self.tm = Some(machine(self.opt, RelocMode::Default)?);
+        }
+        if self.ctx.is_none() {
+            self.ctx = Some(Box::leak(Box::new(Context::create())));
+        }
+        Ok(())
+    }
+
+    /// Address of `name` in the module compiled last.
+    fn addr(&self, name: &str) -> Result<usize, String> {
+        if let Some(&a) = self.last_syms.get(name) {
+            return Ok(a);
+        }
+        match &self.ee {
+            Some(ee) if self.last_syms.is_empty() => ee.get_function_address(name).map_err(|e| e.to_string()),
+            _ => Err(format!("no symbol {name}")),
+        }
     }
 
     pub fn opt(&self) -> u32 {
@@ -302,7 +398,7 @@ impl Jit {
         let pr = self.prepare_opts(&p, opt, &opts);
         self.programs[n] = Some((p, opt));
         let pr = pr?;
-        let f = self.ee.as_ref().unwrap().get_function_address(&format!("{}f{fi}", opts.prefix)).map_err(|e| e.to_string())?;
+        let f = self.addr(&format!("{}f{fi}", opts.prefix))?;
         let _ = pr.finish();
         Ok(f)
     }
@@ -345,10 +441,9 @@ impl Jit {
         };
         self.n += 1;
         let pr = self.prepare_opts(p, opt, &opts)?;
-        let ee = self.ee.as_ref().unwrap();
-        let f = ee.get_function_address(&format!("{}f{fi}", opts.prefix)).map_err(|e| e.to_string())?;
+        let f = self.addr(&format!("{}f{fi}", opts.prefix))?;
         let o = match osr {
-            Some(_) => ee.get_function_address(&format!("{}osr{fi}", opts.prefix)).map_err(|e| e.to_string())?,
+            Some(_) => self.addr(&format!("{}osr{fi}", opts.prefix))?,
             None => 0,
         };
         self.drop_ir();
@@ -380,7 +475,28 @@ impl Jit {
         if let Some(d) = std::env::var_os("JDRUBY_RAW_IR") {
             let _ = std::fs::write(Path::new(&d).join(format!("{}{}.ll", std::process::id(), opts.prefix)), &text);
         }
-        let m = parse_opt(self.ctx, &text, &self.tm, opt, opt == 2 && light_ok(p, &opts))?;
+        let light = opt == 2 && light_ok(p, &opts);
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if self.remote {
+            match self.prepare_remote(p, &text, opt, light, &opts, t0, t1) {
+                Ok(r) => return r,
+                Err(e) if oop_server::local_fallback() => {
+                    if std::env::var_os("JDRUBY_JIT_SERVER_LOG").is_some() {
+                        eprintln!("jdruby: {e}; compiling in-process from now on");
+                    }
+                    self.remote = false;
+                }
+                // never load LLVM here in production: the caller keeps the
+                // code in the interpreter / baseline tier
+                Err(e) => return Err(e),
+            }
+        }
+        self.last_syms.clear();
+        self.local()?;
+        // in-process MCJIT: parent metas as absolute addresses again (the
+        // external-symbol form is for the server + its code cache)
+        let text = emit::abs_metas(text, &opts);
+        let m = parse_opt(self.ctx.unwrap(), &text,self.tm.as_ref().unwrap(), opt, light)?;
         let t2 = std::time::Instant::now();
         if self.dump_llvm {
             eprintln!("{}", m.print_to_string().to_string());
@@ -456,6 +572,24 @@ impl Jit {
                 }
             }
         }
+        // JDRUBY_JIT_DUMP_MEM=dir (experiments): 4 KB of machine code at each
+        // function of the module, read through /proc/self/mem
+        if let Some(d) = std::env::var_os("JDRUBY_JIT_DUMP_MEM") {
+            use std::os::unix::fs::FileExt;
+            if let Ok(mem) = std::fs::File::open("/proc/self/mem") {
+                for f in m.get_functions() {
+                    if f.count_basic_blocks() > 0 {
+                        let n = f.get_name().to_string_lossy().into_owned();
+                        if let Ok(a) = ee.get_function_address(&n) {
+                            let mut b = vec![0u8; 4096];
+                            if let Ok(k) = mem.read_at(&mut b, a as u64) {
+                                let _ = std::fs::write(Path::new(&d).join(format!("{n}.bin")), &b[..k]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let names = emit::names(&opts);
         let tg = std::time::Instant::now();
         let init = ee.get_function_address(&names.init).map_err(|e| e.to_string())?;
@@ -476,6 +610,108 @@ impl Jit {
         }
         let eval_env = ee.get_function_address(&names.eval_env).unwrap_or(0);
         Ok(Prepared { init, entry, eval_env })
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl Jit {
+    /// The compile server's half of `prepare_opts`: `Err` = server
+    /// unreachable (caller compiles locally), `Ok(r)` = the compile's result.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_remote(
+        &mut self,
+        p: &Program,
+        text: &str,
+        opt: u32,
+        light: bool,
+        opts: &EmitOpts,
+        t0: std::time::Instant,
+        t1: std::time::Instant,
+    ) -> Result<Result<Prepared, String>, String> {
+        let cgl = std::env::var("JDRUBY_CGLEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(self.opt);
+        let obj = match oop_server::compile(text, cgl, opt, light, self.dump_llvm)? {
+            oop_server::Reply::Object(o) => o,
+            oop_server::Reply::Error(e) => return Ok(Err(e)),
+        };
+        let t2 = std::time::Instant::now();
+        let deopt = DEOPT_FNS.get().copied();
+        let resolve = |n: &str| -> Option<usize> {
+            if let Some(a) = emit::ext_meta_addr(opts, n) {
+                return Some(a);
+            }
+            match n {
+                "jd_cg_lazy" => return Some(jd_cg_lazy as *const () as usize),
+                "jd_cg_count" => return Some(jd_cg_count as *const () as usize),
+                "jd_deopt" => return deopt.map(|d| d.0),
+                "jd_deopt_tick" => return deopt.map(|d| d.1),
+                "jd_guard_fail" => return deopt.map(|d| d.2),
+                _ => {}
+            }
+            // as the in-process path: the resolver for the runtime's ABI
+            // functions, the process symbol table (MCJIT's default) else
+            if jdruby_abi::rtfns::all_fns().into_iter().any(|f| f.name == n) {
+                return (self.resolve)(n);
+            }
+            oop_link::process_sym(n).or_else(|| (self.resolve)(n))
+        };
+        let l = match oop_link::link(&obj, &resolve) {
+            Ok(l) => l,
+            Err(e) if e.starts_with("runtime does not provide") => return Ok(Err(e)),
+            Err(e) => return Err(e),
+        };
+        if self.record_syms {
+            self.syms.extend(l.funcs.iter().cloned());
+        }
+        if oop_link::perf_map_on() {
+            // `<prefix>f<index><suffix>` -> Ruby name (file)
+            let pre = &opts.prefix;
+            let pm: Vec<(usize, u64, String)> = l
+                .funcs
+                .iter()
+                .zip(&l.fsizes)
+                .map(|((a, n), &sz)| {
+                    let rb = n.strip_prefix(pre.as_str()).and_then(|r| r.strip_prefix('f')).and_then(|r| {
+                        let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        let f = p.funcs.get(d.parse::<usize>().ok()?)?;
+                        Some(format!("{} [{}] ({})", f.name, n, p.file))
+                    });
+                    (*a, sz, rb.unwrap_or_else(|| n.clone()))
+                })
+                .collect();
+            oop_link::perf_map_funcs(&pm);
+        }
+        // JDRUBY_JIT_DUMP_OBJ=dir: each object as dir/<mapping base>.o
+        if let Some(d) = std::env::var_os("JDRUBY_JIT_DUMP_OBJ") {
+            let _ = std::fs::write(Path::new(&d).join(format!("{:x}.o", l.base)), &obj);
+        }
+        if std::env::var_os("JDRUBY_CGTIME").is_some() {
+            eprintln!(
+                "jdruby compile {} (server): emit {:.1} ms, server {:.1} ms, link {:.1} ms, {} bytes IR, {} bytes object, {} bytes mapped",
+                p.file,
+                (t1 - t0).as_secs_f64() * 1e3,
+                (t2 - t1).as_secs_f64() * 1e3,
+                t2.elapsed().as_secs_f64() * 1e3,
+                text.len(),
+                obj.len(),
+                l.bytes
+            );
+        }
+        self.last_syms = l.syms;
+        let names = emit::names(opts);
+        let init = match self.last_syms.get(&names.init) {
+            Some(&a) => a,
+            None => return Ok(Err(format!("no symbol {}", names.init))),
+        };
+        let entry = if opts.only.is_some() {
+            0
+        } else {
+            match self.last_syms.get(&names.entry) {
+                Some(&a) => a,
+                None => return Ok(Err(format!("no symbol {}", names.entry))),
+            }
+        };
+        let eval_env = self.last_syms.get(&names.eval_env).copied().unwrap_or(0);
+        Ok(Ok(Prepared { init, entry, eval_env }))
     }
 }
 

@@ -162,7 +162,7 @@ pub fn print_inst(p: &Program, i: &Inst) -> String {
         Range { dst, lo, hi, exclusive } => format!("%{} = %{}{}%{}", dst, lo, if *exclusive { "..." } else { ".." }, hi),
         StrConcat { dst, parts } => format!("%{} = strcat({})", dst, regs(parts)),
         StrToSym { dst, src } => format!("%{} = tosym %{}", dst, src),
-        Regexp { dst, src, opts } => format!("%{} = regexp %{} opts={}", dst, src, opts),
+        Regexp { dst, src, opts, site } => format!("%{} = regexp %{} opts={} site={}", dst, src, opts, site),
         DefMethod { dst, name, func } => format!("%{} = def {} fn{}", dst, sym(p, *name), func.0),
         DefSingletonMethod { dst, recv, name, func } => format!("%{} = defs %{}.{} fn{}", dst, recv, sym(p, *name), func.0),
         DefClass { dst, base: b, name, superclass, body } => format!(
@@ -202,6 +202,7 @@ pub fn print_inst(p: &Program, i: &Inst) -> String {
         }
         Not { dst, src } => format!("%{} = not %{}", dst, src),
         IsNil { dst, src } => format!("%{} = isnil %{}", dst, src),
+        IsType { dst, src, ty } => format!("%{} = istype %{} {:?}", dst, src, ty),
         Line(l) => format!("line {}", l),
         Poll => "poll".into(),
         InlineCheck { dst, recv, name, callee, fcall, .. } => {

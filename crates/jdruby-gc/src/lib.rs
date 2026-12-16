@@ -38,8 +38,10 @@
 //! `stack_range_remove`, but must not allocate, collect, touch other heap
 //! objects, or call `is_heap_object`.
 
+pub mod allocstats;
 mod block;
 mod collect;
+mod conc;
 mod heap;
 mod mem;
 mod thread;
@@ -54,7 +56,7 @@ pub use thread::INTERRUPT_GC;
 use jdruby_abi::{Header, ThreadHead, Value};
 pub(crate) use jdruby_abi::GC_BITS_MASK;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// GC header bits (inside `Header::flags` bits 8..16).
@@ -68,10 +70,76 @@ pub const GC_AGED: u64 = 1 << 12;
 /// Transient, only during a young collection: aged in this one (its mark is
 /// dropped again after the sweep).
 pub(crate) const GC_AGING: u64 = 1 << 13;
+/// Header bits 24..25: GC-owned age (main 25104; jdruby-abi object.rs):
+/// young survivals beyond the first, for `Config::young_age` > 1. Written
+/// only in young pauses; mutator flag updates (`fl_set`, bytes 2..3) keep
+/// them.
+pub const GC_AGE_SHIFT: u32 = 24;
+pub const GC_AGE_MASK: u64 = 3 << GC_AGE_SHIFT;
 /// Never moved by evacuation, permanently: the object's address escaped
 /// (C extension / native code, address-keyed table, identity hash or
 /// `object_id` taken). Set with `pin_permanent`; survives collections.
 pub const GC_NOMOVE: u64 = 1 << 15;
+/// Frame-allocated object (non-escaping block's Proc/Env, decision 24958):
+/// its memory lives in a native frame or fiber stack, not in the heap. The
+/// GC never marks, sweeps, moves or remembers it (it must never carry
+/// `GC_MARK`, which makes every write barrier with it as owner a no-op);
+/// a precise reference to it traces its fields as roots; a heap object
+/// referring to it is an escape bug (aborts under `JDRUBY_GC_VERIFY` /
+/// `JDRUBY_GC_CHECK`). Conservative words pointing at it are ignored
+/// (not in a heap page), so a stack object must live in scanned stack
+/// memory or be referenced precisely (frame chain, root provider).
+/// Bit 23 of the common `FL_*` range (20..22 are runtime flags).
+pub const FL_STACK: u64 = 1 << 23;
+
+/// Initialise the header of a frame-allocated object at `p`: `flags` =
+/// kind and `FL_*` bits (GC bits are cleared), `class` as for a heap object.
+#[inline(always)]
+pub unsafe fn init_stack_obj(p: *mut Header, flags: u64, class: Value) {
+    (*p).flags = (flags & !GC_BITS_MASK) | FL_STACK;
+    (*p).class = class;
+}
+
+// Header updates by mutator code (rt23; ADR 0004 "header writes"). A
+// concurrent marker sets `GC_MARK` with an atomic OR on byte 1 of the header
+// (the GC bits 8..16); a plain read-modify-write of the whole word by a
+// mutator (`hdr(v).flags |= FL_FROZEN`) can write back a stale byte 1 and
+// drop that mark. These helpers write only bytes 2..4 (`FL_*`, bits 16..32)
+// or bytes 4..8 (kind-specific bits 32..64), so they never race with the
+// GC byte; they cost the same as the plain update. Use them for every
+// header flag change of a heap object (`JDRUBY_GC_VERIFY` checks, in
+// concurrent cycles, that no mark was dropped).
+const _: () = assert!(cfg!(target_endian = "little"));
+
+/// Set `FL_*` bits (`bits` within 16..32) of heap object `v`.
+#[inline(always)]
+pub fn fl_set(v: Value, bits: u64) {
+    debug_assert!(bits & !0xffff_0000 == 0);
+    unsafe {
+        let q = (v.as_ptr() as *mut u8).add(2) as *mut u16;
+        core::ptr::write_volatile(q, core::ptr::read_volatile(q) | (bits >> 16) as u16);
+    }
+}
+/// Clear `FL_*` bits (`bits` within 16..32) of heap object `v`.
+#[inline(always)]
+pub fn fl_clear(v: Value, bits: u64) {
+    debug_assert!(bits & !0xffff_0000 == 0);
+    unsafe {
+        let q = (v.as_ptr() as *mut u8).add(2) as *mut u16;
+        core::ptr::write_volatile(q, core::ptr::read_volatile(q) & !((bits >> 16) as u16));
+    }
+}
+/// Replace the kind-specific bits 32..64 of heap object `v` by `b`.
+#[inline(always)]
+pub fn set_kind_bits(v: Value, b: u64) {
+    unsafe { core::ptr::write_volatile((v.as_ptr() as *mut u32).add(1), b as u32) };
+}
+
+/// True iff `v` refers to a frame-allocated object.
+#[inline(always)]
+pub fn is_stack_obj(v: Value) -> bool {
+    v.is_heap() && unsafe { (*v.as_ptr()).flags & FL_STACK != 0 }
+}
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Heap size before the first full collection; young collections run
@@ -110,6 +178,11 @@ pub struct Config {
     /// Blocks whose live bytes (at their last sweep) are below this percent
     /// of the block's data area are evacuation candidates.
     pub evac_pct: usize,
+    /// Young collections an object survives before it is promoted, minus
+    /// one: 1 = the second one that reaches it promotes it (`GC_AGED`);
+    /// 2..=4 count further survivals in the age bits (`GC_AGE_MASK`, rt23).
+    /// `JDRUBY_GC_AGE` (vm.rs).
+    pub young_age: u32,
 }
 impl Config {
     pub const DEFAULT: Config = Config {
@@ -131,6 +204,10 @@ impl Config {
         evac_bytes: 0,
         evac_sync_bytes: 0,
         evac_pct: 50,
+        // 1 (rt18): with 2, fresh `rails new` + `bundle install` read dangling
+        // Hash keys (JDRUBY_HASH_CHECK aborts 6 of 50 runs vs 0 of 50 with 1;
+        // cause not found). 2 stays opt-in for experiments (JDRUBY_GC_AGE=2).
+        young_age: 1,
     };
 }
 impl Default for Config {
@@ -182,6 +259,8 @@ pub struct Stats {
     pub evac_blocks: u64,
     pub evac_stayed: u64,
     pub evac_slots: u64,
+    /// Large objects grown in place (`grow_large`, cumulative).
+    pub grown_in_place: u64,
 }
 impl Stats {
     pub(crate) const ZERO: Stats = Stats {
@@ -212,6 +291,7 @@ impl Stats {
         evac_blocks: 0,
         evac_stayed: 0,
         evac_slots: 0,
+        grown_in_place: 0,
     };
 }
 
@@ -229,7 +309,8 @@ pub(crate) static MOVED: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 25
 pub(crate) static FIN_HOOK: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static ROOTS: Mutex<Vec<RootFn>> = Mutex::new(Vec::new());
 pub(crate) static WEAK_SLOTS: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
-pub(crate) static STACK_RANGES: Mutex<std::collections::BTreeMap<usize, (usize, usize, usize)>> = Mutex::new(std::collections::BTreeMap::new());
+/// key -> (owner, lo, hi, registration number).
+pub(crate) static STACK_RANGES: Mutex<std::collections::BTreeMap<usize, (usize, usize, usize, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 pub(crate) static WEAK_CBS: Mutex<Vec<WeakFn>> = Mutex::new(Vec::new());
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -256,6 +337,7 @@ pub fn tlab_words() -> *mut u64 {
 /// pacing; the heap itself persists.
 pub fn init(cfg: Config) {
     let mut h = heap::lock_heap(thread::current());
+    heap::LOCAL_HOLES.store(!cfg.stress && std::env::var("JDRUBY_GC_LOCAL_HOLES").map_or(false, |v| v == "1"), Ordering::Relaxed);
     // start small; adapt_young_limit grows it while pauses stay short
     h.young_limit = heap::young_limit_for(&cfg).min(1 << 20).max(if cfg.stress { 0 } else { 256 << 10 });
     h.full_threshold = h.full_threshold.max(cfg.initial_heap);
@@ -263,6 +345,7 @@ pub fn init(cfg: Config) {
     if h.pacer_last.is_none() {
         h.full_trigger = h.full_threshold;
     }
+    collect::YOUNG_AGE.store(cfg.young_age.clamp(1, 4), Ordering::Relaxed);
     h.cfg = cfg;
     // adaptive tenuring restarts from aging (a new configuration)
     h.tenure_all = false;
@@ -279,6 +362,8 @@ pub fn init(cfg: Config) {
         if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 2 { 1 } else { 0 }
     });
     drop(h);
+    collect::register_fork_handlers();
+    collect::watch_init();
     collect::start_sweepers(n.min(8));
     let mut h = heap::lock_heap(thread::current());
     // unit tests always verify; elsewhere opt in (JDRUBY_GC_VERIFY=1)
@@ -299,7 +384,9 @@ pub fn init(cfg: Config) {
         h.cfg.young_size = kb << 10;
         h.young_limit = heap::young_limit_for(&h.cfg);
     }
-    if let Some(us) = std::env::var("JDRUBY_GC_PAUSE_LIMIT_US").ok().and_then(|s| s.parse::<u64>().ok()) {
+    // JDRUBY_GC_PAUSE_LOG_US: alias of the pause limit log (phase + root
+    // provider breakdown of every pause over the threshold)
+    if let Some(us) = std::env::var("JDRUBY_GC_PAUSE_LIMIT_US").or_else(|_| std::env::var("JDRUBY_GC_PAUSE_LOG_US")).ok().and_then(|s| s.parse::<u64>().ok()) {
         collect::PAUSE_LIMIT_NS.store(us * 1000, Ordering::Relaxed);
     }
     if let Some(kb) = std::env::var("JDRUBY_GC_EVAC_KB").ok().and_then(|s| s.parse::<usize>().ok()) {
@@ -315,6 +402,28 @@ pub fn init(cfg: Config) {
     // JDRUBY_GC_CHECK=1: every precise reference must be an object start
     // (always on in debug builds); a dangling one aborts with its holder
     collect::CHECK.store(std::env::var_os("JDRUBY_GC_CHECK").is_some(), Ordering::Relaxed);
+    allocstats::ON.store(std::env::var_os("JDRUBY_ALLOC_STATS").is_some(), Ordering::Relaxed);
+    if allocstats::ON.load(Ordering::Relaxed) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            atexit(alloc_stats_at_exit);
+        });
+    }
+}
+
+extern "C" {
+    fn atexit(f: extern "C" fn()) -> i32;
+}
+/// The alloc stats report was produced (runtime `shutdown`).
+static ALLOC_REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Exit paths that skip the runtime's `shutdown` (`exit` from native code,
+/// `Kernel#exit` in a forked child, `abort`-free process::exit): report at
+/// libc exit. (`_exit`/`exit!` and fatal signals still print nothing.)
+extern "C" fn alloc_stats_at_exit() {
+    if !ALLOC_REPORTED.load(Ordering::Relaxed) {
+        let top = std::env::var("JDRUBY_ALLOC_STATS_TOP").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        eprint!("{}", allocstats::report(0, top));
+    }
 }
 
 /// Allocate `size` bytes (header included, multiple of 8, >= 16). The header
@@ -322,6 +431,9 @@ pub fn init(cfg: Config) {
 /// The calling thread must be registered.
 #[inline(always)]
 pub unsafe fn alloc(size: usize, flags: u64, class: Value) -> *mut Header {
+    if allocstats::ON.load(Ordering::Relaxed) {
+        return alloc_recorded(size, flags, class);
+    }
     let rec = thread::current();
     if !rec.is_null() && size & 7 == 0 && size >= 16 && size < LARGE_MIN {
         let t = &mut (*rec).tlab;
@@ -334,6 +446,34 @@ pub unsafe fn alloc(size: usize, flags: u64, class: Value) -> *mut Header {
         }
     }
     heap::alloc_slow(size, flags, class)
+}
+
+/// `alloc` with `JDRUBY_ALLOC_STATS` on (allocstats.rs).
+#[cold]
+#[inline(never)]
+unsafe fn alloc_recorded(size: usize, flags: u64, class: Value) -> *mut Header {
+    let rec = thread::current();
+    let p = 'a: {
+        if !rec.is_null() && size & 7 == 0 && size >= 16 && size < LARGE_MIN {
+            let t = &mut (*rec).tlab;
+            let p = t.cursor;
+            let end = p + size;
+            if end <= t.limit {
+                t.cursor = end;
+                t.count += 1;
+                break 'a heap::init_obj(p, size, flags, class);
+            }
+        }
+        heap::alloc_slow(size, flags, class)
+    };
+    allocstats::record(p, (size.max(16) + 7) & !7);
+    p
+}
+
+/// `JDRUBY_ALLOC_STATS` report (allocstats.rs), top `top` sites.
+pub fn alloc_stats_report(top: usize) -> String {
+    ALLOC_REPORTED.store(true, Ordering::Relaxed);
+    allocstats::report(stats().allocated_objects, top)
 }
 
 /// Evacuation hooks of a kind. A kind is moved only if it has a `can`
@@ -352,7 +492,8 @@ pub fn set_move_hooks(kind: u8, can: Option<CanMoveFn>, moved: Option<MoveFn>) {
 #[inline]
 pub fn pin_permanent(v: Value) {
     if v.is_heap() {
-        unsafe { (*v.as_ptr()).flags |= GC_NOMOVE };
+        // atomic: a concurrent marker may be setting GC_MARK (conc.rs)
+        unsafe { core::sync::atomic::AtomicU64::from_ptr(&mut (*v.as_ptr()).flags).fetch_or(GC_NOMOVE, Ordering::AcqRel) };
     }
 }
 
@@ -360,6 +501,21 @@ pub fn pin_permanent(v: Value) {
 /// whose object address is given (called only for valid object starts).
 pub fn set_describe_hook(f: fn(u64) -> String) {
     collect::DESCRIBE.store(f as usize, Ordering::Release);
+}
+
+/// Diagnostics (verifier reports): a short description of the object at the
+/// given address (class, String bytes, Hash size; no Ruby calls).
+pub fn set_describe_obj_hook(f: fn(u64) -> String) {
+    collect::DESCRIBE_OBJ.store(f as usize, Ordering::Release);
+}
+/// Diagnostics (crash1): follow the large object at `a` from now on; only
+/// while `JDRUBY_GC_WATCH` is set (otherwise a no-op: no watch output in
+/// normal runs).
+pub fn watch_set(a: usize) {
+    if collect::WATCH.load(Ordering::Relaxed) != 0 {
+        collect::wlog(format!("JDGC watch now {a:#x}"));
+        collect::WATCH.store(a, Ordering::Relaxed);
+    }
 }
 
 pub fn set_kind_hooks(kind: u8, trace: Option<TraceFn>, finalize: Option<FinalizeFn>) {
@@ -378,9 +534,10 @@ pub fn set_finalizer_hook(f: Option<FinalizeFn>) {
 /// instead of setting the flag directly: the sweep skips the headers of dead
 /// objects in blocks not flagged as holding finalizable objects.
 pub unsafe fn set_finalizable(obj: *mut Header) {
-    (*obj).flags |= jdruby_abi::FL_FINALIZE;
+    core::sync::atomic::AtomicU64::from_ptr(&mut (*obj).flags).fetch_or(jdruby_abi::FL_FINALIZE, Ordering::AcqRel);
     if (*obj).flags & GC_LARGE == 0 {
         *block::fin_flag(block::block_of(obj as usize)) = 1;
+        block::fin_line_set(block::block_of(obj as usize), obj as usize);
     }
 }
 
@@ -390,11 +547,16 @@ pub unsafe fn set_finalizable(obj: *mut Header) {
 /// refers to its own Fiber object, can still be collected; its finalizer
 /// must call `stack_range_remove`). `key` identifies the range.
 pub unsafe fn stack_range_set(key: usize, owner: *mut Header, lo: usize, hi: usize) {
-    lock(&STACK_RANGES).insert(key, (owner as usize, lo & !7, hi & !7));
+    let seq = RANGE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    lock(&STACK_RANGES).insert(key, (owner as usize, lo & !7, hi & !7, seq));
 }
 pub fn stack_range_remove(key: usize) {
     lock(&STACK_RANGES).remove(&key);
 }
+/// Registration number of `stack_range_set` calls: a range whose number did
+/// not change since a scan was not resumed in between (collect.rs
+/// `scan_ranges`, suspended-stack hit cache).
+static RANGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Highest scanned address of the calling thread's active stack.
 pub fn stack_base() -> usize {
     let rec = thread::current();
@@ -409,8 +571,127 @@ pub unsafe fn set_stack_base(base: usize) {
     }
 }
 
+/// Generational append-only root list for global tables whose entries are
+/// never removed (interned frozen strings, regexp literals, ...): a young
+/// collection visits only the entries after the old prefix (entries that
+/// survived into the old generation are skipped from then on: old objects
+/// are freed only by full cycles, which visit everything); full cycles and
+/// the verifier visit all. `JDRUBY_GC_GENROOTS=0` visits everything always.
+pub struct GenRoots {
+    v: Vec<Value>,
+    old: usize,
+    /// full cycles: entries `..scan` visited by cycle `epoch`
+    scan: usize,
+    epoch: u64,
+}
+impl GenRoots {
+    pub const fn new() -> GenRoots {
+        GenRoots { v: Vec::new(), old: 0, scan: 0, epoch: 0 }
+    }
+    #[inline]
+    pub fn push(&mut self, x: Value) {
+        self.v.push(x);
+    }
+    pub fn len(&self) -> usize {
+        self.v.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.v.is_empty()
+    }
+    /// Entries skipped by young collections (diagnostics, tests).
+    pub fn old_prefix(&self) -> usize {
+        self.old
+    }
+    pub fn visit(&mut self, vis: &mut Visitor) {
+        let ep = vis.epoch();
+        if ep == 0 || !genroots_on() {
+            // the verifier (or switched off): everything
+            for &x in self.v.iter() {
+                vis.visit_value(x);
+            }
+            return;
+        }
+        if !vis.is_young() {
+            // full cycle: entries never change, so one visit per cycle is
+            // enough; bounded by the pause's root quota, resumed by its
+            // later pauses (the cycle does not end before all are visited)
+            let s0 = if self.epoch == ep { self.scan.min(self.v.len()) } else { 0 };
+            let n = vis.root_quota(self.v.len() - s0);
+            for &x in self.v[s0..s0 + n].iter() {
+                vis.visit_value(x);
+            }
+            self.epoch = ep;
+            self.scan = s0 + n;
+            return;
+        }
+        let mut k = self.old.min(self.v.len());
+        while k < self.v.len() && vis.is_old(self.v[k]) {
+            k += 1;
+        }
+        self.old = k;
+        for &x in self.v[k..].iter() {
+            vis.visit_value(x);
+        }
+    }
+}
+impl Default for GenRoots {
+    fn default() -> Self {
+        GenRoots::new()
+    }
+}
+fn genroots_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::young_roots_switch("JDRUBY_GC_GENROOTS"))
+}
+
+/// rt20's young-pause mechanisms (`GenRoots` skip, old-block word skip,
+/// suspended/blocked stack hit cache, per-collection unchanged-stack skip):
+/// each has its own switch `<name>=0|1`; unset, all follow
+/// `JDRUBY_GC_YOUNG_ROOTS` (default `YOUNG_ROOTS_DEFAULT`).
+pub(crate) fn young_roots_switch(name: &str) -> bool {
+    match std::env::var(name).as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => match std::env::var("JDRUBY_GC_YOUNG_ROOTS").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => YOUNG_ROOTS_DEFAULT,
+        },
+    }
+}
+/// On since rt20's gate passed (2026-12-16); `JDRUBY_GC_YOUNG_ROOTS=0` is
+/// the kill switch.
+const YOUNG_ROOTS_DEFAULT: bool = true;
+
 pub fn add_root_provider(f: unsafe fn(&mut Visitor)) {
-    lock(&ROOTS).push(f);
+    let mut g = lock(&ROOTS);
+    let i = g.len();
+    g.push(f);
+    drop(g);
+    if i < collect::NPROV && (std::env::var_os("JDRUBY_GC_PAUSE_LOG_US").is_some() || std::env::var_os("JDRUBY_GC_TRACE_US").is_some()) {
+        // diagnostics: name the provider by its registering caller
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let name = bt
+            .lines()
+            .filter(|l| l.contains(": ") && !l.contains("backtrace") && !l.contains("add_root_provider"))
+            .find(|l| !l.contains("jdruby_gc::"))
+            .map(|l| l.split(": ").nth(1).unwrap_or("?").trim().to_string())
+            .unwrap_or_else(|| format!("{:#x}", f as usize));
+        *lock(&collect::PROV_NAMES[i]) = name;
+    }
+}
+
+/// Stack-skip callback (yj6 25248): called (with the world stopped) before a
+/// thread's native stack is scanned; it may push address ranges `[lo, hi)`
+/// that hold provably dead words (stale interpreter/baseline registers).
+/// Those ranges are not scanned. No callback registered = unchanged.
+/// Kill switch: JDRUBY_GC_STACK_SKIP=0.
+pub type StackSkipFn = fn(*const ThreadHead, &mut Vec<(usize, usize)>);
+pub(crate) static STACK_SKIP_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the stack-skip callback (see `StackSkipFn`).
+pub fn set_stack_skip_fn(f: StackSkipFn) {
+    STACK_SKIP_FN.store(f as usize, Ordering::Release);
 }
 
 /// Register the calling thread. `stack_base` is the highest address of its
@@ -427,6 +708,7 @@ pub unsafe fn unregister_thread(_th: *mut ThreadHead) {
         g.extend((*rec).remset.drain(..).map(|p| p as usize));
         heap::close_tlab(&mut (*rec).tlab);
         heap::FLUSHED_OBJECTS.fetch_add((*rec).tlab.count, Ordering::Relaxed);
+        collect::range_cache_forget_thread(rec as usize);
     });
 }
 
@@ -475,7 +757,7 @@ unsafe fn remember_slow(obj: *mut Header) {
 #[cold]
 unsafe fn trace_whole_remember(obj: *mut Header) {
     static N: AtomicUsize = AtomicUsize::new(0);
-    let data = *((obj as *const u8).add(24) as *const usize);
+    let data = *((obj as *const u8).add(jdruby_abi::ARY_PTR_OFFSET) as *const usize);
     let big = data >= 24 && heap::INDEX.read().map(|i| i.large.contains_key(&(data - 24))).unwrap_or(false);
     if big && N.fetch_add(1, Ordering::Relaxed) < 4 {
         eprintln!("JDGC trace whole-Array remember {:p}:
@@ -523,6 +805,9 @@ unsafe fn card_slow(obj: *mut Header, a: usize, n: usize) {
     let cards = heap::cards_of(o);
     let c0 = (a - o) >> heap::CARD_SHIFT;
     let c1 = (a + n * 8 - 1 - o) >> heap::CARD_SHIFT;
+    if collect::watched(o) {
+        collect::wlog(format!("JDGC watch card_slow slot={:#x} n={n} cards {c0}..={c1} was={} flags={:#x}", a - o, *cards.add(c0), (*obj).flags & 0xffff));
+    }
     for c in c0..=c1 {
         *cards.add(c) = 1;
     }
@@ -537,6 +822,14 @@ unsafe fn card_slow(obj: *mut Header, a: usize, n: usize) {
     } else {
         (*rec).remset.push(e);
     }
+}
+
+/// Kill switch of the crash1 adoption fix (`JDRUBY_GC_ADOPT_FIX=0`: copy the
+/// cards of a buffer promoted by the running young collection, the old,
+/// unsafe behaviour; A/B and the regression test only).
+fn adopt_fix_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JDRUBY_GC_ADOPT_FIX").as_deref() != Ok("0"))
 }
 
 /// A container that is old (or black during marking) just moved its
@@ -554,7 +847,7 @@ pub unsafe fn adopt_buffer(owner: *mut Header, new: *mut Header, old: *mut Heade
     if (*owner).flags & GC_MARK == 0 || (*new).flags & GC_LARGE == 0 {
         return false;
     }
-    let h = heap::lock_heap(thread::current());
+    let mut h = heap::lock_heap(thread::current());
     // Card bytes of the old buffer stay exact while a young collection runs:
     // 0 = no young reference stored since its last scan, 1 = dirty (still
     // to scan), the collection's tag = scanned in it with aging references
@@ -573,7 +866,16 @@ pub unsafe fn adopt_buffer(owner: *mut Header, new: *mut Header, old: *mut Heade
     if (*owner).flags & GC_MARK == 0 {
         return false;
     }
-    (*new).flags |= GC_MARK;
+    // A fresh buffer that the running young collection found on the stack
+    // (a termination attempt between `alloc` and here) is aging: its
+    // collection's end would unmark it, leaving a young buffer that only
+    // this old, unremembered owner refers to, freed by the next young
+    // collection with all its entries (the rails-new dangling Hash key,
+    // test `adopted_buffer_aging_at_adoption`). Dropping `GC_AGING` makes
+    // it old for good (`young_finish` skips aging entries without it).
+    let nf = core::sync::atomic::AtomicU64::from_ptr(&mut (*new).flags);
+    nf.fetch_or(GC_MARK, Ordering::AcqRel);
+    nf.fetch_and(!GC_AGING, Ordering::AcqRel);
     if n == 0 {
         return true;
     }
@@ -581,17 +883,45 @@ pub unsafe fn adopt_buffer(owner: *mut Header, new: *mut Header, old: *mut Heade
     let cards = heap::cards_of(nb);
     let nc = (24 + n * 8 + (1 << heap::CARD_SHIFT) - 1) >> heap::CARD_SHIFT;
     let mut any = false;
-    // (an aging old buffer was young before this collection: no cards kept)
-    if !marking && !old.is_null() && (*old).flags & (GC_LARGE | GC_MARK | GC_AGING) == (GC_LARGE | GC_MARK) {
+    let mut tagged = false;
+    // (an aging old buffer was young before this collection: no cards kept;
+    // crash1: nor one the running young collection promoted (tenure, or a
+    // second survival): it was young when the collection started, so stores
+    // into it were never carded, and if a conservative root reached it first
+    // its entries were never traced (buffers are traced by their owner,
+    // whose later trace then skips the new, born-old buffer): copied clean
+    // cards lost young keys of String's __fstrings Hash, rails dangling key)
+    let fresh_old = !old.is_null() && collect::young_marked_now(&h, old as usize) && adopt_fix_on();
+    if collect::watched(nb) || collect::watched(old as usize) {
+        eprintln!("JDGC watch adopt: old marked by the running collection = {}", !old.is_null() && collect::young_marked_now(&h, old as usize));
+    }
+    if !marking && !old.is_null() && !fresh_old && (*old).flags & (GC_LARGE | GC_MARK | GC_AGING) == (GC_LARGE | GC_MARK) {
         let oc = heap::cards_of(old as usize);
+        let tag = collect::young_card_tag(&h);
         for c in 0..nc {
             let d = *oc.add(c);
             *cards.add(c) = d;
             any |= d != 0;
+            tagged |= tag.is_some() && Some(d) == tag;
         }
     } else {
         core::ptr::write_bytes(cards, 1, nc);
         any = true;
+    }
+    if collect::watched(nb) || collect::watched(old as usize) {
+        eprintln!(
+            "JDGC watch adopt new={nb:#x} old={:#x} old_flags={:#x} n={n} nc={nc} marking={marking} tag={:?} any={any} tagged={tagged}",
+            old as usize,
+            if old.is_null() { 0 } else { (*old).flags & 0xffff },
+            collect::young_card_tag(&h)
+        );
+    }
+    if tagged {
+        // Cards carrying the running collection's tag were scanned in it
+        // and hold aging references: its later pauses skip them, so the new
+        // buffer must be in its deferred remembered list (as the old one
+        // was) to have them rescanned by the next collection.
+        collect::young_defer_card_rem(&mut h, nb);
     }
     drop(h);
     if any {
@@ -616,6 +946,9 @@ pub unsafe fn adopt_buffer(owner: *mut Header, new: *mut Header, old: *mut Heade
 /// still borrowed from it, a fiber stack) pins it then. Anything else
 /// (small, young, or during a full cycle) is left to the collector.
 pub unsafe fn retire_buffer(old: *mut Header) {
+    if !old.is_null() && collect::watched(old as usize) {
+        collect::wlog(format!("JDGC watch retire flags={:#x}", (*old).flags & 0xffff));
+    }
     // an aging buffer (marked by the running young collection, young again
     // after it) is in its aging list: left to the collector
     if old.is_null() || (*old).flags & (GC_LARGE | GC_MARK | GC_AGING) != (GC_LARGE | GC_MARK) {
@@ -637,6 +970,47 @@ pub unsafe fn retire_buffer(old: *mut Header) {
         // marks are being cleared: the cycle frees it if it stays unreachable
         collect::Cycle::Clearing { .. } => {}
     }
+}
+
+/// Grow the large buffer `obj` (its single owner is the caller) to
+/// `new_bytes` without moving it: true if it was extended in place (the new
+/// bytes read as zero; `obj` keeps its address, age and card state), false
+/// if there is no reserved room (copy into a new buffer as before). Saves the
+/// copy and the old + new double footprint of a regrow (hash_ops, Array
+/// `<<`), as `realloc`/`mremap` do for CRuby. `JDRUBY_GC_GROW_IN_PLACE=0`
+/// (or `JDRUBY_GC_LARGE_RESERVE=1`) turns it off.
+pub unsafe fn grow_large(obj: *mut Header, new_bytes: usize) -> bool {
+    if obj.is_null() || (*obj).flags & GC_LARGE == 0 {
+        return false;
+    }
+    let new_bytes = (new_bytes + 7) & !7;
+    let rec = thread::current();
+    heap::drain_unmaps(rec);
+    let mut h = heap::lock_heap(rec);
+    let ok = heap::grow_large(&mut h, obj as usize, new_bytes);
+    if ok && !rec.is_null() {
+        // the growth is allocation: it drives collections like a slow-path
+        // allocation (without this, a program that only grows buffers in
+        // place never reached a young collection or a full-cycle slice)
+        collect::on_slow_path(&mut h);
+    }
+    ok
+}
+
+/// Concurrent marking (`JDRUBY_GC_CONCURRENT=1`): may marker threads trace
+/// objects of `kind` while mutators run? Only kinds whose trace hook reads
+/// nothing but the object and its GC-heap buffers qualify (defaults: Object,
+/// String, Array, Hash, Float, Bignum, Range, Proc, Env, Exception,
+/// Internal); the others are traced in pauses.
+pub fn set_kind_concurrent(kind: u8, ok: bool) {
+    collect::set_kind_concurrent(kind, ok);
+}
+
+/// Concurrent marking counters: (marker ns, objects traced by markers,
+/// fences, handovers, cycles finished with markers, objects deferred).
+pub fn conc_stats() -> [u64; 6] {
+    use conc::*;
+    [&MARK_NS, &MARKED, &FENCES, &HANDOVERS, &CYCLES, &DEFERRED].map(|a| a.load(Ordering::Relaxed))
 }
 
 /// Every stop-the-world pause so far: (kind index into `PAUSE_NAMES`, ns).
@@ -696,10 +1070,102 @@ pub fn stats() -> Stats {
     s.blocks = h.blocks.len() as u64;
     s.external_bytes = heap::EXTERNAL.load(Ordering::Relaxed) as i64;
     s.allocated_objects += heap::FLUSHED_OBJECTS.load(Ordering::Relaxed);
-    if !rec.is_null() {
-        unsafe { s.allocated_objects += (*rec).tlab.count };
+    // objects counted in every live thread's open TLAB (not only the
+    // caller's: GC.stat total_allocated_objects must be exact); other
+    // threads' counters are read racily, a snapshot is all GC.stat promises
+    {
+        let g = lock(&thread::THREADS);
+        for &r in g.list.iter() {
+            unsafe { s.allocated_objects += core::ptr::read_volatile(&(*r).tlab.count) };
+        }
+    }
+    let _ = rec;
+    if let Some(p) = memsnap_path() {
+        // checked at most every 100 ms (Rails calls GC.stat per event)
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        if t >= LAST.load(Ordering::Relaxed) + 100 {
+            LAST.store(t, Ordering::Relaxed);
+            if std::fs::remove_file(p).is_ok() {
+                let line = memsnap_line(&*h);
+                drop(h);
+                eprintln!("{line}");
+            }
+        }
     }
     s
+}
+
+/// rt25 memory attribution: `JDRUBY_GC_MEMSNAP=<file>`: a `stats()` call
+/// (GC.stat) that finds `<file>` deletes it and prints one `JDGC memsnap`
+/// line: block heap by state (free resident / free released / young / old
+/// used lines), large bytes, live bytes, young limit, and the block address
+/// ranges (`ranges=lo-hi,...`, hex) so a script can split /proc/PID/smaps
+/// into GC heap vs other anonymous memory.
+fn memsnap_path() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("JDRUBY_GC_MEMSNAP").ok().filter(|v| !v.is_empty() && v != "0")).as_deref()
+}
+
+fn memsnap_line(h: &heap::Heap) -> String {
+    let (mut free_res, mut free_rel, mut young, mut old, mut old_free_lines, mut old_used_lines) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut bs: Vec<usize> = h.blocks.clone();
+    for &b in bs.iter() {
+        unsafe {
+            if *block::list_state(b) == block::LS_FREE {
+                if *block::released_flag(b) == 2 {
+                    free_rel += 1;
+                } else {
+                    free_res += 1;
+                }
+                continue;
+            }
+            if *block::young(b) != 0 {
+                young += 1;
+                continue;
+            }
+            old += 1;
+            let lm = block::line_marks(b);
+            let fl = (block::META_LINES..block::LINES).filter(|&l| *lm.add(l) == 0).count();
+            old_free_lines += fl;
+            old_used_lines += block::USABLE_LINES - fl;
+        }
+    }
+    bs.sort_unstable();
+    let mut ranges = String::new();
+    let mut i = 0;
+    while i < bs.len() {
+        let lo = bs[i];
+        let mut hi = lo + block::BLOCK_SIZE;
+        i += 1;
+        while i < bs.len() && bs[i] == hi {
+            hi += block::BLOCK_SIZE;
+            i += 1;
+        }
+        if !ranges.is_empty() {
+            ranges.push(',');
+        }
+        ranges.push_str(&format!("{lo:x}-{hi:x}"));
+    }
+    let mb = |x: usize| x as f64 / 1048576.0;
+    let bm = |n: usize| mb(n * block::BLOCK_SIZE);
+    format!(
+        "JDGC memsnap blocks_mb={:.1} free_res_mb={:.1} free_rel_mb={:.1} young_mb={:.1} old_mb={:.1} old_used_lines_mb={:.1} old_free_lines_mb={:.1} large_mb={:.1} live_mb={:.1} young_limit_mb={:.1} full={} young={} released_total={} idle_released={} ranges={ranges}",
+        bm(bs.len()),
+        bm(free_res),
+        bm(free_rel),
+        bm(young),
+        bm(old),
+        mb(old_used_lines * block::LINE_SIZE),
+        mb(old_free_lines * block::LINE_SIZE),
+        mb(h.large_bytes),
+        mb(h.stats.live_bytes as usize),
+        mb(h.young_limit),
+        h.stats.full_collections,
+        h.stats.young_collections,
+        h.stats.released_blocks,
+        collect::IDLE_RELEASED.load(Ordering::Relaxed)
+    )
 }
 
 /// Heap occupancy for `JDRUBY_GC_STATS` (finishes the pending sweep first):
@@ -754,16 +1220,33 @@ pub fn census() -> String {
         );
     }
     {
-        // promoted garbage: per full cycle, old-space bytes at its start minus
-        // its live size; "waiting": old space now minus the last live size
+        // promoted garbage: per full cycle, bytes its sweep freed;
+        // "waiting": old space now minus the last live size
         let pg: Vec<String> = h.promoted_garbage.iter().map(|&b| format!("{:.1}", mb(b))).collect();
         let old_now = h.used_lines.max(0) as usize * block::LINE_SIZE + h.large_bytes;
         cpu_line.push_str(&format!(
-            "JDGC old promoted_garbage_mb=[{}] old_now_mb={:.1} last_live_mb={:.1} old_growth_since_mb={:.1}\n",
+            "JDGC old promoted_objs={} promoted_garbage_mb=[{}] old_now_mb={:.1} last_live_mb={:.1} old_growth_since_mb={:.1} grown_in_place={}\n",
+            h.promoted_objs,
             pg.join(","),
             mb(old_now),
             h.stats.live_bytes as f64 / 1048576.0,
-            mb(old_now.saturating_sub(h.stats.live_bytes as usize))
+            mb(old_now.saturating_sub(h.stats.live_bytes as usize)),
+            h.stats.grown_in_place
+        ));
+        cpu_line.push_str(&conc::census_line());
+        let sw = collect::STACK_WORDS.load(Ordering::Relaxed);
+        let ss = collect::STACK_SCANS.load(Ordering::Relaxed).max(1);
+        cpu_line.push_str(&format!(
+            "JDGC stacks scans={} words={} words_per_scan={} old_block_skips={} suspended_cached_words={} unchanged_skipped={} young_limit_kb={} bg_swept={} bg_fin_skips={}\n",
+            collect::STACK_SCANS.load(Ordering::Relaxed),
+            sw,
+            sw / ss,
+            collect::OLD_BLOCK_SKIPS.load(Ordering::Relaxed),
+            collect::RANGE_CACHED_WORDS.load(Ordering::Relaxed),
+            collect::STACK_SKIPPED.load(Ordering::Relaxed),
+            h.young_limit >> 10,
+            collect::BG_SWEPT.load(Ordering::Relaxed),
+            collect::BG_FIN_SKIPS.load(Ordering::Relaxed)
         ));
     }
     let lim = collect::PAUSE_LIMIT_NS.load(Ordering::Relaxed);
@@ -864,7 +1347,7 @@ pub struct WeakCtx {
 impl WeakCtx {
     /// Valid only inside a weak callback.
     pub fn is_alive(&self, v: Value) -> bool {
-        !v.is_heap() || unsafe { (*v.as_ptr()).flags & GC_MARK != 0 || collect::is_fwd(v.as_ptr()) }
+        !v.is_heap() || unsafe { (*v.as_ptr()).flags & (GC_MARK | FL_STACK) != 0 || collect::is_fwd(v.as_ptr()) }
     }
     /// The current address of `v` (objects may have been evacuated by this
     /// collection): tables holding `v` must store this instead.

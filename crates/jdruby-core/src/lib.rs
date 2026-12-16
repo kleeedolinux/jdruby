@@ -23,6 +23,7 @@ pub mod psych;
 pub mod socket;
 pub mod sys;
 pub mod time;
+pub mod weakmap;
 pub mod tls;
 pub mod module;
 pub mod numeric;

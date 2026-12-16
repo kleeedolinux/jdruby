@@ -46,6 +46,9 @@ struct Saved {
     rooting: bool,
     temps: crate::vm::RootList,
     roots: crate::vm::RootList,
+    /// `$!` is per execution context (CRuby ec->errinfo): a new thread or fiber
+    /// starts with nil and does not see its creator's or another thread's (compat5)
+    errinfo: Value,
 }
 impl Saved {
     fn empty() -> Saved {
@@ -53,9 +56,10 @@ impl Saved {
     }
     fn new(frame: *mut Frame, stack_limit: usize) -> Saved {
         // a coroutine body starts in Rust code (rooting on, like a builtin)
-        Saved { frame, stack_limit, catch_tags: Vec::new(), iter_stack: Vec::new(), rooting: true, temps: Default::default(), roots: Default::default() }
+        Saved { frame, stack_limit, catch_tags: Vec::new(), iter_stack: Vec::new(), rooting: true, temps: Default::default(), roots: Default::default(), errinfo: Value::NIL }
     }
     fn visit(&self, v: &mut Visitor) {
+        v.visit_value(self.errinfo);
         for &x in self.catch_tags.iter().chain(self.iter_stack.iter()).chain(self.temps.iter()).chain(self.roots.iter()) {
             v.visit_value(x);
         }
@@ -76,6 +80,9 @@ pub struct Coro {
     failed: bool,
     /// Coroutine that resumed this one (null = the root stack).
     resumer: *mut Coro,
+    /// A green thread whose Fiber blocked (`coro_park`): the innermost coroutine of
+    /// its chain, switched to when the thread is resumed next.
+    parked: *mut Coro,
     /// The Fiber object owning this payload.
     pub owner: Value,
     /// Fiber-local storage (`Fiber[]`, `Thread#[]` per fiber): a Hash or nil.
@@ -89,6 +96,9 @@ impl Payload for Coro {
         v.visit_slot(&mut self.transfer);
         v.visit_slot(&mut self.locals);
         self.saved.visit(v);
+        if !self.parked.is_null() {
+            v.visit_value(unsafe { (*self.parked).owner });
+        }
     }
 }
 impl Drop for Coro {
@@ -240,6 +250,7 @@ unsafe fn switch(th: &mut Thread, from: *mut Coro, to: *mut Coro, arg: usize) ->
     s.rooting = th.rooting;
     s.temps = std::mem::take(&mut th.temps);
     s.roots = std::mem::take(&mut th.roots);
+    s.errinfo = th.errinfo;
     // (the lists carry their own young-pause prefixes: vm.rs RootList)
     if !from.is_null() {
         // the parked lists live in the Fiber's payload (traced by its hook):
@@ -255,6 +266,7 @@ unsafe fn switch(th: &mut Thread, from: *mut Coro, to: *mut Coro, arg: usize) ->
     th.rooting = t.rooting;
     th.temps = std::mem::take(&mut t.temps);
     th.roots = std::mem::take(&mut t.roots);
+    th.errinfo = std::mem::replace(&mut t.errinfo, Value::NIL);
     CURRENT = to;
     let to_sp = *sp_of(to);
     let r = jd_coro_switch(sp_of(from), to_sp, arg);
@@ -380,6 +392,7 @@ pub fn coro_new(class: Value, f: CoroFn, data: Value) -> Value {
         transfer: Value::NIL,
         failed: false,
         resumer: std::ptr::null_mut(),
+        parked: std::ptr::null_mut(),
         owner: Value::NIL,
         locals: Value::NIL,
         saved: Saved::new(std::ptr::null_mut(), lo + GUARD + (32 << 10)),
@@ -404,6 +417,20 @@ pub fn coro_alive(v: Value) -> bool {
 }
 pub fn coro_state(v: Value) -> Option<CoroState> {
     coro_payload(v).map(|c| c.state)
+}
+/// Is `v` the running coroutine or one of its resumers (a green thread whose
+/// body is running a Fiber right now)?
+pub fn coro_in_chain(v: Value) -> bool {
+    let Some(c) = coro_payload(v) else { return false };
+    let cp: *mut Coro = c;
+    let mut x = unsafe { CURRENT };
+    while !x.is_null() {
+        if x == cp {
+            return true;
+        }
+        x = unsafe { (*x).resumer };
+    }
+    false
 }
 /// The running coroutine's object, or nil on the root stack.
 pub fn coro_current() -> Value {
@@ -441,7 +468,16 @@ pub fn coro_resume(th: &mut Thread, co: Value, arg: Value) -> R {
     if !me.is_null() {
         unsafe { (*me).state = CoroState::Suspended };
     }
-    unsafe { switch_to(th, cp, cp as usize) };
+    // a thread parked inside one of its Fibers continues there
+    let target = if c.parked.is_null() {
+        cp
+    } else {
+        c.state = CoroState::Suspended;
+        let f = std::mem::replace(&mut c.parked, std::ptr::null_mut());
+        unsafe { (*f).state = CoroState::Running };
+        f
+    };
+    unsafe { switch_to(th, target, target as usize) };
     if !me.is_null() {
         unsafe { (*me).state = CoroState::Running };
     }
@@ -456,6 +492,25 @@ pub fn coro_resume(th: &mut Thread, co: Value, arg: Value) -> R {
     Ok(v)
 }
 
+/// Block a green thread `thread` whose code is running in one of its Fibers (the
+/// running coroutine; `thread` is in its resumer chain): switch straight to the
+/// thread's resumer (the scheduler driver), which sees the thread yield. The next
+/// `coro_resume(thread)` continues here.
+pub fn coro_park(th: &mut Thread, thread: Value) -> R<()> {
+    let me = unsafe { CURRENT };
+    let Some(t) = coro_payload(thread) else { return Err(fiber_error(th, "not a fiber")) };
+    if me.is_null() || !coro_in_chain(thread) {
+        return Err(fiber_error(th, "coro_park outside the thread"));
+    }
+    t.parked = me;
+    t.transfer = Value::NIL;
+    t.state = CoroState::Suspended;
+    unsafe { (*me).state = CoroState::Suspended };
+    let to = t.resumer;
+    unsafe { switch_to(th, to, 0) };
+    unsafe { (*me).state = CoroState::Running };
+    Ok(())
+}
 /// Suspend the running coroutine, handing `v` to its resumer; returns the
 /// value of the next resume.
 pub fn coro_yield(th: &mut Thread, v: Value) -> R {

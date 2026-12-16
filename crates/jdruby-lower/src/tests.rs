@@ -208,3 +208,55 @@ hi
     let lib = lower(src, &LowerOptions { file: "l.rb".into(), ..Default::default() }).unwrap();
     assert!(!print_program(&lib).contains("seek"));
 }
+
+/// cg26 (main 25071): `Inst::map_regs` and `verify::inst_regs` agree on
+/// every operand of every instruction the lowering produces for the
+/// conformance corpus (tests/lang) and the golden files: a register one of
+/// them misses (DefModule's scoped base did) breaks register renaming in
+/// the optimisers and the interpreter's dead-temporary clearing.
+#[test]
+fn map_regs_lists_every_operand() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = vec![];
+    let mut st = vec![root.join("tests/lang"), root.join("crates/jdruby-lower/tests/golden")];
+    while let Some(d) = st.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                st.push(p);
+            } else if p.extension().is_some_and(|x| x == "rb") {
+                files.push(p);
+            }
+        }
+    }
+    let extra = "module A; end; module A::B; end; x = A; module x::C; end; class x::D < Object; end; defined?(x::E); defined?(x.foo)\n";
+    let mut n = 0usize;
+    let mut srcs: Vec<Vec<u8>> = files.iter().filter_map(|f| std::fs::read(f).ok()).collect();
+    srcs.push(extra.as_bytes().to_vec());
+    for src in &srcs {
+        let Ok(p) = lower(src, &LowerOptions { file: "t.rb".into(), ..Default::default() }) else { continue };
+        for f in &p.funcs {
+            for b in &f.blocks {
+                for i in &b.insts {
+                    let mut a = vec![];
+                    jdruby_ir::verify::inst_regs(i, &mut a);
+                    let mut j = i.clone();
+                    let mut seen = vec![];
+                    j.map_regs(&mut |r| {
+                        seen.push(r);
+                        r + 1_000_000
+                    });
+                    let mut b2 = vec![];
+                    jdruby_ir::verify::inst_regs(&j, &mut b2);
+                    let mut sa = a.clone();
+                    sa.sort_unstable();
+                    seen.sort_unstable();
+                    assert_eq!(sa, seen, "map_regs and inst_regs differ on {i:?}");
+                    assert!(b2.iter().all(|&r| r >= 1_000_000), "map_regs left a register of {i:?} unmapped");
+                    n += 1;
+                }
+            }
+        }
+    }
+    assert!(n > 10_000, "corpus too small: {n} instructions");
+}

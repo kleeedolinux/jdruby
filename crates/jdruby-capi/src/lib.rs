@@ -171,6 +171,31 @@ pub fn init() {
     }
     data::init_gc();
     string::init_enc();
+    // ObjectSpace.__jd_dsize(obj): dsize of a C-extension typed data object, or nil
+    // (lib/objspace.rb memsize_of; msgpack Buffer/Factory memsize specs). compat5
+    if let Some(os) = path_lookup("ObjectSpace") {
+        unsafe { method::rb_define_singleton_method(os, c"__jd_dsize".as_ptr(), jd_dsize as *const std::ffi::c_void, 1) };
+        unsafe { method::rb_define_singleton_method(os, c"__jd_struct_name".as_ptr(), jd_struct_name as *const std::ffi::c_void, 1) };
+    }
+}
+/// ObjectSpace.__jd_struct_name(obj): wrap_struct_name of a typed data object, or nil
+/// (ObjectSpace.dump "struct": sqlite3 test_typed_data_struct_name). compat5
+unsafe extern "C" fn jd_struct_name(_s: Value, o: Value) -> Value {
+    let Some(d) = data::cdata_of(o) else { return Value::NIL };
+    if d.ty.is_null() || (*d.ty).wrap_struct_name.is_null() {
+        return Value::NIL;
+    }
+    str_from(CStr::from_ptr((*d.ty).wrap_struct_name).to_string_lossy().as_ref())
+}
+unsafe extern "C" fn jd_dsize(_s: Value, o: Value) -> Value {
+    let Some(d) = data::cdata_of(o) else { return Value::NIL };
+    if d.ty.is_null() || d.data.is_null() {
+        return Value::fixnum(0);
+    }
+    match (*d.ty).function.dsize {
+        Some(f) => Value::fixnum(f(d.data) as i64),
+        None => Value::fixnum(0),
+    }
 }
 
 extern "C" {

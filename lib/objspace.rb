@@ -4,13 +4,41 @@
 # tracing records nothing, so the allocation_* queries return nil.
 module ObjectSpace
   SLOT = 40
+  # CRuby 4.0 (64-bit, variable width allocation) slot sizes: an object that fits in a
+  # slot is embedded (memsize = the slot), else one 40-byte slot + its heap buffer.
+  SLOTS = [40, 80, 160, 320, 640].freeze
+
+  def self.__slot(bytes) = SLOTS.find { |s| bytes <= s }
+
+  def self.__st_size(n)
+    capa = 16
+    capa *= 2 while capa < n
+    bins = capa * 2 * (capa <= 128 ? 1 : capa <= 32768 ? 2 : 4)
+    24 * capa + bins + 88
+  end
 
   def self.memsize_of(obj)
     case obj
-    when String then SLOT + obj.bytesize
-    when Array then SLOT + 8 * obj.size
-    when Hash then SLOT + 24 * obj.size
-    else SLOT
+    when nil, true, false, Symbol, Float then 0 # immediates (flonum floats)
+    when Integer then (-2**62...2**62).cover?(obj) ? 0 : SLOT
+    when String
+      __slot(24 + obj.bytesize + 1) || SLOT + obj.bytesize + 1
+    when Array
+      n = obj.size
+      (16 + 8 * n <= 160 && __slot(16 + 8 * n)) || SLOT + 8 * n
+    when Hash
+      obj.size <= 8 ? 160 : SLOT + __st_size(obj.size)
+    when Struct
+      __slot(16 + 8 * obj.size) || SLOT + 8 * obj.size
+    when Proc, Time, Method, UnboundMethod then 80
+    when Regexp then 40 + 12 * obj.source.bytesize + 438
+    when Module then 1048
+    else
+      # C-extension typed data: slot + the type's dsize (gc.c rb_obj_memsize_of)
+      ds = ObjectSpace.respond_to?(:__jd_dsize, true) ? ObjectSpace.__jd_dsize(obj) : nil
+      return SLOT + ds if ds
+      n = obj.instance_variables.size
+      __slot(16 + 8 * [n, 3].max) || SLOT + 8 * n
     end
   end
 
@@ -51,7 +79,13 @@ module ObjectSpace
   def self.allocation_generation(_) = nil
 
   def self.dump(obj, output: :string)
-    s = %({"address":"0x#{obj.object_id.to_s(16)}", "type":"#{obj.class.name.to_s.upcase}", "memsize":#{memsize_of(obj)}})
+    # C-extension typed data: "type":"DATA" and the rb_data_type_t wrap_struct_name (compat5)
+    sn = ObjectSpace.respond_to?(:__jd_struct_name, true) ? ObjectSpace.__jd_struct_name(obj) : nil
+    if sn
+      s = %({"address":"0x#{obj.object_id.to_s(16)}", "type":"DATA", "class":"0x#{obj.class.object_id.to_s(16)}", "struct":#{sn.dump}, "memsize":#{memsize_of(obj)}})
+    else
+      s = %({"address":"0x#{obj.object_id.to_s(16)}", "type":"#{obj.class.name.to_s.upcase}", "memsize":#{memsize_of(obj)}})
+    end
     case output
     when :string then s
     when :stdout then ($stdout.puts(s); nil)

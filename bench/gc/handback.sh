@@ -30,3 +30,9 @@ for i in $(seq "$RN"); do
   if echo "$o" | grep -q '^FAIL'; then bad=$((bad+1)); echo "rails new run $i:"; echo "$o" | grep -A8 '^FAIL' | head -10; fi
 done
 echo "== rails new minimal: $bad failures in $RN runs"
+# pause limit: every CPU-bound pause > 500 us fails (descheduled ones are
+# reported, not failed)
+pl=$(JDRUBY_GC_PAUSE_LIMIT_US=500 bash bench/gc/pauses.sh "$J" 2>&1)
+over=$(echo "$pl" | awk 'NR>1 && $8 ~ /^[0-9]+$/ && $8>0 {print $1"="$8}' | tr '\n' ' ')
+desch=$(echo "$pl" | awk 'NR>1 && $9 ~ /^[0-9]+$/ {s+=$9} END {print s+0}')
+if [ -n "$over" ]; then echo "== pause limit 500us: FAIL over: $over (descheduled $desch)"; else echo "== pause limit 500us: ok (descheduled $desch)"; fi

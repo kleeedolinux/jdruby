@@ -29,23 +29,80 @@ pub static rb_jd_encodings: [Encoding; 3] = [
     Encoding { name: c"UTF-8".as_ptr(), min_enc_len: 1, max_enc_len: 4, index: 1, ascii_compat: 1 },
     Encoding { name: c"US-ASCII".as_ptr(), min_enc_len: 1, max_enc_len: 1, index: 2, ascii_compat: 1 },
 ];
+// C index <-> JDRuby encoding id: CRuby's 0/1/2 are ASCII-8BIT/UTF-8/US-ASCII, JDRuby's
+// table (jdruby-core string.rs ENCODINGS) has UTF-8/ASCII-8BIT/US-ASCII first; every other
+// encoding keeps its JDRuby id as its C index (compat3: the C API used to know only 3).
 pub fn idx_of_ours(e: u64) -> c_int {
     match e {
         ENC_UTF8 => IDX_UTF8,
         ENC_BINARY => IDX_BINARY,
         ENC_ASCII => IDX_ASCII,
-        _ => IDX_BINARY,
+        n => n as c_int,
     }
 }
 pub fn ours_of_idx(i: c_int) -> u64 {
     match i {
         IDX_UTF8 => ENC_UTF8,
         IDX_ASCII => ENC_ASCII,
+        IDX_BINARY => ENC_BINARY,
+        n if n > 2 && n < 256 => n as u64,
         _ => ENC_BINARY,
     }
 }
+/// The Encoding object of a JDRuby encoding id (via an empty String of that encoding).
+fn enc_obj_of_ours(e: u64) -> Option<Value> {
+    let s = str_new_class(&[], e, vm().c.string);
+    let _g = root_scope();
+    root(s);
+    match call(th(), s, intern("encoding"), &[]) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            th().clear_pending();
+            None
+        }
+    }
+}
+static EXTRA_ENCS: std::sync::Mutex<Option<HashMap<c_int, usize>>> = std::sync::Mutex::new(None);
 pub fn enc_ptr(i: c_int) -> *const Encoding {
-    if (0..3).contains(&i) { &rb_jd_encodings[i as usize] } else { std::ptr::null() }
+    if (0..3).contains(&i) {
+        return &rb_jd_encodings[i as usize];
+    }
+    if !(3..256).contains(&i) {
+        return std::ptr::null();
+    }
+    if let Some(&p) = EXTRA_ENCS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&i) {
+        return p as *const Encoding;
+    }
+    let Some(eo) = enc_obj_of_ours(i as u64) else { return std::ptr::null() };
+    let name = match call(th(), eo, intern("name"), &[]) {
+        Ok(n) => str_lossy(n),
+        Err(_) => {
+            th().clear_pending();
+            return std::ptr::null();
+        }
+    };
+    let ascii = call(th(), eo, intern("ascii_compatible?"), &[]).map(|v| v.truthy()).unwrap_or_else(|_| {
+        th().clear_pending();
+        false
+    });
+    let u = name.to_ascii_uppercase();
+    let (min, max) = if u.starts_with("UTF-16") || u.starts_with("UCS-2") {
+        (2, 4)
+    } else if u.starts_with("UTF-32") || u.starts_with("UCS-4") {
+        (4, 4)
+    } else if u.starts_with("EUC-JP") || u.starts_with("EUCJP") || u.starts_with("CP51932") || u.starts_with("EUC-JIS") {
+        (1, 3)
+    } else if u.contains("SJIS") || u.contains("SHIFT_JIS") || u.starts_with("WINDOWS-31J") || u.starts_with("CP932") || u.starts_with("BIG5") || u.starts_with("GBK") || u.starts_with("CP949") || u.starts_with("EUC-KR") || u.starts_with("EUC-TW") || u.starts_with("CP936") {
+        (1, 2)
+    } else if u.starts_with("GB18030") || u.starts_with("UTF8") || u.starts_with("UTF-8") || u.starts_with("CESU-8") {
+        (1, 4)
+    } else {
+        (1, 1)
+    };
+    let cname = CString::new(name).unwrap_or_default();
+    let e: &'static Encoding = Box::leak(Box::new(Encoding { name: Box::leak(cname.into_boxed_c_str()).as_ptr(), min_enc_len: min, max_enc_len: max, index: i, ascii_compat: ascii as c_int }));
+    EXTRA_ENCS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(i, e as *const Encoding as usize);
+    e
 }
 pub fn init_enc() {}
 
@@ -77,7 +134,26 @@ fn find_index(name: &str) -> c_int {
         "ASCII-8BIT" | "BINARY" => IDX_BINARY,
         "US-ASCII" | "ASCII" | "ANSI_X3.4-1968" | "646" => IDX_ASCII,
         "EXTERNAL" | "LOCALE" | "FILESYSTEM" => IDX_UTF8,
-        _ => -1,
+        _ => {
+            // any other encoding JDRuby knows: Encoding.find(name), then its id
+            let Some(ec) = const_get_own(vm().c.object, intern("Encoding")) else { return -1 };
+            let t = th();
+            let r = (|| -> R<c_int> {
+                let e = call(t, ec, intern("find"), &[str_from(name)])?;
+                let s = str_new_class(&[], ENC_BINARY, vm().c.string);
+                let _g = root_scope();
+                root(s);
+                let s = call(t, s, intern("force_encoding"), &[e])?;
+                Ok(idx_of_ours(str_enc(s)))
+            })();
+            match r {
+                Ok(i) => i,
+                Err(_) => {
+                    t.clear_pending();
+                    -1
+                }
+            }
+        }
     }
 }
 #[no_mangle]
@@ -138,7 +214,26 @@ pub unsafe extern "C" fn rb_default_external_encoding() -> *const Encoding {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_default_internal_encoding() -> *const Encoding {
-    std::ptr::null()
+    // Encoding.default_internal (sqlite3's statement.c transcodes results to it)
+    let ec = const_get_own(vm().c.object, intern("Encoding"));
+    let v = match ec {
+        Some(c) => match call(th(), c, intern("default_internal"), &[]) {
+            Ok(v) => v,
+            Err(_) => {
+                th().clear_pending();
+                Value::NIL
+            }
+        },
+        None => Value::NIL,
+    };
+    if v.is_nil() {
+        return std::ptr::null();
+    }
+    // the C API models only UTF-8 / US-ASCII / BINARY: others (EUC-JP, ...) read as unset
+    match rb_to_encoding_index(v) {
+        i if i < 0 => std::ptr::null(),
+        i => enc_ptr(i),
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_locale_encindex() -> c_int {
@@ -156,7 +251,8 @@ pub unsafe extern "C" fn rb_enc_from_encoding(e: *const Encoding) -> Value {
     let n = match (*e).index {
         IDX_UTF8 => "UTF_8",
         IDX_ASCII => "US_ASCII",
-        _ => "BINARY",
+        IDX_BINARY => "BINARY",
+        i => return enc_obj_of_ours(ours_of_idx(i)).unwrap_or(Value::NIL),
     };
     path_lookup(&format!("Encoding::{n}")).unwrap_or(Value::NIL)
 }
@@ -172,6 +268,15 @@ pub unsafe extern "C" fn rb_enc_default_internal() -> Value {
 pub unsafe extern "C" fn rb_to_encoding_index(v: Value) -> c_int {
     if is_string(v) {
         return find_index(&str_lossy(v));
+    }
+    // an Encoding object: its own index (enc_index_of gives an object's encoding)
+    if let Some(ec) = const_get_own(vm().c.object, intern("Encoding")) {
+        if v.is_heap() && is_a(v, ec) {
+            if let Ok(n) = call(th(), v, intern("name"), &[]) {
+                return find_index(&str_lossy(n));
+            }
+            th().clear_pending();
+        }
     }
     enc_index_of(v)
 }
@@ -280,6 +385,12 @@ pub unsafe extern "C" fn rb_enc_str_coderange(s: Value) -> c_int {
 pub unsafe extern "C" fn rb_jd_enc_coderange_clear(_s: Value) {}
 #[no_mangle]
 pub unsafe extern "C" fn rb_enc_str_asciionly_p(s: Value) -> c_int {
+    // never for an ASCII-incompatible encoding (UTF-16/32: "a\0" is not ASCII text;
+    // oj dumped 'ab'.encode('UTF-16LE') raw). compat5
+    let e = enc_ptr(enc_index_of(s));
+    if !e.is_null() && (*e).ascii_compat == 0 {
+        return 0;
+    }
     str_bytes(s).is_ascii() as c_int
 }
 #[no_mangle]
@@ -423,9 +534,21 @@ pub unsafe extern "C" fn rb_str_encode(s: Value, to: Value, ecflags: c_int, opts
     ok(call_kw(th(), s, intern("encode"), &a, Value::NIL, !opts.is_nil()))
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_str_conv_enc(s: Value, _from: *const Encoding, to: *const Encoding) -> Value {
-    if to.is_null() {
+pub unsafe extern "C" fn rb_str_conv_enc(s: Value, from: *const Encoding, to: *const Encoding) -> Value {
+    if to.is_null() || !is_string(s) {
         return s;
+    }
+    // CRuby rb_str_conv_enc_opts: same encoding -> s; a 7-bit string going to an
+    // ASCII-compatible encoding is a re-tagged copy (sqlite3 column names under
+    // Encoding.default_internal: ActiveRecord base_test respect_internal_encoding); compat4
+    let fi = if from.is_null() { enc_index_of(s) } else { rb_enc_to_index(from) };
+    let ti = rb_enc_to_index(to);
+    if fi == ti {
+        return s;
+    }
+    let fp = if from.is_null() { enc_ptr(fi) } else { from };
+    if (*to).ascii_compat != 0 && !fp.is_null() && (*fp).ascii_compat != 0 && ascii_only(&str_bytes(s)[..]) {
+        return new_str(&str_bytes(s)[..], ours_of_idx(ti));
     }
     let e = rb_enc_from_encoding(to);
     match call(th(), s, intern("encode"), &[e]) {
@@ -604,8 +727,23 @@ pub unsafe extern "C" fn rb_str_tmp_new(n: c_long) -> Value {
     rb_str_new(std::ptr::null(), n)
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_enc_str_buf_cat(s: Value, p: *const c_char, n: c_long, _e: *const Encoding) -> Value {
-    rb_str_cat(s, p, n)
+pub unsafe extern "C" fn rb_enc_str_buf_cat(s: Value, p: *const c_char, n: c_long, e: *const Encoding) -> Value {
+    // string.c rb_enc_cr_str_buf_cat: an ASCII-only (or empty) receiver takes the
+    // encoding of non-ASCII bytes appended in another ASCII-compatible encoding (nokogiri
+    // html_standard_serialize builds UTF-8 into rb_str_buf_new: was left BINARY). compat5
+    let adopt = !e.is_null() && (*e).ascii_compat != 0 && n > 0 && {
+        let src = std::slice::from_raw_parts(p as *const u8, n as usize);
+        let cur = enc_index_of(s);
+        cur != rb_enc_to_index(e) && !src.is_ascii() && str_bytes(s).is_ascii() && {
+            let ce = enc_ptr(cur);
+            ce.is_null() || (*ce).ascii_compat != 0
+        }
+    };
+    let r = rb_str_cat(s, p, n);
+    if adopt {
+        rb_enc_associate(s, e);
+    }
+    r
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_str_cat(s: Value, p: *const c_char, n: c_long) -> Value {
@@ -865,23 +1003,28 @@ pub unsafe extern "C" fn rb_fstring(s: Value) -> Value {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_str_to_interned_str(s: Value) -> Value {
-    rb_str_new_frozen(s)
+    interned(rb_str_new_frozen(s))
+}
+/// The fstring-table copy of `s` (String#-@: the same object as `-"lit"`; msgpack
+/// `freeze: true` dedup specs). compat5
+unsafe fn interned(s: Value) -> Value {
+    ok(call(th(), s, intern("-@"), &[]))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_interned_str(p: *const c_char, n: c_long) -> Value {
-    freeze(rb_usascii_str_new(p, n))
+    interned(rb_usascii_str_new(p, n))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_interned_str_cstr(p: *const c_char) -> Value {
-    freeze(rb_usascii_str_new_cstr(p))
+    interned(rb_usascii_str_new_cstr(p))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_enc_interned_str(p: *const c_char, n: c_long, e: *const Encoding) -> Value {
-    freeze(rb_enc_str_new(p, n, if e.is_null() { enc_ptr(IDX_BINARY) } else { e }))
+    interned(rb_enc_str_new(p, n, if e.is_null() { enc_ptr(IDX_BINARY) } else { e }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_enc_interned_str_cstr(p: *const c_char, e: *const Encoding) -> Value {
-    freeze(rb_enc_str_new_cstr(p, if e.is_null() { enc_ptr(IDX_BINARY) } else { e }))
+    interned(rb_enc_str_new_cstr(p, if e.is_null() { enc_ptr(IDX_BINARY) } else { e }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_jd_str_from_buf(p: *const c_char, n: c_long) -> Value {
@@ -944,8 +1087,9 @@ pub unsafe extern "C" fn rb_id2name(id: ID) -> *const c_char {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_id2str(id: ID) -> Value {
-    let b = sym_bytes(id2sym(id));
-    freeze(new_str(b, if b.is_ascii() { ENC_ASCII } else { ENC_UTF8 }))
+    // Symbol#name: frozen, with the symbol's own encoding (a Shift_JIS or binary symbol
+    // was reported as UTF-8: msgpack format_spec). compat5
+    ok(call(th(), id2sym(id), intern("name"), &[]))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_sym2str(s: Value) -> Value {

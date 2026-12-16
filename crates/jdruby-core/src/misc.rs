@@ -23,7 +23,7 @@ pub fn set_last_status(s: i64) {
 }
 fn clock_gettime(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let id = expect_int(th, a[0])?;
-    let unit = if a.len() > 1 { sym_str(a[1]).to_string() } else { "float_second".into() };
+    let unit = if a.len() > 1 && !a[1].is_nil() { if a[1].is_static_sym() { sym_str(a[1]).to_string() } else { let s = inspect_str(th, a[1])?; return Err(th.arg_error(format!("unexpected unit: {s}"))) } } else { "float_second".into() };
     let t = if id == 0 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
     } else {
@@ -38,7 +38,8 @@ fn clock_gettime(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
         "second" => fix(t.as_secs() as i64),
         "float_millisecond" => float_new(t.as_secs_f64() * 1e3),
         "float_microsecond" => float_new(t.as_secs_f64() * 1e6),
-        _ => float_new(t.as_secs_f64()),
+        "float_second" => float_new(t.as_secs_f64()),
+        u => return Err(th.arg_error(format!("unexpected unit: {u}"))),
     })
 }
 #[repr(C)]
@@ -153,8 +154,8 @@ fn gc_stat_pairs() -> Vec<(&'static str, i64)> {
     ]
 }
 fn init_gc_surface(gc: Value) {
-    def_s(gc, "start", -1, |th, _, _, _| { let _ = th.take_kw(); jdruby_gc::collect(true); Ok(Value::NIL) });
-    def(gc, "garbage_collect", -1, |th, _, _, _| { let _ = th.take_kw(); jdruby_gc::collect(true); Ok(Value::NIL) });
+    def_s(gc, "start", -1, |th, _, _, _| { let _ = th.take_kw(); jdruby_gc::collect(true); fin::run_pending(th)?; Ok(Value::NIL) });
+    def(gc, "garbage_collect", -1, |th, _, _, _| { let _ = th.take_kw(); jdruby_gc::collect(true); fin::run_pending(th)?; Ok(Value::NIL) });
     def_s(gc, "count", 0, |_, _, _, _| { let st = jdruby_gc::stats(); Ok(fix((st.young_collections + st.full_collections) as i64)) });
     // the collector cannot be switched off; the flag is tracked for the API
     def_s(gc, "enable", 0, |_, _, _, _| Ok(bool_v(gcs::set(&gcs::DISABLED, false))));
@@ -205,7 +206,47 @@ fn init_gc_surface(gc: Value) {
             Some(_) => Err(th.type_error("non-hash or symbol given")),
         }
     });
-    def_s(gc, "stat_heap", -1, |_, _, _, _| Ok(hash_new()));
+    // GC.stat_heap: CRuby's five size pools (slot sizes 40..640) with its keys; JDGC has no
+    // size pools, so only slot_size is meaningful (counters read 0)
+    def_s(gc, "stat_heap", -1, |th, _, a, _| {
+        check_args(th, a, 0, 2)?;
+        const KEYS: [&str; 11] = ["slot_size", "heap_live_slots", "heap_free_slots", "heap_final_slots", "heap_eden_pages", "heap_eden_slots", "total_allocated_pages", "force_major_gc_count", "force_incremental_marking_finish_count", "total_allocated_objects", "total_freed_objects"];
+        let one = |th: &mut Thread, i: i64| -> R<Value> {
+            let h = hash_new();
+            let _g = root_scope();
+            root(h);
+            for k in KEYS {
+                hash_set(th, h, intern(k), fix(if k == "slot_size" { 40 << i } else { 0 }))?;
+            }
+            Ok(h)
+        };
+        match a.first().copied() {
+            None | Some(Value::NIL) => {
+                let all = hash_new();
+                let _g = root_scope();
+                root(all);
+                for i in 0..5 {
+                    let h = one(th, i)?;
+                    hash_set(th, all, fix(i), h)?;
+                }
+                Ok(all)
+            }
+            Some(i) => {
+                let i = expect_int(th, i)?;
+                if !(0..5).contains(&i) {
+                    return Err(th.arg_error("size pool index out of range"));
+                }
+                let h = one(th, i)?;
+                match a.get(1).copied() {
+                    Some(k) if k.is_static_sym() => match KEYS.iter().find(|x| intern(x) == k) {
+                        Some(x) => Ok(fix(if *x == "slot_size" { 40 << i } else { 0 })),
+                        None => Err(th.arg_error(format!("unknown key: {}", sym_str(k)))),
+                    },
+                    _ => Ok(h),
+                }
+            }
+        }
+    });
     def_s(gc, "config", -1, |th, _, a, _| {
         check_args(th, a, 0, 1)?;
         let cur = |th: &mut Thread| -> R<Value> { let h = hash_new(); hash_set(th, h, intern("implementation"), str_from("jdruby"))?; Ok(h) };
@@ -341,34 +382,12 @@ pub fn init(args: &[String]) {
     gvar_readonly("$$", |_| Ok(fix(std::process::id() as i64)));
     // ObjectSpace / GC
     let os = c.object_space;
-    def_mf(os, "garbage_collect", -1, |_, _, _, _| { jdruby_gc::collect(true); Ok(Value::NIL) });
+    def_mf(os, "garbage_collect", -1, |th, _, _, _| { jdruby_gc::collect(true); fin::run_pending(th)?; Ok(Value::NIL) });
     def_mf(os, "count_objects", -1, crate::kernel::os_count_objects);
     def_mf(os, "each_object", -1, crate::kernel::os_each_object);
-    def_mf(os, "define_finalizer", -1, |_, _, a, _| Ok(ary_new(vec![Value::fixnum(0), arg(a, 1)])));
-    def_mf(os, "undefine_finalizer", 1, |_, _, a, _| Ok(a[0]));
-    let wm = define_class_under(os, "WeakMap", c.object);
-    include_module(main_thread(), wm, c.enumerable).ok();
-    let wmh = |th: &mut Thread, s: Value| -> R<Value> { let h = ivar_get(s, intern("__h")); if is_hash(h) { return Ok(h); } let h = hash_new(); call_str(th, h, "compare_by_identity", &[])?; ivar_set_raw(s, intern("__h"), h); Ok(h) };
-    let _ = wmh;
-    def(wm, "[]=", 2, |th, s, a, _| { let h = { let h = ivar_get(s, intern("__h")); if is_hash(h) { h } else { let h = hash_new(); call_str(th, h, "compare_by_identity", &[])?; ivar_set_raw(s, intern("__h"), h); h } }; hash_set(th, h, a[0], a[1])?; Ok(a[1]) });
-    def(wm, "[]", 1, |th, s, a, _| { let h = ivar_get(s, intern("__h")); if !is_hash(h) { return Ok(Value::NIL); } Ok(hash_get(th, h, a[0])?.unwrap_or(Value::NIL)) });
-    for (n, m) in [("key?", "key?"), ("include?", "key?"), ("member?", "key?"), ("size", "size"), ("length", "size"), ("keys", "keys"), ("values", "values"), ("delete", "delete")] {
-        let f: RFn = match m {
-            "key?" => |th, s, a, _| { let h = ivar_get(s, intern("__h")); if !is_hash(h) { return Ok(Value::FALSE); } call_str(th, h, "key?", a) },
-            "size" => |_, s, _, _| { let h = ivar_get(s, intern("__h")); Ok(usz(if is_hash(h) { hash_len(h) } else { 0 })) },
-            "keys" => |th, s, _, _| { let h = ivar_get(s, intern("__h")); if !is_hash(h) { return Ok(ary_new(vec![])); } call_str(th, h, "keys", &[]) },
-            "values" => |th, s, _, _| { let h = ivar_get(s, intern("__h")); if !is_hash(h) { return Ok(ary_new(vec![])); } call_str(th, h, "values", &[]) },
-            _ => |th, s, a, _| { let h = ivar_get(s, intern("__h")); if !is_hash(h) { return Ok(Value::NIL); } call_str(th, h, "delete", a) },
-        };
-        def(wm, n, if m == "key?" || m == "delete" { 1 } else { 0 }, f);
-    }
-    def(wm, "each", 0, |th, s, _, b| { let h = ivar_get(s, intern("__h")); if is_hash(h) { for (k, v) in hash_pairs(h) { yield_(th, b, &[k, v])?; } } Ok(s) });
-    // each_key/each_value/each_pair delegate to the backing Hash with the block
-    // (activerecord's connection pool reaper uses WeakMap#each_key)
-    def(wm, "each_pair", 0, |th, s, _, b| { let h = ivar_get(s, intern("__h")); if is_hash(h) { call_blk(th, h, intern("each_pair"), &[], b)?; } Ok(s) });
-    def(wm, "each_key", 0, |th, s, _, b| { let h = ivar_get(s, intern("__h")); if is_hash(h) { call_blk(th, h, intern("each_key"), &[], b)?; } Ok(s) });
-    def(wm, "each_value", 0, |th, s, _, b| { let h = ivar_get(s, intern("__h")); if is_hash(h) { call_blk(th, h, intern("each_value"), &[], b)?; } Ok(s) });
-    def(wm, "inspect", 0, |_, s, _, _| Ok(str_from(format!("#<ObjectSpace::WeakMap:0x{:016x}>", s.0))));
+    def_mf(os, "define_finalizer", -1, fin::define);
+    def_mf(os, "undefine_finalizer", 1, fin::undefine);
+    crate::weakmap::init(); // ObjectSpace::WeakMap (weak keys and values)
     // Signal
     let sg = c.signal;
     const SIGS: [(&str, i64); 31] = [("EXIT", 0), ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ILL", 4), ("TRAP", 5), ("ABRT", 6), ("IOT", 6), ("BUS", 7), ("FPE", 8), ("KILL", 9), ("USR1", 10), ("SEGV", 11), ("USR2", 12), ("PIPE", 13), ("ALRM", 14), ("TERM", 15), ("STKFLT", 16), ("CHLD", 17), ("CLD", 17), ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22), ("URG", 23), ("XCPU", 24), ("XFSZ", 25), ("VTALRM", 26), ("PROF", 27), ("WINCH", 28)];
@@ -376,28 +395,137 @@ pub fn init(args: &[String]) {
     def_mf(sg, "signame", 1, |th, _, a, _| { let n = expect_int(th, a[0])?; Ok(SIGS.iter().find(|x| x.1 == n).map_or(Value::NIL, |x| str_from(x.0))) });
     let trap: RFn = |th, _, a, b| {
         check_args(th, a, 1, 2)?;
-        let name = if is_integer(a[0]) { expect_int(th, a[0])?.to_string() } else { str_lossy(to_s(th, a[0])?).trim_start_matches("SIG").to_string() };
-        let known = SIGS.iter().any(|x| x.0 == name || x.1.to_string() == name);
-        if !known {
-            return Err(th.arg_error(format!("unsupported signal 'SIG{}'", name)));
+        // signal.c trap_signm: Integer / Symbol / String (#to_str), "SIG" prefix optional
+        let all = |n: &str| SIGS.iter().map(|x| (x.0, x.1)).chain([("IO", 29), ("POLL", 29), ("PWR", 30), ("SYS", 31)]).find(|x| x.0 == n);
+        let (name, num): (String, i64) = if is_integer(a[0]) {
+            let n = expect_int(th, a[0])?;
+            if !(0..65).contains(&n) {
+                return Err(th.arg_error(format!("invalid signal number ({})", n)));
+            }
+            let nm = SIGS.iter().find(|x| x.1 == n).map(|x| x.0.to_string()).unwrap_or_else(|| n.to_string());
+            (nm, n)
+        } else {
+            let s = if a[0].is_static_sym() || is_symbol(a[0]) {
+                sym_str(a[0]).to_string()
+            } else if is_string(a[0]) {
+                str_lossy(a[0])
+            } else if respond_to(a[0], intern("to_str"), true) {
+                let v = call_str(th, a[0], "to_str", &[])?;
+                str_lossy(expect_str(th, v)?)
+            } else {
+                return Err(th.arg_error(format!("bad signal type {}", class_name(obj_class(a[0])))));
+            };
+            if s.starts_with('-') {
+                return Err(th.arg_error(format!("negative signal name: {}", s)));
+            }
+            let n = s.strip_prefix("SIG").unwrap_or(&s).to_string();
+            match all(&n) {
+                Some((nm, v)) => (nm.to_string(), v),
+                None => return Err(th.arg_error(format!("unsupported signal 'SIG{}'", n))),
+            }
+        };
+        if matches!(num, 9 | 19) {
+            return Err(crate::exception::raise_errno_at(th, 22, "", &format!("SIG{}", name)));
         }
-        if name == "KILL" || name == "STOP" || name == "9" || name == "19" {
+        if matches!(num, 4 | 7 | 8 | 11 | 26) {
             return Err(th.arg_error(format!("can't trap reserved signal: SIG{}", name)));
         }
+        // signal.c trap_handler: command strings normalised, nil ignores
+        let new = if a.len() > 1 { a[1] } else { b };
+        let cmd = if new.is_static_sym() || is_symbol(new) { Some(sym_str(new).to_string()) } else if is_string(new) { Some(str_lossy(new)) } else { None };
+        let stored = match cmd.as_deref() {
+            Some("SIG_IGN" | "IGNORE" | "") => str_from("IGNORE"),
+            Some("SIG_DFL" | "DEFAULT") => str_from("DEFAULT"),
+            Some("SYSTEM_DEFAULT") => str_from("SYSTEM_DEFAULT"),
+            Some("EXIT") => str_from("EXIT"),
+            Some(_) => new,
+            None => new,
+        };
         let store = { let h = ivar_get(vm().c.signal, intern("__traps")); if is_hash(h) { h } else { let h = hash_new(); ivar_set_raw(vm().c.signal, intern("__traps"), h); h } };
         let key = str_from(&name);
-        let old = hash_get(th, store, key)?.unwrap_or(str_from("DEFAULT"));
-        let new = if a.len() > 1 { a[1] } else { b };
-        hash_set(th, store, key, new)?;
-        if name == "EXIT" || name == "0" {
-            if is_proc(new) {
-                vm().at_exit.push(new);
+        let initial = match num {
+            0 => Value::NIL,
+            1 | 2 | 3 | 10 | 12 | 14 | 15 | 17 => str_from("DEFAULT"),
+            6 | 13 | 31 => Value::NIL,
+            _ => str_from("SYSTEM_DEFAULT"),
+        };
+        // a disposition inherited as SIG_IGN (nohup, setsid shells) is reported as
+        // "IGNORE", as CRuby's trap returns the OS old handler (compat5)
+        let initial = if !initial.is_nil() && unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(num as i32, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
+        } { str_from("IGNORE") } else { initial };
+        let old = match hash_get(th, store, key)? {
+            Some(v) => v,
+            None => initial,
+        };
+        hash_set(th, store, key, stored)?;
+        // aliases share the number (CLD/CHLD, IOT/ABRT, POLL/IO)
+        for (n2, v2) in SIGS.iter().map(|x| (x.0, x.1)).chain([("IO", 29), ("POLL", 29)]) {
+            if v2 == num && n2 != name {
+                hash_set(th, store, str_from(n2), stored)?;
             }
         }
-        Ok(if old.is_nil() { str_from("DEFAULT") } else { old })
+        if num == 0 {
+            // trap(:EXIT): runs at exit before the at_exit handlers
+            static mut EXIT_HOOK: bool = false;
+            if unsafe { !EXIT_HOOK } {
+                unsafe { EXIT_HOOK = true };
+                let top = vm().main_obj;
+                let pr = call_str(th, top, "eval", &[str_from("proc { Signal.__jd_run_trap(0) }")])?;
+                crate::kernel::pin_at_exit(pr);
+            }
+        } else {
+            os_trap(th, num as i32, if stored.is_nil() { str_from("IGNORE") } else { stored })?;
+        }
+        Ok(old)
     };
     def_mf(sg, "trap", -1, trap);
     def_mf(vm().c.kernel, "trap", -1, trap);
+    // used by lib/jdruby/signals.rb (the trap dispatcher thread)
+    def_s(sg, "__jd_sigpipe", 0, |_, _, _, _| Ok(fix(SIG_RFD.load(std::sync::atomic::Ordering::Relaxed) as i64)));
+    // the dispatcher thread hands the signal to the main thread, which runs the handler
+    def_s(sg, "__jd_queue_main", 1, |th, _, a, _| {
+        let n = expect_int(th, a[0])? as i32;
+        jdruby_runtime::sched::sched_queue_main_trap(n);
+        Ok(Value::NIL)
+    });
+    unsafe {
+        jdruby_runtime::sched::TRAP_HOOK = Some(|th, n| {
+            let sg = vm().c.signal;
+            call(th, sg, intern("__jd_run_trap"), &[fix(n as i64)]).map(|_| ())
+        });
+    }
+    def_s(sg, "__jd_run_trap", 1, |th, _, a, _| {
+        let n = expect_int(th, a[0])?;
+        let traps = ivar_get(vm().c.signal, intern("__traps"));
+        let mut h = Value::NIL;
+        if is_hash(traps) {
+            let name = SIGS.iter().find(|x| x.1 == n).map(|x| x.0).unwrap_or("");
+            for k in [str_from(name), str_from(n.to_string())] {
+                if let Some(v) = hash_get(th, traps, k)? {
+                    h = v;
+                }
+            }
+        }
+        if is_proc(h) {
+            call_proc(th, h, &[fix(n)], Value::NIL)?;
+        } else if is_string(h) && str_lossy(h) == "EXIT" {
+            let e = call(th, vm().c.system_exit, sym::NEW, &[])?;
+            return Err(raise_value(th, e));
+        } else if !h.is_nil() && !is_string(h) {
+            call(th, h, intern("call"), &[fix(n)])?;
+        }
+        Ok(Value::NIL)
+    });
+    def_s(sg, "__jd_hide_thread", 1, |_, _, a, _| {
+        let all = ivar_get(vm().c.thread, intern("__all"));
+        if is_array(all) {
+            let keep: Vec<Value> = ary_ref(all).iter().copied().filter(|&t| t != a[0]).collect();
+            ary_replace(all, keep);
+        }
+        Ok(Value::NIL)
+    });
     init_gc_surface(c.gc);
     init_weak_key_map(os);
     // ENV: a Hash snapshot with write-through for []=/delete
@@ -435,9 +563,30 @@ pub fn init(args: &[String]) {
     });
     def(esc, "store", 2, |th, s, a, _| call_str(th, s, "[]=", a));
     def(esc, "delete", 1, |th, s, a, _| { let k = expect_string(th, a[0])?; if !k.is_empty() && !k.contains(['=', '\0']) { unsafe { std::env::remove_var(&k) }; } let r = hash_delete(th, s, a[0])?.unwrap_or(Value::NIL); env_changed(&k); Ok(r) });
+    // the other mutating Hash methods run on a copy whose result becomes ENV and the
+    // process environment (children, getenv): ENV.replace in Bundler.with_unbundled_env
+    for (m, ar) in [("replace", 1), ("update", -1), ("merge!", -1), ("clear", 0), ("shift", 0),
+                    ("delete_if", 0), ("reject!", 0), ("select!", 0), ("filter!", 0), ("keep_if", 0)] {
+        def(esc, m, ar, |th, s, a, b| {
+            let me = rme(frame_me(th.frame()));
+            let name = if me.orig_name.is_nil() { me.name } else { me.orig_name };
+            // blockless iterators: an Enumerator over ENV itself (one over the copy would
+            // change only the copy; ruby/spec env delete_if/select! "through enumerator")
+            if b.is_nil() && matches!(sym_str(name), "delete_if" | "reject!" | "select!" | "filter!" | "keep_if") {
+                return crate::util::enum_for(th, s, sym_str(name), a);
+            }
+            let _g = root_scope();
+            let h = root({ let h = hash_new(); hash_copy_into(h, s); h });
+            let r = call_blk(th, h, name, a, b)?;
+            env_sync(th, s, h)?;
+            Ok(if r == h { s } else { r })
+        });
+    }
     def(esc, "inspect", 0, |th, s, _, _| crate::hash::hash_inspect(th, s));
     def(esc, "to_s", 0, |_, _, _, _| Ok(str_from("ENV")));
     def(esc, "to_h", 0, |_, s, _, _| { let h = hash_new(); hash_copy_into(h, s); Ok(h) });
+    // a copy, as CRuby (Bundler.with_env: backup = ENV.to_hash; ENV.replace(env) ... restore)
+    def(esc, "to_hash", 0, |_, s, _, _| { let h = hash_new(); hash_copy_into(h, s); Ok(h) });
     const_set(c.object, intern("ENV"), env);
     // ARGV / program globals
     let argv = ary_collect(args.iter().map(|a| str_from(a)));
@@ -576,7 +725,39 @@ pub fn init(args: &[String]) {
         ("subtract", 1, |th, s, a, _| { check_frozen(th, s)?; let h = set_h(s); for x in set_arg_items(th, a[0])? { hash_delete(th, h, x)?; } Ok(s) }),
         ("classify", 0, |th, s, _, b| { need_block!(th, b, s, "classify", &[]); let out = hash_new(); for x in set_items(s) { let k = yield1(th, b, x)?; let cur = match hash_get(th, out, k)? { Some(v) => v, None => { let n = set_from(th, &[])?; hash_set(th, out, k, n)?; n } }; let ch = set_h(cur); hash_set(th, ch, x, Value::TRUE)?; } Ok(out) }),
         ("divide", 0, |th, s, _, b| { need_block!(th, b, s, "divide", &[]); let h = call_blk(th, s, intern("classify"), &[], b)?; let vals: Vec<Value> = hash_pairs(h).into_iter().map(|p| p.1).collect(); set_from(th, &vals) }),
-        ("flatten", 0, |th, s, _, _| { let out = set_from(th, &[])?; let oh = set_h(out); let mut stack = set_items(s); stack.reverse(); while let Some(x) = stack.pop() { if is_kind(x, Kind::Object) && is_a(x, vm().c.set) { let mut inner = set_items(x); inner.reverse(); stack.extend(inner); } else { hash_set(th, oh, x, Value::TRUE)?; } } Ok(out) }),
+        ("flatten", 0, |th, s, _, _| {
+            // depth-first; a Set reached again on the current path is recursive (CRuby)
+            fn walk(th: &mut Thread, oh: Value, s: Value, path: &mut Vec<Value>) -> R<()> {
+                if path.contains(&s) {
+                    return Err(th.arg_error("tried to flatten recursive Set"));
+                }
+                path.push(s);
+                for x in set_items(s) {
+                    if is_kind(x, Kind::Object) && is_a(x, vm().c.set) {
+                        walk(th, oh, x, path)?;
+                    } else {
+                        hash_set(th, oh, x, Value::TRUE)?;
+                    }
+                }
+                path.pop();
+                Ok(())
+            }
+            let out = set_from(th, &[])?;
+            let oh = set_h(out);
+            if call_str(th, set_h(s), "compare_by_identity?", &[])?.truthy() {
+                call_str(th, oh, "compare_by_identity", &[])?;
+            }
+            walk(th, oh, s, &mut vec![])?;
+            Ok(out)
+        }),
+        ("flatten!", 0, |th, s, _, _| {
+            if !set_items(s).iter().any(|&x| is_kind(x, Kind::Object) && is_a(x, vm().c.set)) {
+                return Ok(Value::NIL);
+            }
+            let f = call_str(th, s, "flatten", &[])?;
+            call_str(th, s, "replace", &[f])?;
+            Ok(s)
+        }),
         ("join", -1, |th, s, a, _| { let arr = ary_collect(set_items(s).into_iter()); call_str(th, arr, "join", a) }),
         ("compare_by_identity", 0, |th, s, _, _| { let h = set_h(s); call_str(th, h, "compare_by_identity", &[])?; Ok(s) }),
         ("compare_by_identity?", 0, |th, s, _, _| { let h = set_h(s); call_str(th, h, "compare_by_identity?", &[]) }),
@@ -669,11 +850,146 @@ pub fn init(args: &[String]) {
         let full = if p.exists() { std::path::PathBuf::from(canon(p)) } else { p.to_path_buf() };
         Ok(str_from(&full.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| ".".into())))
     });
+    // the syslog gem's C extension (lib/syslog.rb requires 'syslog_ext'): natives here,
+    // the Syslog module in lib/jdruby/syslog_ext.rb
+    vm().builtin_features.insert("syslog_ext".into(), |th| {
+        let m = define_module("JDSyslog");
+        def_s(m, "openlog", 3, |th, _, a, _| {
+            let id = std::ffi::CString::new(expect_string(th, a[0])?.replace('\0', "")).unwrap();
+            let (o, f) = (expect_int(th, a[1])? as i32, expect_int(th, a[2])? as i32);
+            // openlog keeps the pointer: the ident lives until the next openlog
+            static mut IDENT: Option<std::ffi::CString> = None;
+            unsafe {
+                libc::openlog(id.as_ptr(), o, f);
+                *(&raw mut IDENT) = Some(id);
+            }
+            Ok(Value::NIL)
+        });
+        def_s(m, "syslog", 2, |th, _, a, _| {
+            let pri = expect_int(th, a[0])? as i32;
+            let msg = std::ffi::CString::new(expect_string(th, a[1])?.replace('\0', "")).unwrap();
+            unsafe { libc::syslog(pri, c"%s".as_ptr(), msg.as_ptr()) };
+            Ok(Value::NIL)
+        });
+        def_s(m, "closelog", 0, |_, _, _, _| { unsafe { libc::closelog() }; Ok(Value::NIL) });
+        def_s(m, "setlogmask", 1, |th, _, a, _| { let v = expect_int(th, a[0])? as i32; Ok(fix(unsafe { libc::setlogmask(v) } as i64)) });
+        call(th, vm().c.kernel, intern("require"), &[str_from("jdruby/syslog_ext")])?;
+        Ok(())
+    });
     for f in ["enumerator", "rational", "complex", "thread", "fiber", "ruby2_keywords", "stringio_dummy"] {
         vm().builtin_features.insert(f.into(), |_| Ok(()));
     }
 }
 
+// ---- OS signal delivery for Signal.trap ----------------------------------------------------
+static SIG_RFD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static SIG_WFD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+/// The OS handler: async-signal-safe, it only writes the signal number to the self-pipe
+/// read by lib/jdruby/signals.rb.
+extern "C" fn jd_trap_handler(sig: libc::c_int) {
+    unsafe {
+        let e = *libc::__errno_location();
+        let fd = SIG_WFD.load(std::sync::atomic::Ordering::Relaxed);
+        if fd >= 0 {
+            let b = [sig as u8];
+            let _ = libc::write(fd, b.as_ptr() as *const libc::c_void, 1);
+        }
+        *libc::__errno_location() = e;
+    }
+}
+/// In a forked child: the dispatcher thread did not survive the fork (sched_after_fork)
+/// and the self-pipe is shared with the parent, so give the child its own pipe and
+/// dispatcher (trap handlers keep working there: Process.wait specs, Puma workers).
+pub fn signals_after_fork(th: &mut Thread) -> R<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if SIG_WFD.load(Relaxed) < 0 {
+        return Ok(());
+    }
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Ok(());
+    }
+    unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::fcntl(fds[1], libc::F_GETFL) | libc::O_NONBLOCK) };
+    let (r, w) = (SIG_RFD.swap(fds[0], Relaxed), SIG_WFD.swap(fds[1], Relaxed));
+    unsafe {
+        libc::close(r);
+        libc::close(w);
+    }
+    let jd = const_get_own(vm().c.object, intern("JDRuby"));
+    if let Some(m) = jd.and_then(|m| const_get_own(m, intern("SignalDispatch"))) {
+        call(th, m, intern("start"), &[])?;
+    }
+    Ok(())
+}
+/// Installs the OS disposition for `sig` after Signal.trap(sig, handler): a proc (or a
+/// command string other than IGNORE/DEFAULT) is delivered through the dispatcher thread;
+/// "IGNORE"/"SIG_IGN"/"" ignores; "DEFAULT"/"SIG_DFL"/"SYSTEM_DEFAULT"/nil restores.
+fn os_trap(th: &mut Thread, sig: i32, h: Value) -> R<()> {
+    // the runtime owns SEGV/BUS; ILL/FPE/VTALRM stay as they are
+    if matches!(sig, 4 | 7 | 8 | 11 | 26) {
+        return Ok(());
+    }
+    let cmd = if is_string(h) { Some(str_lossy(h)) } else { None };
+    let disp = match cmd.as_deref() {
+        _ if h.is_nil() => libc::SIG_DFL,
+        Some("IGNORE" | "SIG_IGN" | "") => libc::SIG_IGN,
+        Some("DEFAULT" | "SIG_DFL" | "SYSTEM_DEFAULT") => libc::SIG_DFL,
+        _ => {
+            if SIG_WFD.load(std::sync::atomic::Ordering::Relaxed) < 0 {
+                let mut fds = [0 as libc::c_int; 2];
+                if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                    return Err(crate::exception::raise_errno_code(th, unsafe { *libc::__errno_location() }, "pipe"));
+                }
+                // the handler must never block; the reader waits through the scheduler
+                unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::fcntl(fds[1], libc::F_GETFL) | libc::O_NONBLOCK) };
+                SIG_RFD.store(fds[0], std::sync::atomic::Ordering::Relaxed);
+                SIG_WFD.store(fds[1], std::sync::atomic::Ordering::Relaxed);
+                call(th, vm().c.kernel, intern("require"), &[str_from("jdruby/signals")])?;
+            }
+            jd_trap_handler as usize
+        }
+    };
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = disp;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(sig, &sa, std::ptr::null_mut());
+    }
+    Ok(())
+}
+/// ENV := `h` (validated String pairs) and the process environment to match.
+fn env_sync(th: &mut Thread, env: Value, h: Value) -> R<()> {
+    let mut pairs = Vec::new();
+    for (k, v) in hash_pairs(h) {
+        let ks = expect_string(th, k)?;
+        let vs = expect_string(th, v)?;
+        if ks.contains('\0') || vs.contains('\0') {
+            return Err(th.arg_error("bad environment variable name: contains null byte"));
+        }
+        if ks.is_empty() || ks.contains('=') {
+            return Err(th.raise(crate::exception::errno_class(libc::EINVAL), format!("Invalid argument - setenv({})", ks)));
+        }
+        pairs.push((ks, vs));
+    }
+    let want: std::collections::HashMap<&str, &str> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        if !want.contains_key(k.as_str()) && !k.is_empty() && !k.contains(['=', '\0']) {
+            unsafe { std::env::remove_var(&k) };
+            env_changed(&k);
+        }
+    }
+    hash_clear(env);
+    for (k, v) in &pairs {
+        if std::env::var(k).ok().as_deref() != Some(v.as_str()) {
+            unsafe { std::env::set_var(k, v) };
+            env_changed(k);
+        }
+        hash_set(th, env, freeze(str_from(k)), freeze(str_from(v)))?;
+    }
+    Ok(())
+}
 /// ENV["TZ"] changes must reach localtime_r (glibc reads TZ once unless tzset is called)
 fn env_changed(k: &str) {
     if k == "TZ" {
@@ -693,6 +1009,10 @@ fn env_changed(k: &str) {
 /// Our replacements always come before the reference copy.
 pub fn default_load_path() -> Vec<String> {
     use std::path::PathBuf;
+    // AOT executable: its embedded library directories only (cg18)
+    if let Some(v) = jdruby_runtime::vfs::load_path() {
+        return v.clone();
+    }
     let mut out: Vec<String> = vec![];
     let mut add = |p: PathBuf| {
         if p.is_dir() {
@@ -716,4 +1036,124 @@ pub fn default_load_path() -> Vec<String> {
     add(repo.join("lib"));
     add(repo.join("..").join("stdlib-4.0"));
     out
+}
+
+/// ObjectSpace.define_finalizer / undefine_finalizer (compat4: they were no-ops, so
+/// Tempfiles were never removed by GC: rack-test uploaded_file_spec).
+///
+/// Objects with finalizers are kept by address in `ENTRIES` (not traced: weak); after
+/// each collection a weak callback moves the entries of dead objects to `PENDING` and
+/// rewrites the addresses of evacuated survivors. Pending procs run (with the object id)
+/// after GC.start / GC.garbage_collect / ObjectSpace.garbage_collect and at the next
+/// define_finalizer, outside the collector. The procs and ids are rooted.
+pub mod fin {
+    use crate::util::*;
+    use jdruby_runtime::*;
+    struct Entry {
+        obj: Value,
+        id: Value,
+        procs: Vec<Value>,
+    }
+    static mut ENTRIES: Vec<Entry> = Vec::new();
+    static mut PENDING: Vec<(Value, Vec<Value>)> = Vec::new();
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    fn entries() -> &'static mut Vec<Entry> {
+        unsafe { &mut *(&raw mut ENTRIES) }
+    }
+    fn pending() -> &'static mut Vec<(Value, Vec<Value>)> {
+        unsafe { &mut *(&raw mut PENDING) }
+    }
+    unsafe fn roots(v: &mut jdruby_gc::Visitor) {
+        for e in entries().iter_mut() {
+            v.visit_slot(&mut e.id);
+            for p in e.procs.iter_mut() {
+                v.visit_slot(p);
+            }
+        }
+        for (id, ps) in pending().iter_mut() {
+            v.visit_slot(id);
+            for p in ps.iter_mut() {
+                v.visit_slot(p);
+            }
+        }
+    }
+    unsafe fn weak(cx: &jdruby_gc::WeakCtx) {
+        let es = entries();
+        let mut i = 0;
+        while i < es.len() {
+            if cx.is_alive(es[i].obj) {
+                es[i].obj = cx.forwarded(es[i].obj);
+                i += 1;
+            } else {
+                let e = es.swap_remove(i);
+                pending().push((e.id, e.procs));
+            }
+        }
+    }
+    fn init() {
+        ONCE.call_once(|| {
+            jdruby_gc::add_root_provider(roots);
+            jdruby_gc::add_weak_callback(weak);
+            // CRuby runs every remaining finalizer at exit (after at_exit handlers),
+            // before stdout is flushed by the next hook
+            vm().shutdown_hooks.insert(0, run_all);
+        });
+    }
+    fn run_all(th: &mut Thread) {
+        let es = std::mem::take(entries());
+        for e in es {
+            pending().push((e.id, e.procs));
+        }
+        // finalizers registered first run first at exit (CRuby: in table order)
+        pending().reverse();
+        let _ = run_pending(th);
+    }
+    pub fn define(th: &mut Thread, _s: Value, a: &[Value], b: Value) -> R {
+        if a.is_empty() || a.len() > 2 {
+            return Err(th.arg_error(format!("wrong number of arguments (given {}, expected 1..2)", a.len())));
+        }
+        let obj = a[0];
+        let p = if a.len() > 1 { a[1] } else { b };
+        if p.is_nil() && a.len() < 2 {
+            return Err(th.arg_error("tried to create Proc object without a block"));
+        }
+        if !respond_to(p, intern("call"), true) {
+            let cn = class_name(obj_class(p));
+            return Err(th.arg_error(format!("wrong type argument {} (should be callable)", cn)));
+        }
+        if !obj.is_heap() {
+            return Err(th.arg_error(format!("cannot define finalizer for {}", class_name(obj_class(obj)))));
+        }
+        if is_frozen(obj) {
+            return Err(raise_frozen(th, obj));
+        }
+        init();
+        run_pending(th)?;
+        let id = object_id(obj);
+        unsafe { jdruby_gc::set_finalizable(obj.as_ptr()) };
+        // one entry per call (no search: define_finalizer stays O(1) with many
+        // finalizable objects; an object's procs still run in definition order)
+        entries().push(Entry { obj, id, procs: vec![p] });
+        Ok(ary_new(vec![Value::fixnum(0), p]))
+    }
+    pub fn undefine(_th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+        entries().retain(|e| e.obj != a[0]);
+        Ok(a[0])
+    }
+    /// Runs the procs of objects found dead (exceptions in them are ignored, as in CRuby).
+    pub fn run_pending(th: &mut Thread) -> R<()> {
+        loop {
+            let Some((id, ps)) = pending().pop() else { return Ok(()) };
+            let _g = root_scope();
+            root(id);
+            for &p in ps.iter() {
+                root(p);
+            }
+            for p in ps {
+                if call(th, p, intern("call"), &[id]).is_err() {
+                    th.clear_pending();
+                }
+            }
+        }
+    }
 }

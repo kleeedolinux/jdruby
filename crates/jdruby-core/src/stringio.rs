@@ -11,18 +11,35 @@ pub struct Sio {
     pub closed_r: bool,
     pub closed_w: bool,
     pub append: bool,
+    /// After reopen(other_strio): the StringIO whose state this one shares (strio_copy
+    /// shares the struct, so reads/writes on either move the same position).
+    pub link: Value,
 }
 impl Payload for Sio {
     fn trace(&mut self, v: &mut Visitor) {
         v.visit_slot(&mut self.s);
+        v.visit_slot(&mut self.link);
     }
+}
+fn sio_own(v: Value) -> Option<&'static mut Sio> {
+    let mut x = typed::<Sio>(v)?;
+    for _ in 0..64 {
+        if x.link.is_nil() {
+            break;
+        }
+        match typed::<Sio>(x.link) {
+            Some(y) => x = y,
+            None => break,
+        }
+    }
+    Some(x)
 }
 static SIO_CLASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn sio_class() -> Value {
     Value(SIO_CLASS.load(std::sync::atomic::Ordering::Relaxed))
 }
 fn sio(th: &mut Thread, v: Value) -> R<&'static mut Sio> {
-    match typed::<Sio>(v) {
+    match sio_own(v) {
         Some(x) => Ok(x),
         None => Err(th.type_error("uninitialized StringIO")),
     }
@@ -48,29 +65,67 @@ fn buf(x: &Sio) -> &'static mut StrBuf {
     &mut rstr(x.s).s
 }
 fn s_alloc(_th: &mut Thread, c: Value) -> R {
-    Ok(typed_new(c, Kind::Io, Box::new(Sio { s: str_from(""), pos: 0, lineno: 0, closed_r: false, closed_w: false, append: false })))
+    Ok(typed_new(c, Kind::Io, Box::new(Sio { s: str_from(""), pos: 0, lineno: 0, closed_r: false, closed_w: false, append: false, link: Value::NIL })))
 }
 fn s_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let (a, _kw) = kwargs(th, a);
+    let (a, kw) = kwargs(th, a);
     check_args(th, &a, 0, 2)?;
     let st = match a.first() {
         Some(&v) => expect_str(th, v)?,
-        None => str_from(""),
+        // CRuby: String.new with Encoding.default_external
+        None => { let s0 = str_from(""); let ec = call(th, vm().c.object, intern("const_get"), &[intern("Encoding")])?; let de = call(th, ec, intern("default_external"), &[])?; call_str(th, s0, "force_encoding", &[de])?; s0 }
     };
-    let mode = if a.len() > 1 && !a[1].is_nil() { if is_string(a[1]) { str_lossy(a[1]) } else { "r+".into() } } else if hdr(st).flags & FL_FROZEN != 0 { "r".into() } else { "r+".into() };
+    let frozen = hdr(st).flags & FL_FROZEN != 0;
+    let pos_mode = a.get(1).copied().filter(|v| !v.is_nil());
+    if pos_mode.is_some() && kw_get(th, kw, "mode")?.is_some_and(|v| !v.is_nil()) {
+        return Err(th.arg_error("mode specified twice"));
+    }
+    // rb_io_extract_modeenc: an encoding both in the mode string and as keyword, b and t both
+    let pos_s = match pos_mode { Some(v) if !is_integer(v) => Some(expect_string(th, v)?), _ => None };
+    let kw_enc = kw_get(th, kw, "encoding")?.or(kw_get(th, kw, "external_encoding")?).is_some_and(|v| !v.is_nil());
+    if kw_enc && pos_s.as_deref().is_some_and(|m| m.contains(':')) {
+        return Err(th.arg_error("encoding specified twice"));
+    }
+    let kwb = kw_get(th, kw, "binmode")?.is_some_and(|v| v.truthy());
+    let kwt = kw_get(th, kw, "textmode")?.is_some_and(|v| v.truthy());
+    if kwb && kwt {
+        return Err(th.arg_error("both textmode and binmode specified"));
+    }
+    let main = pos_s.as_deref().map(|m| m.split(':').next().unwrap_or("").to_string()).unwrap_or_default();
+    if (kwb || kwt) && (main.contains('b') || main.contains('t')) {
+        return Err(th.arg_error(if kwb && main.contains('b') || kwt && main.contains('t') { "binmode specified twice" } else { "both textmode and binmode specified" }));
+    }
+    let pos_v = pos_s.as_ref().map(|m| str_from(m.as_str())).or(pos_mode);
+    let md = crate::io::mode_arg(th, pos_v, kw, if frozen { "r" } else { "r+" })?;
+    if md.w && frozen {
+        return Err(crate::exception::raise_errno_code(th, 13, ""));
+    }
+    let trunc = md.flags & crate::sys::O_TRUNC != 0;
+    if trunc {
+        check_frozen(th, st)?;
+    }
     let x = sio(th, s)?;
     x.s = st;
     wb(s, st);
     x.pos = 0;
     x.lineno = 0;
-    x.closed_r = !(mode.starts_with('r') || mode.contains('+'));
-    x.closed_w = mode == "r" || mode == "rb";
-    x.append = mode.starts_with('a');
-    if mode.starts_with('w') {
-        if hdr(st).flags & FL_FROZEN != 0 {
-            return Err(crate::exception::raise_errno_code(th, 13, ""));
+    x.closed_r = !md.r;
+    x.closed_w = !md.w;
+    x.append = md.flags & crate::sys::O_APPEND != 0;
+    if trunc {
+        call_str(th, st, "clear", &[])?;
+    }
+    // as the reference CRuby 4.0 stringio: an "r:ENC" mode sets external_encoding only (the
+    // String keeps its encoding); "b" in the mode string makes it binary; the binmode: and
+    // encoding: keywords leave both alone
+    ivar_set(th, s, intern("__sio_enc"), Value::NIL)?;
+    if let Some(e) = md.ext {
+        let ev = crate::string::enc_object(e);
+        if pos_s.as_deref().is_some_and(|m| m.contains(':')) {
+            ivar_set(th, s, intern("__sio_enc"), ev)?;
+        } else if main.contains('b') {
+            if frozen { ivar_set(th, s, intern("__sio_enc"), ev)?; } else { call_str(th, st, "force_encoding", &[ev])?; }
         }
-        rstr(st).s.clear();
     }
     // StringIO#initialize returns self (puma: `class IOBuffer < StringIO; def initialize = super.binmode`)
     Ok(s)
@@ -110,7 +165,9 @@ fn read_line(th: &mut Thread, s: Value, a: &[Value]) -> R<Option<Vec<u8>>> {
         if v.is_nil() {
             sep = None;
         } else if is_integer(v) {
-            limit = Some(expect_int(th, v)?.max(0) as usize);
+            // a negative limit means no limit (CRuby)
+            let l = expect_int(th, v)?;
+            limit = if l < 0 { None } else { Some(l as usize) };
         } else {
             sep = Some(rstr(expect_str(th, v)?).s.clone());
         }
@@ -173,6 +230,7 @@ fn s_gets(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn s_each_line(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "each_line", a);
+    zero_limit(th, a, "each_line")?;
     let kw = th.kw;
     loop {
         th.kw = kw;
@@ -185,7 +243,15 @@ fn s_each_line(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     }
     Ok(s)
 }
+/// StringIO#each_line/#readlines with a 0 limit raise like CRuby (it would loop forever).
+fn zero_limit(th: &mut Thread, a: &[Value], m: &str) -> R<()> {
+    if a.iter().any(|v| v.is_fixnum() && v.as_fixnum() == 0) {
+        return Err(th.arg_error(format!("invalid limit: 0 for {}", m)));
+    }
+    Ok(())
+}
 fn s_readlines(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    zero_limit(th, a, "readlines")?;
     let out = ary_new(vec![]);
     let kw = th.kw;
     loop {
@@ -200,9 +266,14 @@ fn s_readlines(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 /// read([len[, outbuf]]): with an outbuf the data replaces its contents (emptied at EOF)
 /// and the outbuf is returned (activestorage compute_checksum_in_chunks).
 fn s_read(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    // the buffer converts with #to_str (TypeError otherwise) before anything is read
+    let outbuf = match a.get(1) {
+        Some(&o) if !o.is_nil() => Some(expect_str(th, o)?),
+        _ => None,
+    };
     let r = s_read_new(th, s, &a[..a.len().min(1)], b)?;
-    match a.get(1) {
-        Some(&o) if !o.is_nil() => {
+    match outbuf {
+        Some(o) => {
             check_frozen(th, o)?;
             if r.is_nil() {
                 str_replace_bytes(o, &[]);
@@ -243,6 +314,10 @@ fn s_read_new(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 fn s_partial(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     let exc = kw_get(th, kw, "exception")?.is_none_or(|v| v.truthy());
+    let outbuf = match a.get(1) {
+        Some(&o) if !o.is_nil() => Some(expect_str(th, o)?),
+        _ => None,
+    };
     let r = s_read(th, s, &a[..a.len().min(1)], b)?;
     if r.is_nil() {
         if !exc {
@@ -250,8 +325,8 @@ fn s_partial(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         }
         return Err(th.raise(vm().c.eof_error, "end of file reached"));
     }
-    if let Some(&o) = a.get(1) {
-        if !o.is_nil() {
+    if let Some(o) = outbuf {
+        {
             let bytes = str_bytes(r).to_vec();
             str_replace_bytes(o, &bytes);
             return Ok(o);
@@ -317,6 +392,7 @@ pub fn init() {
     include_module(main_thread(), c, vm().c.enumerable).ok();
     cdata(c).alloc = Some(s_alloc);
     def_private(c, "initialize", -1, s_init);
+    const_set(c, intern("VERSION"), freeze(str_from("3.2.0")));
     def_s(c, "open", -1, |th, c, a, b| {
         let o = s_alloc(th, c)?;
         let kw = th.kw;
@@ -331,18 +407,15 @@ pub fn init() {
     // reopen(string = "", mode) re-initializes like StringIO.new
     def(c, "reopen", -1, |th, s, a, _| {
         if a.len() == 1 && !is_string(a[0]) && typed::<Sio>(a[0]).is_some() {
-            let o = sio(th, a[0])?;
-            let (st, pos, lineno, cr, cw, ap) = (o.s, o.pos, o.lineno, o.closed_r, o.closed_w, o.append);
-            let x = sio(th, s)?;
-            x.s = st;
-            x.pos = pos;
-            x.lineno = lineno;
-            x.closed_r = cr;
-            x.closed_w = cw;
-            x.append = ap;
-            wb(s, st);
+            sio(th, s)?;
+            let o = a[0];
+            if o != s && !sio_own(o).is_some_and(|t| std::ptr::eq(t, typed::<Sio>(s).unwrap())) {
+                typed::<Sio>(s).unwrap().link = o;
+                wb(s, o);
+            }
             return Ok(s);
         }
+        // re-initializes the (possibly shared) state, as CRuby's strio_init on ptr
         s_init(th, s, a, Value::NIL)?;
         Ok(s)
     });
@@ -428,10 +501,43 @@ pub fn init() {
         ("external_encoding", 0, |th, s, _, _| {
             let st = sio(th, s)?.s;
             let e = ivar_get(s, intern("__sio_enc"));
-            if e.truthy() && hdr(st).flags & FL_FROZEN != 0 { return Ok(e); }
+            if e.truthy() { return Ok(e); }
             call(th, st, intern("encoding"), &[])
         }),
         ("internal_encoding", 0, |_, _, _, _| Ok(Value::NIL)),
+        ("pid", 0, |_, _, _, _| Ok(Value::NIL)),
+        ("ungetbyte", 1, |th, s, a, b| {
+            let v = if is_integer(a[0]) { fix(expect_int(th, a[0])? & 0xff) } else { a[0] };
+            s_ungetc(th, s, &[v], b)
+        }),
+        ("each_codepoint", 0, |th, s, _, b| {
+            need_block!(th, b, s, "each_codepoint", &[]);
+            loop {
+                let ch = s_getc(th, s, &[], Value::NIL)?;
+                if ch.is_nil() {
+                    break;
+                }
+                let cp = call_str(th, ch, "ord", &[])?;
+                yield1(th, b, cp)?;
+            }
+            Ok(s)
+        }),
+        // a BOM at the start selects the encoding and is skipped (CRuby strio_set_encoding_by_bom)
+        ("set_encoding_by_bom", 0, |th, s, _, _| {
+            let x = sio(th, s)?;
+            let v = buf(x).clone();
+            let boms: [(&[u8], &str); 5] = [(b"\xEF\xBB\xBF", "UTF-8"), (b"\x00\x00\xFE\xFF", "UTF-32BE"), (b"\xFF\xFE\x00\x00", "UTF-32LE"), (b"\xFE\xFF", "UTF-16BE"), (b"\xFF\xFE", "UTF-16LE")];
+            for (bom, name) in boms {
+                if v.starts_with(bom) {
+                    sio(th, s)?.pos = bom.len();
+                    let ec = call(th, vm().c.object, intern("const_get"), &[intern("Encoding")])?;
+                    let e = call(th, ec, intern("find"), &[str_from(name)])?;
+                    call_str(th, s, "set_encoding", &[e])?;
+                    return Ok(e);
+                }
+            }
+            Ok(Value::NIL)
+        }),
     ] {
         def(c, n, ar, f);
     }

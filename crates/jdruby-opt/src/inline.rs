@@ -76,6 +76,10 @@ impl Defs {
                         Inst::Sym(r, s) => {
                             syms.insert(*r, *s);
                         }
+                        // a lazy-def stub (cg24) has no body here: never a unique target
+                        Inst::DefMethod { name, func, .. } | Inst::DefSingletonMethod { name, func, .. } if p.is_lazy_stub(func.0) => {
+                            seen.entry(*name).or_default().extend([Callee::AttrWriter(*name); 2])
+                        }
                         Inst::DefMethod { name, func, .. } => seen.entry(*name).or_default().push(Callee::Func(*func)),
                         Inst::DefSingletonMethod { name, func, .. } => {
                             seen.entry(*name).or_default().push(Callee::Func(*func))
@@ -137,6 +141,13 @@ fn frame_sensitive(n: &str) -> bool {
     )
 }
 
+/// `raise X, ...` / `fail X, ...` as a plain fcall with explicit arguments.
+fn raise_with_args(p: &Program, i: &Inst) -> bool {
+    matches!(i, Inst::Send { name, blk: None, flags, args, .. }
+        if flags.fcall && !flags.splat && !args.is_empty()
+            && matches!(p.symbols[name.0 as usize].as_str(), "raise" | "fail"))
+}
+
 fn size(f: &Function) -> usize {
     f.blocks.iter().map(|b| b.insts.len() + 1).sum()
 }
@@ -192,6 +203,7 @@ fn simple_inst(i: &Inst) -> bool {
             | Inst::StrConcat { .. }
             | Inst::Not { .. }
             | Inst::IsNil { .. }
+            | Inst::IsType { .. }
             | Inst::Line(_)
             | Inst::Poll
     )
@@ -214,13 +226,22 @@ fn inlinable_y(p: &Program, f: &Function, argc: usize, yield_arity: Option<u32>)
 }
 
 fn inlinable_y_impl(p: &Program, f: &Function, argc: usize, yield_arity: Option<u32>, rec_ok: bool) -> bool {
+    // `never_inline def` / `inline def` hints (docs/annotations.md)
+    let hints = p.annot_of(f).map_or(0, |a| a.hints);
+    if hints & jdruby_ir::HINT_NEVER_INLINE != 0 {
+        return false;
+    }
+    let max = if hints & jdruby_ir::HINT_INLINE != 0 { MAX_CALLEE * 4 } else { MAX_CALLEE };
+    // blocks that raise (`raise X, msg`: the cold path of a `#:` signature
+    // check, guard clauses) do not count against the callee size
+    let hot: usize = f.blocks.iter().filter(|b| !b.insts.iter().any(|i| raise_with_args(p, i))).map(|b| b.insts.len() + 1).sum();
     if f.kind != FuncKind::Method
         || !f.params.is_simple()
         || f.params.req as usize != argc
         || !f.env_slots.is_empty()
         || f.full_env
         || f.catches_return
-        || size(f) > MAX_CALLEE
+        || hot > max
     {
         return false;
     }
@@ -237,6 +258,10 @@ fn inlinable_y_impl(p: &Program, f: &Function, argc: usize, yield_arity: Option<
         }
         for i in &b.insts {
             let ok = match i {
+                // `raise X, msg` with explicit arguments reads nothing of the
+                // caller; the inlined body runs under its virtual frame, so the
+                // backtrace is the one an out-of-line call shows
+                i if raise_with_args(p, i) => true,
                 Inst::Send { name, blk, flags, .. } => {
                     blk.is_none() && !flags.splat && !frame_sensitive(&p.symbols[name.0 as usize])
                 }
@@ -246,7 +271,7 @@ fn inlinable_y_impl(p: &Program, f: &Function, argc: usize, yield_arity: Option<
                 Inst::BigInt(..) | Inst::Sym(..) | Inst::Str { .. } | Inst::Move { .. } => true,
                 Inst::IvarGet { .. } | Inst::IvarSet { .. } | Inst::GvarGet { .. } | Inst::GvarSet { .. } => true,
                 Inst::ConstGet { .. } | Inst::Array { .. } | Inst::Hash { .. } | Inst::Range { .. } => true,
-                Inst::StrConcat { .. } | Inst::Not { .. } | Inst::IsNil { .. } | Inst::Line(_) | Inst::Poll => true,
+                Inst::StrConcat { .. } | Inst::Not { .. } | Inst::IsNil { .. } | Inst::IsType { .. } | Inst::Line(_) | Inst::Poll => true,
                 Inst::ArrayPush { .. } | Inst::ArrayConcat { .. } | Inst::Splat { .. } | Inst::StrToSym { .. } => true,
                 Inst::InlineCheck { .. } | Inst::NewCheck { .. } | Inst::NewObj { .. } => true,
                 Inst::IvarGetOf { .. } | Inst::IvarSetOf { .. } | Inst::FramePush { .. } | Inst::FrameSet { .. } => true,
@@ -265,7 +290,31 @@ fn inlinable_y_impl(p: &Program, f: &Function, argc: usize, yield_arity: Option<
 
 /// Constructor body that cannot raise or observe anything.
 fn quiet_ctor(f: &Function) -> bool {
-    f.blocks.iter().all(|b| {
+    quiet_ctor_skip(f, &[])
+}
+
+/// `quiet_ctor` at a site whose arguments are `args` in caller `blocks`:
+/// a `#:` entry check (`IsType` of a parameter + branch to its raising
+/// block) whose argument is a literal of that type at this site cannot fail;
+/// its fail block is ignored, and `fold_type_checks` removes it after the
+/// inlining.
+fn quiet_ctor_at(f: &Function, blocks: &[Block], cparams: usize, args: &[Reg]) -> bool {
+    let mut skip = vec![];
+    for b in &f.blocks {
+        if let (Some(Inst::IsType { dst, src, ty }), Term::Branch { cond, els, .. }) = (b.insts.last(), &b.term) {
+            if cond == dst
+                && (*src as usize) < args.len()
+                && crate::lit_ty(blocks, cparams, args[*src as usize]) == Some(*ty)
+            {
+                skip.push(els.0 as usize);
+            }
+        }
+    }
+    quiet_ctor_skip(f, &skip)
+}
+
+fn quiet_ctor_skip(f: &Function, skip: &[usize]) -> bool {
+    f.blocks.iter().enumerate().filter(|(bi, _)| !skip.contains(bi)).all(|(_, b)| {
         matches!(b.term, Term::Jump(_) | Term::Return(_) | Term::Branch { .. })
             && b.insts.iter().all(|i| {
                 matches!(
@@ -282,6 +331,7 @@ fn quiet_ctor(f: &Function) -> bool {
                         | Inst::Poll
                         | Inst::Array { .. }
                         | Inst::SelfVal(_)
+                        | Inst::IsType { .. }
                 )
             })
     })
@@ -415,7 +465,11 @@ fn inline_into(p: &mut Program, fi: usize, d: &Defs, budget: &mut usize) {
                     if let Some(init) = d.init {
                         let f = &p.funcs[init.0 as usize];
                         // not into `initialize` itself (`X.new` inside it)
-                        if init.0 as usize != fi && inlinable(p, f, args.len()) && quiet_ctor(f) {
+                        let cparams = p.funcs[fi].params.slot_count() as usize;
+                        if init.0 as usize != fi
+                            && inlinable(p, f, args.len())
+                            && (quiet_ctor(f) || quiet_ctor_at(f, &blocks, cparams, args))
+                        {
                             hit = Some((k, Plan::New(init)));
                             break;
                         }

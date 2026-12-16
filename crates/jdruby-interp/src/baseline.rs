@@ -40,6 +40,46 @@ use super::*;
 use jdruby_baseline::x64::Reg as MReg;
 use jdruby_baseline::x64::{Asm, Cc, Label, R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP};
 
+// yj1: side exits + exit profile for `JDRUBY_BBV=1` (sibling file, declared
+// here so lib.rs stays untouched)
+#[path = "bbv_exit.rs"]
+mod bbv_exit;
+
+/// `run` at a backward branch: this activation side-exited from baseline
+/// code (`JDRUBY_BBV=1`) and goes back into it now (true once per exit).
+#[inline]
+pub fn reenter(cx: &Cx) -> bool {
+    bbv_exit::take_reenter(cx)
+}
+
+/// yj1 (`JDRUBY_BBV=1`): what straight-line code since the last join point
+/// has proved, like YJIT's `Context` (yjit/src/core.rs: per-temp/local
+/// `Type`), restricted to the register file: `fix[r]` = register r holds a
+/// fixnum. `arith`/`cmp`: the REDEF_INT_* flag was tested since the join
+/// (no op that can run Ruby code ran since). Reset at every join point
+/// (branch target, handler, loop head) and by every op not modelled here,
+/// so no rejoining slow path can invalidate it: guards side-exit instead.
+struct Ctx {
+    fix: Vec<bool>,
+    arith: bool,
+    cmp: bool,
+}
+impl Ctx {
+    fn clear(&mut self) {
+        self.fix.iter_mut().for_each(|b| *b = false);
+        self.arith = false;
+        self.cmp = false;
+    }
+    fn fix(&self, r: R) -> bool {
+        self.fix.get(r as usize).copied().unwrap_or(false)
+    }
+    fn set(&mut self, r: R, v: bool) {
+        if let Some(b) = self.fix.get_mut(r as usize) {
+            *b = v;
+        }
+    }
+}
+
 /// `pc0` = 0 (function start) or the pc of a loop header (the target of a
 /// backward branch): an interpreted activation moves into baseline code
 /// there (`enter_loop`), with its registers and frame as they are.
@@ -60,7 +100,7 @@ pub fn loop_threshold() -> u32 {
 #[inline(never)]
 pub fn enter_loop(f: &'static IFunc) -> Option<BlFn> {
     if f.bl.load(Relaxed) == 0 {
-        compile(f);
+        compile_as(f, false);
     }
     match f.bl.load(Relaxed) {
         0 | 1 => None,
@@ -95,6 +135,13 @@ pub fn stats() -> (usize, usize, usize, usize) {
 
 /// Compiles `f` once (no-op when already tried or not eligible).
 pub fn compile(f: &'static IFunc) {
+    compile_as(f, true)
+}
+
+/// `warm`: the caches of the sends already ran (a call-count compile); a
+/// loop-entry compile of a long activation keeps every path (cold sites
+/// there would stay slow for the rest of that activation).
+fn compile_as(f: &'static IFunc, warm: bool) {
     if f.bl.load(Relaxed) != 0 {
         return;
     }
@@ -104,8 +151,13 @@ pub fn compile(f: &'static IFunc) {
     }
     let t0 = std::time::Instant::now();
     let code = f.code();
-    let Some((bytes, fast)) = translate(f, code) else { return };
+    let Some((bytes, fast)) = translate(f, code, warm) else { return };
     let Some(addr) = jdruby_baseline::install(&bytes) else { return };
+    if jdruby_baseline::perf_map_on() {
+        let m = f.module();
+        let pf = &m.prog.funcs[f.fi as usize];
+        jdruby_baseline::perf_map(addr, bytes.len(), &format!("bl:{} ({}:{})", pf.name, m.prog.file, pf.line));
+    }
     if let Some(off) = fast {
         f.blx.store(addr + off, Relaxed);
     }
@@ -138,11 +190,15 @@ fn op_name(o: &Op) -> &'static str {
         Op::SelfV(..) => "Self",
         Op::Mov(..) => "Mov",
         Op::Str(..) => "Str*",
+        Op::FStr(..) => "FStr",
+        Op::ReLit(..) => "ReLit*",
         Op::EnvGet(..) => "EnvGet*",
         Op::EnvSet(..) => "EnvSet*",
         Op::IvarGet(..) => "IvarGet",
         Op::IvarSet(..) => "IvarSet",
         Op::ConstLex(..) => "Const*",
+        Op::ConstTop(..) => "ConstTop",
+        Op::ConstScoped(..) => "ConstScoped",
         Op::Send(s) if inline_send(s) => "Send",
         Op::Send(_) => "Send*",
         Op::Bin(..) => "Bin",
@@ -151,6 +207,7 @@ fn op_name(o: &Op) -> &'static str {
         Op::Arr(..) => "Arr*",
         Op::Not(..) => "Not",
         Op::IsNil(..) => "IsNil",
+        Op::IsType(..) => "IsType",
         Op::Line(..) => "Line",
         Op::Poll => "Poll",
         Op::FrameSet(..) | Op::FramePush(..) => "Frame*",
@@ -198,7 +255,8 @@ const G_CCSHIFT: usize = 13; // stub: cc (r10 - CC2_DELTA) -> cc2 (r10) (clobber
 const G_BIN: usize = 14; // + BinK index: jd_rt_op_*
 const G_SLOW: usize = G_BIN + 13; // stub: bl_op(cx = r12, op = r15 + esi)
 const G_COLD: usize = G_SLOW + 1; // stub: bl_op_cold(cx = r12, op = r15 + esi)
-const G_N: usize = G_COLD + 1;
+const G_EXIT: usize = G_COLD + 1; // stub: bbv_exit::bl_side_exit(cx = r12, pc = rsi)
+const G_N: usize = G_EXIT + 1;
 /// `[r14 + gd(i)]` = slot i.
 fn gd(i: usize) -> i32 {
     (i as i32 - 16) * 8
@@ -309,17 +367,22 @@ fn glob() -> Option<&'static Glob> {
         a.mov_ri(RAX, bl_op_cold as usize as u64);
         a.jmp_r(RAX);
         t[G_COLD] = jdruby_baseline::install(&a.finish()).unwrap_or(0) as u64;
+        let mut a = Asm::new();
+        a.mov_rr(RDI, CX);
+        a.mov_ri(RAX, bbv_exit::bl_side_exit as usize as u64);
+        a.jmp_r(RAX);
+        t[G_EXIT] = jdruby_baseline::install(&a.finish()).unwrap_or(0) as u64;
+        for (i, n) in [(G_CLSIMM, "bl:stub_clsimm"), (G_CCSHIFT, "bl:stub_ccshift"), (G_SLOW, "bl:stub_slow"), (G_COLD, "bl:stub_cold"), (G_EXIT, "bl:stub_exit")] {
+            jdruby_baseline::perf_map(t[i] as usize, 16, n);
+        }
         Glob { tab: t }
     });
-    (g.tab[G_CLSIMM] != 0 && g.tab[G_CCSHIFT] != 0 && g.tab[G_SLOW] != 0 && g.tab[G_COLD] != 0).then_some(g)
+    (g.tab[G_CLSIMM] != 0 && g.tab[G_CCSHIFT] != 0 && g.tab[G_SLOW] != 0 && g.tab[G_COLD] != 0 && g.tab[G_EXIT] != 0).then_some(g)
 }
 
 /// Inline Array layout (same as jdruby-codegen emit.rs `ary_new_inline`).
 const ARY_INLINE_MAX: usize = 16;
-const ARY_PTR_OFFSET: usize = 24;
-const ARY_LEN_OFFSET: usize = 32;
-const ARY_CAP_OFFSET: usize = 36;
-const ARY_INLINE_OFFSET: usize = 40;
+use jdruby_abi::{ARY_CAP_OFFSET, ARY_INLINE_OFFSET, ARY_LEN_OFFSET, ARY_PTR_OFFSET};
 
 /// `JDRUBY_NOINLALLOC=1`: literals through the runtime (as in emit.rs).
 fn inline_alloc() -> bool {
@@ -340,7 +403,7 @@ fn fast_entry_ok(f: &IFunc, code: &Code) -> bool {
     pf.kind == FuncKind::Method && pf.params.is_simple() && pf.env_slots.is_empty() && !pf.catches_return && code.nslots <= 64
 }
 
-fn translate(f: &'static IFunc, code: &Code) -> Option<(Vec<u8>, Option<usize>)> {
+fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Option<usize>)> {
     let ops = &code.ops;
     if ops.iter().any(|o| matches!(o, Op::FrameSet(_) | Op::FramePush(..))) {
         return None;
@@ -442,9 +505,227 @@ fn translate(f: &'static IFunc, code: &Code) -> Option<(Vec<u8>, Option<usize>)>
     if sz {
         size_note("(prologue)", a.len());
     }
+    // yj1 BBV: join points, type context, side-exit stubs (label, pc)
+    let bbv = bbv_exit::on();
+    if bbv {
+        bbv_exit::stats_on();
+    }
+    let mut joins = vec![false; ops.len() + 1];
+    if bbv {
+        joins[0] = true;
+        for (pc, op) in ops.iter().enumerate() {
+            match op {
+                Op::Jump(t) => joins[*t as usize] = true,
+                Op::Br(_, t, e) | Op::BrUndef(_, t, e) => {
+                    joins[*t as usize] = true;
+                    joins[*e as usize] = true;
+                }
+                _ => {}
+            }
+            if code.hand[pc] != NOH {
+                joins[code.hand[pc] as usize] = true;
+            }
+        }
+    }
+    let mut ctx = Ctx { fix: vec![false; code.nslots as usize], arith: false, cmp: false };
+    let mut exits: Vec<(Label, usize)> = vec![];
+    let mut ivmiss: Vec<(Label, usize, u64)> = vec![];
     for (pc, op) in ops.iter().enumerate() {
         a.bind(labels[pc]);
         let s0 = a.len();
+        // BBV: the op at pc runs specialised (guards side-exit) unless the
+        // exit profile made this site generic
+        let spec = bbv && !bbv_exit::generic(f, pc);
+        if bbv && joins[pc] {
+            ctx.clear();
+        }
+        if bbv {
+            match op {
+                Op::Imm(d, v) => ctx.set(*d, v.0 & FIXNUM_FLAG != 0),
+                Op::Mov(d, s) => {
+                    let k = ctx.fix(*s);
+                    ctx.set(*d, k);
+                }
+                // no Ruby code runs (a REDEF test stays valid); d is redefined
+                Op::IsNil(d, _) | Op::IsType(d, _, _) | Op::Str(d, ..) | Op::FStr(d, ..) | Op::IvarGet(d, ..) | Op::SelfV(d) => ctx.set(*d, false),
+                Op::Line(..) | Op::Poll if spec => {}
+                Op::Bin(..) | Op::Jump(..) | Op::Br(..) | Op::BrUndef(..) | Op::Ret(..) => {}
+                _ => ctx.clear(),
+            }
+        }
+        let handled = match op {
+            // BBV fixnum Bin: guards only for operands not proved yet, the
+            // REDEF test once per region, failure/overflow = side exit
+            Op::Bin(k, d, x, y)
+                if spec && matches!(k, BinK::Add | BinK::Sub | BinK::Mul | BinK::Lt | BinK::Le | BinK::Gt | BinK::Ge | BinK::Eq | BinK::Ne) =>
+            {
+                let l = a.label();
+                exits.push((l, pc));
+                bbv_exit::SIDE_EXIT_SITES.fetch_add(1, Relaxed);
+                let arith = matches!(k, BinK::Add | BinK::Sub | BinK::Mul);
+                a.load(RAX, REGS, rd(*x));
+                a.load(RCX, REGS, rd(*y));
+                let (kx, ky) = (ctx.fix(*x), ctx.fix(*y));
+                match (kx, ky) {
+                    (true, true) => {
+                        bbv_exit::GUARDS_ELIDED.fetch_add(1, Relaxed);
+                    }
+                    (true, false) | (false, true) => {
+                        a.test_ri(if kx { RCX } else { RAX }, FIXNUM_FLAG as i32);
+                        a.jcc(Cc::E, l);
+                        bbv_exit::GUARDS_ELIDED.fetch_add(1, Relaxed);
+                        bbv_exit::GUARDS_EMITTED.fetch_add(1, Relaxed);
+                    }
+                    (false, false) => {
+                        a.mov_rr(RDX, RAX);
+                        a.and_rr(RDX, RCX);
+                        a.test_ri(RDX, FIXNUM_FLAG as i32);
+                        a.jcc(Cc::E, l);
+                        bbv_exit::GUARDS_EMITTED.fetch_add(1, Relaxed);
+                    }
+                }
+                let have = if arith { ctx.arith } else { ctx.cmp };
+                if have {
+                    bbv_exit::REDEF_ELIDED.fetch_add(1, Relaxed);
+                } else {
+                    a.load(RDX, G, gd(G_REDEF));
+                    a.test32_mi(RDX, 0, if arith { REDEF_INT_ARITH } else { REDEF_INT_CMP });
+                    a.jcc(Cc::NE, l);
+                    if arith {
+                        ctx.arith = true;
+                    } else {
+                        ctx.cmp = true;
+                    }
+                }
+                match k {
+                    BinK::Add => {
+                        a.sub_ri(RAX, 1);
+                        a.add_rr(RAX, RCX);
+                        a.jcc(Cc::O, l);
+                        a.store(REGS, rd(*d), RAX);
+                    }
+                    BinK::Sub => {
+                        a.sub_rr(RAX, RCX);
+                        a.jcc(Cc::O, l);
+                        a.add_ri(RAX, 1);
+                        a.store(REGS, rd(*d), RAX);
+                    }
+                    BinK::Mul => {
+                        a.sub_ri(RAX, 1);
+                        a.sar_ri(RCX, 1);
+                        a.imul_rr(RAX, RCX);
+                        a.jcc(Cc::O, l);
+                        a.add_ri(RAX, 1);
+                        a.store(REGS, rd(*d), RAX);
+                    }
+                    _ => {
+                        let cc = match k {
+                            BinK::Lt => Cc::L,
+                            BinK::Le => Cc::LE,
+                            BinK::Gt => Cc::G,
+                            BinK::Ge => Cc::GE,
+                            BinK::Eq => Cc::E,
+                            _ => Cc::NE,
+                        };
+                        a.mov_ri(RDX, FALSE_BITS);
+                        a.mov_ri(R8, TRUE_BITS);
+                        a.cmp_rr(RAX, RCX);
+                        a.cmov(cc, RDX, R8);
+                        a.store(REGS, rd(*d), RDX);
+                    }
+                }
+                ctx.set(*x, true);
+                ctx.set(*y, true);
+                ctx.set(*d, arith);
+                true
+            }
+            Op::Bin(..) if bbv => {
+                // generic Bin: may run Ruby code / rejoin with any type
+                ctx.clear();
+                false
+            }
+            // BBV IvarGet: guard chain over the site's SlotCache plus
+            // IV_WAYS older (class, index) pairs, like YJIT's
+            // `jit_chain_guard` on getinstancevariable (codegen.rs
+            // GET_IVAR_MAX_DEPTH); a miss runs the op and shifts the
+            // previous entry into the chain (`bl_ivar_miss`)
+            Op::IvarGet(d, _, sc) if spec => {
+                let l = a.label();
+                let ways: &'static mut [u64; 2 * IV_WAYS] = Box::leak(Box::new([0u64; 2 * IV_WAYS]));
+                let wp = ways.as_ptr() as u64;
+                ivmiss.push((l, pc, wp));
+                let hit = a.label();
+                a.load(RAX, CX, o_self);
+                a.test_ri(RAX, IMMEDIATE_MASK as i32);
+                a.jcc(Cc::NE, l);
+                a.test_rr(RAX, RAX);
+                a.jcc(Cc::E, l);
+                a.load(RDX, RAX, 8);
+                a.mov_ri(R10, sc.get() as u64);
+                a.cmp_rm(RDX, R10, 0);
+                a.jcc(Cc::E, hit);
+                a.mov_ri(R10, wp);
+                for w in 0..IV_WAYS {
+                    if w > 0 {
+                        a.add_ri(R10, 16);
+                    }
+                    a.cmp_rm(RDX, R10, 0);
+                    a.jcc(Cc::E, hit);
+                }
+                a.jmp(l);
+                a.bind(hit);
+                a.load(RCX, R10, 8);
+                a.sub_ri(RCX, 1);
+                a.load(RDX, RAX, 0);
+                a.shr_ri(RDX, 32);
+                a.cmp_rr(RCX, RDX);
+                a.jcc(Cc::AE, l);
+                a.shl_ri(RCX, 3);
+                a.add_rr(RCX, RAX);
+                a.load(RDX, RCX, OBJ_SLOTS_OFFSET as i32);
+                a.mov_ri(R8, NIL_BITS);
+                a.cmp_ri(RDX, UNDEF_BITS as i32);
+                a.cmov(Cc::E, RDX, R8);
+                a.store(REGS, rd(*d), RDX);
+                true
+            }
+            // BBV: string literal = direct runtime call (perf1: Str* 2.7M
+            // bl_op dispatches per Rails run); YJIT putstring/putchilledstring
+            Op::Str(d, p, n, fl) if spec => {
+                a.mov_rr(RDI, TH);
+                a.mov_ri(RSI, *p as u64);
+                a.mov_ri(RDX, *n as u64);
+                a.mov_ri(RCX, *fl);
+                a.mov_ri(RAX, rt::jd_rt_str_new as usize as u64);
+                a.call_r(RAX);
+                a.store(REGS, rd(*d), RAX);
+                true
+            }
+            Op::Line(n) if spec => {
+                let l = a.label();
+                exits.push((l, pc));
+                a.load(RAX, CX, o_fr);
+                a.store32_i(RAX, o_line, *n);
+                a.load(RAX, G, gd(G_TRACE));
+                a.test32_mi(RAX, 0, rt::trace_ev::LINE);
+                a.jcc(Cc::NE, l);
+                true
+            }
+            Op::Poll if spec => {
+                let l = a.label();
+                exits.push((l, pc));
+                a.cmp_mi(TH, o_int, 0);
+                a.jcc(Cc::NE, l);
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            if sz {
+                size_note(op_name(op), a.len() - s0);
+            }
+            continue;
+        }
         match op {
             Op::Imm(d, v) => {
                 if (v.0 as i64) >= i32::MIN as i64 && (v.0 as i64) <= i32::MAX as i64 {
@@ -468,6 +749,63 @@ fn translate(f: &'static IFunc, code: &Code) -> Option<(Vec<u8>, Option<usize>)>
                 a.cmp_mi(REGS, rd(*s), NIL_BITS as i32);
                 a.cmov(Cc::E, RDX, R8);
                 a.store(REGS, rd(*d), RDX);
+            }
+            // `#:` entry check inline (cg21): tag test, then the heap kind
+            // byte (Header.flags bits 0..8); same answers as `is_type`
+            Op::IsType(d, s, t) if *t != jdruby_ir::DeclTy::Untyped as u8 => {
+                use jdruby_ir::DeclTy as D;
+                let done = a.label();
+                a.load(RAX, REGS, rd(*s));
+                a.mov_ri(RDX, TRUE_BITS);
+                if *t == D::Nil as u8 {
+                    a.mov_ri(R8, FALSE_BITS);
+                    a.cmp_ri(RAX, NIL_BITS as i32);
+                    a.cmov(Cc::NE, RDX, R8);
+                } else {
+                    let kind = if *t == D::Integer as u8 {
+                        a.test_ri(RAX, FIXNUM_FLAG as i32);
+                        a.jcc(Cc::NE, done);
+                        Kind::Bignum
+                    } else if *t == D::Float as u8 {
+                        a.mov_rr(RCX, RAX);
+                        a.and_ri(RCX, FLONUM_MASK as i32);
+                        a.cmp_ri(RCX, FLONUM_FLAG as i32);
+                        a.jcc(Cc::E, done);
+                        Kind::Float
+                    } else if *t == D::String as u8 {
+                        Kind::String
+                    } else {
+                        Kind::Array
+                    };
+                    a.mov_ri(RDX, FALSE_BITS);
+                    a.test_ri(RAX, IMMEDIATE_MASK as i32);
+                    a.jcc(Cc::NE, done);
+                    a.test_rr(RAX, RAX);
+                    a.jcc(Cc::E, done);
+                    a.mov_ri(R8, TRUE_BITS);
+                    a.cmp8_mi(RAX, 0, kind as u8);
+                    a.cmov(Cc::E, RDX, R8);
+                }
+                a.bind(done);
+                a.store(REGS, rd(*d), RDX);
+            }
+            Op::FStr(d, _, _, _, c) => {
+                // frozen literal: the pinned fstring once resolved (embedded
+                // if already known, else loaded from the op's cell; empty
+                // cell -> `bl_op` fills it)
+                let v = unsafe { *c.get() };
+                if !v.is_undef() {
+                    a.mov_ri(RAX, v.0);
+                    a.store(REGS, rd(*d), RAX);
+                } else {
+                    let l = a.label();
+                    slow.push((l, pc));
+                    a.mov_ri(RAX, c.get() as u64);
+                    a.load(RAX, RAX, 0);
+                    a.cmp_ri(RAX, UNDEF_BITS as i32);
+                    a.jcc(Cc::E, l);
+                    a.store(REGS, rd(*d), RAX);
+                }
             }
             Op::Not(d, s) => {
                 let l = a.label();
@@ -581,7 +919,7 @@ fn translate(f: &'static IFunc, code: &Code) -> Option<(Vec<u8>, Option<usize>)>
                 // `tramp`); a miss runs the op in `bl_op` (which fills the cache)
                 let ways = unsafe { [(*s.cc.get()).words, (*s.cc2.get()).words] };
                 'send: {
-                if ways.iter().all(|w| w[0] == 0) {
+                if warm && ways.iter().all(|w| w[0] == 0) {
                     // not run before this compile: only `bl_op_cold` (~16
                     // bytes instead of ~250; it recompiles once warm)
                     a.mov_ri(RSI, (pc * std::mem::size_of::<Op>()) as u64);
@@ -623,8 +961,8 @@ fn translate(f: &'static IFunc, code: &Code) -> Option<(Vec<u8>, Option<usize>)>
                 // fast-entry check only for interpreted code. Another entry
                 // later takes the generic call (correct, a bit slower).
                 let me_kind = |w: &[u64; 4]| if w[2] == 0 { 0xff } else { unsafe { *((w[2] as usize + ME_KIND_OFFSET) as *const u8) } };
-                let want_attr = ways.iter().any(|w| w[0] != 0 && me_kind(w) == if argc == 0 { 2 } else { 3 });
-                let want_fast = ways.iter().any(|w| w[0] != 0 && w[3] == tramp as usize as u64);
+                let want_attr = !warm || ways.iter().any(|w| w[0] != 0 && me_kind(w) == if argc == 0 { 2 } else { 3 });
+                let want_fast = !warm || ways.iter().any(|w| w[0] != 0 && w[3] == tramp as usize as u64);
                 // Integer#& | ^ >> on fixnums (the cached entry is the builtin)
                 if argc == 1 && matches!(nm, "&" | "|" | "^" | ">>") {
                     let int_l = a.label();
@@ -818,6 +1156,32 @@ fn translate(f: &'static IFunc, code: &Code) -> Option<(Vec<u8>, Option<usize>)>
                 a.jcc(Cc::E, l);
                 a.store(REGS, rd(*d), RAX);
             }
+            // yj2 ic_const.rs: serial (+ base) compare, value load
+            Op::ConstTop(d, _, sc) => {
+                let l = a.label();
+                slow.push((l, pc));
+                a.mov_ri(R10, sc.get() as u64);
+                a.load(RAX, G, gd(G_CSERIAL));
+                a.load(RAX, RAX, 0);
+                a.cmp_rm(RAX, R10, 0);
+                a.jcc(Cc::NE, l);
+                a.load(RAX, R10, 8);
+                a.store(REGS, rd(*d), RAX);
+            }
+            Op::ConstScoped(d, b, _, c) => {
+                let l = a.label();
+                slow.push((l, pc));
+                a.mov_ri(R10, c.get() as u64);
+                a.load(RAX, G, gd(G_CSERIAL));
+                a.load(RAX, RAX, 0);
+                a.cmp_rm(RAX, R10, 0);
+                a.jcc(Cc::NE, l);
+                a.load(RAX, REGS, rd(*b));
+                a.cmp_rm(RAX, R10, 8);
+                a.jcc(Cc::NE, l);
+                a.load(RAX, R10, 16);
+                a.store(REGS, rd(*d), RAX);
+            }
             Op::Arr(d, elems) if (1..=ARY_INLINE_MAX).contains(&elems.len()) && inline_alloc() => {
                 // emit.rs `ary_new_inline`: TLAB bump of an Array with the
                 // elements inline (no barrier: fresh young object)
@@ -994,6 +1358,25 @@ fn translate(f: &'static IFunc, code: &Code) -> Option<(Vec<u8>, Option<usize>)>
         }
     }
     let s0 = a.len();
+    // BBV side exits: resume the activation in the interpreter at pc
+    for (l, pc) in exits {
+        a.bind(l);
+        a.mov_ri(RSI, pc as u64);
+        a.call_m(G, gd(G_EXIT));
+        a.jmp(exit);
+    }
+    for (l, pc, wp) in ivmiss {
+        a.bind(l);
+        a.mov_rr(RDI, CX);
+        a.mov_ri(RSI, (pc * std::mem::size_of::<Op>()) as u64);
+        a.add_rr(RSI, OPS);
+        a.mov_ri(RDX, wp);
+        a.mov_ri(RAX, bl_ivar_miss as usize as u64);
+        a.call_r(RAX);
+        a.test_rr(RAX, RAX);
+        a.jcc(Cc::E, exc_target(pc));
+        a.jmp(labels[pc + 1]);
+    }
     for (fl, l, pc) in floats {
         a.bind(fl);
         if let Op::Bin(k, d, _, _) = &ops[pc] {
@@ -1216,12 +1599,27 @@ fn float_bin(a: &mut Asm, k: BinK, d: R, l: Label) {
 fn env_at(a: &mut Asm, hops: u32) {
     if hops == NOH {
         a.load(RAX, CX, std::mem::offset_of!(Cx, myenv) as i32);
+        env_fwd(a);
     } else {
         a.load(RAX, CX, std::mem::offset_of!(Cx, outer) as i32);
+        env_fwd(a);
         for _ in 0..hops {
             a.load(RAX, RAX, ENV_PARENT_OFFSET as i32);
+            env_fwd(a);
         }
     }
+}
+
+/// yj7: rax = `rt::env_live(rax)` (a materialised frame Env forwards; CHECK
+/// mode verifies). Fast path: one byte test of the header's kind bits.
+fn env_fwd(a: &mut Asm) {
+    let ok = a.label();
+    a.test32_mi(RAX, 4, ((rt::ENV_FWD | rt::ENV_CK) >> 32) as u32);
+    a.jcc(Cc::E, ok);
+    a.mov_rr(RDI, RAX);
+    a.mov_ri(RAX, rt::jd_rt_env_fwd as extern "C" fn(Value) -> Value as usize as u64);
+    a.call_r(RAX);
+    a.bind(ok);
 }
 
 /// rax must be a plain Array (`class == Array`, Array index methods not
@@ -1290,7 +1688,8 @@ fn fast_entry(a: &mut Asm, f: &'static IFunc, code: &Code, body: Label, trace_p:
     a.cmp8_mi(RAX, 0, 0);
     a.jcc(Cc::NE, fb);
     a.mov_ri(RAX, trace_p);
-    a.cmp32_mi(RAX, 0, 0);
+    // yj2: only events the interpreter fires itself force the slow entry
+    a.test32_mi(RAX, 0, trace_code_events());
     a.jcc(Cc::NE, fb);
     a.mov_ri(RAX, &f.compiled as *const _ as u64);
     a.cmp_mi(RAX, 0, 0);
@@ -1355,7 +1754,7 @@ fn fast_entry(a: &mut Asm, f: &'static IFunc, code: &Code, body: Label, trace_p:
     }
     a.mov_ri(RAX, NIL_BITS);
     let nil_n = code.nslots.saturating_sub(req);
-    if nil_n >= 8 {
+    if nil_n >= 32 {
         // a store loop (16 bytes; `rep stosq` starts too slowly for these
         // counts: fib 155 vs 98 ms). th (rdi) is in cx.th and argv (rcx)
         // was read: both free
@@ -1467,6 +1866,23 @@ fn prof(o: &Op) {
             },
             0,
         ),
+        // yj1: which IR instruction a Gen* is (perf1: Gen* dominates Rails)
+        Op::Gen(i) => {
+            static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+            let s = format!("{i:?}");
+            let v = s.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("?");
+            let mut ns = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+            // entries are "Gen* <variant>" (leaked once per variant)
+            let n = match ns.iter().find(|n| &n[5..] == v) {
+                Some(n) => *n,
+                None => {
+                    let n: &'static str = Box::leak(format!("Gen* {v}").into_boxed_str());
+                    ns.push(n);
+                    n
+                }
+            };
+            (n, 0)
+        }
         o => (op_name(o), 0),
     };
     let mut p = PROF.lock().unwrap();
@@ -1516,6 +1932,51 @@ unsafe extern "C" fn bl_op_cold(cx: *mut Cx, op: *const Op) -> u64 {
     bl_op(cx, op)
 }
 
+/// Older (class, index) pairs per BBV IvarGet site (chain depth = 1 + this = 8,
+/// YJIT GET_IVAR_MAX_DEPTH).
+const IV_WAYS: usize = 7;
+
+/// BBV IvarGet miss: run the op (`bl_op` refills the site's SlotCache) and
+/// keep the entry it replaced in a free way of the site's chain.
+unsafe extern "C" fn bl_ivar_miss(cx: *mut Cx, op: *const Op, ways: *mut u64) -> u64 {
+    let Op::IvarGet(_, _, sc) = &*op else { return bl_op(cx, op) };
+    let before = (*sc.get()).words;
+    let r = bl_op(cx, op);
+    let after = (*sc.get()).words;
+    if bbv_exit::stats_on() {
+        bbv_exit::IVAR_MISSES.fetch_add(1, Relaxed);
+    }
+    if before[0] != 0 && after[0] != before[0] {
+        let w = std::slice::from_raw_parts_mut(ways, 2 * IV_WAYS);
+        // fill free ways only (no eviction: a megamorphic site keeps its
+        // first classes instead of thrashing, like YJIT's depth limit)
+        if !w.chunks(2).any(|c| c[0] == before[0]) {
+            if let Some(i) = (0..IV_WAYS).find(|&i| w[2 * i] == 0) {
+                w[2 * i + 1] = before[1];
+                w[2 * i] = before[0];
+            }
+        }
+    }
+    r
+}
+
+/// `JDRUBY_BBV=1`: recompile after a site became generic (bbv_exit); unlike
+/// `recompile` not limited to once (bbv_exit bounds the count).
+#[inline(never)]
+fn recompile_bbv(f: &'static IFunc) {
+    let old = f.bl.load(Relaxed);
+    if old <= 1 || cur_tier() == 0 {
+        return;
+    }
+    let oldx = f.blx.load(Relaxed);
+    f.bl.store(0, Relaxed);
+    compile(f);
+    if f.bl.load(Relaxed) <= 1 {
+        f.bl.store(old, Relaxed);
+        f.blx.store(oldx, Relaxed);
+    }
+}
+
 /// The one recompile of `f` (see `bl_op_cold`).
 #[inline(never)]
 fn recompile(f: &'static IFunc) {
@@ -1551,6 +2012,11 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
         Op::Mov(d, s) => cx.s(*d, cx.g(*s)),
         Op::Str(d, p, n, fl) => {
             let v = rt::jd_rt_str_new(th, *p, *n as _, *fl);
+            cx.s(*d, v)
+        }
+        Op::FStr(d, n, fl, p, c) => cx.s(*d, fstr_op(th, *n, *fl, *p, c)),
+        Op::ReLit(d, s, o, c) => {
+            let v = chk!(relit_op(th, cx.g(*s), *o, c));
             cx.s(*d, v)
         }
         Op::EnvGet(d, hops, slot) => {
@@ -1599,6 +2065,19 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
             }
             chk!(rt::jd_rt_ivar_set(th, s, *name, v, sc.get()));
         }
+        Op::ConstTop(d, name, sc) => {
+            let w = &(*sc.get()).words;
+            if w[0] == const_serial() {
+                cx.s(*d, Value(w[1]));
+            } else {
+                let v = chk!(ic_const::top_miss(th, *name, sc.get()));
+                cx.s(*d, v)
+            }
+        }
+        Op::ConstScoped(d, b, name, c) => {
+            let v = chk!(ic_const::scoped_get(th, cx.g(*b), *name, c.get()));
+            cx.s(*d, v)
+        }
         Op::ConstLex(d, name, sc) => {
             let w = &(*sc.get()).words;
             if w[0] == const_serial() && w[1] != 0 {
@@ -1638,6 +2117,7 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
             }
         }
         Op::IsNil(d, s) => cx.s(*d, Value::from_bool(cx.g(*s).0 == NIL_BITS)),
+        Op::IsType(d, s, t) => cx.s(*d, Value::from_bool(crate::is_type(cx.g(*s), *t))),
         Op::Line(n) => {
             (*cx.fr).line = *n;
             if rt::trace_on(rt::trace_ev::LINE) {

@@ -14,15 +14,40 @@ pub struct TimeData {
     pub sec: i64,
     pub nsec: i64,
     pub mode: Mode,
+    /// Mode::Local: the local zone fields once computed, keyed by `sec` (CRuby caches
+    /// the broken-down time: a Time made by Time.local / #localtime keeps its offset
+    /// after ENV["TZ"] changes; Time.at / Time.now compute it on first use)
+    pub loc: std::cell::RefCell<Option<(i64, (i64, String, bool))>>,
+    /// the part below one nanosecond as num/den of a nanosecond (0 <= num < den; (0, 1) =
+    /// none): Time.at(Rational) keeps it exactly like CRuby (Rails xmlschema(12))
+    pub sub: (i64, i64),
 }
 impl Payload for TimeData {
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(TimeData { sec: self.sec, nsec: self.nsec, mode: self.mode }))
+        Some(Box::new(TimeData { sec: self.sec, nsec: self.nsec, mode: self.mode, loc: self.loc.clone(), sub: self.sub }))
     }
 }
 fn mk(cls: Value, sec: i64, nsec: i64, mode: Mode) -> Value {
     let (sec, nsec) = (sec + nsec.div_euclid(1_000_000_000), nsec.rem_euclid(1_000_000_000));
-    typed_new(cls, Kind::Time, Box::new(TimeData { sec, nsec, mode }))
+    typed_new(cls, Kind::Time, Box::new(TimeData { sec, nsec, mode, loc: Default::default(), sub: (0, 1) }))
+}
+/// local zone fields of a Mode::Local time (cached, see TimeData::loc)
+fn loc(t: &TimeData) -> (i64, String, bool) {
+    if let Some((k, v)) = &*t.loc.borrow() {
+        if *k == t.sec {
+            return v.clone();
+        }
+    }
+    let v = local_info(t.sec);
+    *t.loc.borrow_mut() = Some((t.sec, v.clone()));
+    v
+}
+/// computes the local fields now (Time.local, #localtime), so they survive a TZ change
+fn fix_local(t: &TimeData) {
+    if t.mode == Mode::Local {
+        *t.loc.borrow_mut() = None;
+        loc(t);
+    }
 }
 pub fn time_at(secs: f64) -> Value {
     let s = secs.floor();
@@ -54,14 +79,14 @@ fn offset_of(t: &TimeData) -> i64 {
     match t.mode {
         Mode::Utc => 0,
         Mode::Fixed(o) => o,
-        Mode::Local => local_info(t.sec).0,
+        Mode::Local => loc(t).0,
     }
 }
 fn zone_of(t: &TimeData) -> Option<String> {
     match t.mode {
         Mode::Utc => Some("UTC".into()),
         Mode::Fixed(_) => None,
-        Mode::Local => Some(local_info(t.sec).1),
+        Mode::Local => Some(loc(t).1),
     }
 }
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -252,7 +277,7 @@ pub fn strftime(t: &TimeData, f: &[u8]) -> Vec<u8> {
             b'L' | b'N' => {
                 let w = width.unwrap_or(if conv == b'L' { 3 } else { 9 });
                 let ns = format!("{:09}", t.nsec);
-                if w <= 9 { ns[..w].to_string() } else { format!("{}{}", ns, "0".repeat(w - 9)) }
+                if w <= 9 { ns[..w].to_string() } else { format!("{}{}", ns, sub_digits(t.sub, w - 9)) }
             }
             b'z' => {
                 let s = fmt_off(off, colons);
@@ -366,6 +391,7 @@ fn tz_obj(t: Value) -> Value {
 fn apply_zone(th: &mut Thread, t: Value, z: Value) -> R<()> {
     let sec = td(t).sec;
     td(t).mode = mode_at(th, z, sec)?;
+    fix_local(td(t));
     let keep = if is_zone_obj(z) { z } else { Value::NIL };
     if keep.truthy() || tz_obj(t).truthy() {
         ivar_set(th, t, intern("__tz"), keep)?;
@@ -373,9 +399,9 @@ fn apply_zone(th: &mut Thread, t: Value, z: Value) -> R<()> {
     Ok(())
 }
 /// new Time at (sec, nsec) in the zone of `like` (zone object: offset recomputed)
-fn mk_like(th: &mut Thread, like: Value, sec: i64, nsec: i64) -> R {
+fn mk_like(th: &mut Thread, cls: Value, like: Value, sec: i64, nsec: i64) -> R {
     let x = td(like);
-    let v = mk(obj_class(like), sec, nsec, x.mode);
+    let v = mk(cls, sec, nsec, x.mode);
     let z = tz_obj(like);
     // (an in-place #utc / #localtime turned the mode away from the zone's Fixed offset)
     if z.truthy() && matches!(x.mode, Mode::Fixed(_)) {
@@ -411,6 +437,20 @@ fn parse_off(th: &mut Thread, v: Value) -> R<Mode> {
     }
     if is_zone_obj(v) {
         return Err(th.arg_error("timezone objects are not supported yet"));
+    }
+    // time.c utc_offset_arg: rb_check_string_type (#to_str) first, then num_exact
+    // (#to_int for a non-Numeric object)
+    if !is_string(v) && v.is_heap() {
+        if respond_to(v, intern("to_str"), true) {
+            let s = call(th, v, intern("to_str"), &[])?;
+            return parse_off(th, s);
+        }
+        if !is_float(v) && respond_to(v, intern("to_int"), true) && !respond_to(v, intern("to_r"), true) {
+            let i = call(th, v, intern("to_int"), &[])?;
+            if is_integer(i) {
+                return parse_off(th, i);
+            }
+        }
     }
     let s = if is_string(v) { str_lossy(v) } else { return Err(th.type_error(format!("can't convert {} into an exact number", class_name(obj_class(v))))) };
     let b = s.as_bytes();
@@ -472,19 +512,112 @@ fn sec_ns(th: &mut Thread, v: Value) -> R<(i64, i64)> {
     // (CRuby num_exact: anything that responds to #to_r is accepted, e.g.
     // ActiveSupport::Duration through respond_to_missing?)
     let to_r = v.truthy() && (is_a(v, vm().c.numeric) || call_str(th, v, "respond_to?", &[intern("to_r")])?.truthy());
+    // num_exact: an object without #to_r but with #to_int (rb_check_to_int)
+    if !to_r && v.is_heap() && respond_to(v, intern("to_int"), true) {
+        let i = call(th, v, intern("to_int"), &[])?;
+        if is_integer(i) {
+            return Ok((expect_int(th, i)?, 0));
+        }
+    }
     if !to_r {
         let n = if v.is_nil() { "nil".to_string() } else { class_name(obj_class(v)) };
         return Err(th.type_error(format!("can't convert {} into an exact number", n)));
     }
-    let w = call(th, v, intern("floor"), &[])?;
+    let (wi, ns, _) = rational_sec_ns(th, v)?;
+    Ok((wi, ns))
+}
+/// An exact (#to_r) seconds value -> whole seconds, nanoseconds (floored, as CRuby) and the
+/// part below a nanosecond as (num, den) of a nanosecond ((0, 1) when none or too wide).
+fn rational_sec_ns(th: &mut Thread, v: Value) -> R<(i64, i64, (i64, i64))> {
+    let _g = root_scope();
+    let w = root(call(th, v, intern("floor"), &[])?);
     let wi = expect_int(th, w)?;
-    let fr = call(th, v, intern("-"), &[w])?;
-    let ns = call(th, fr, intern("*"), &[fix(1_000_000_000)])?;
-    let ns = call(th, ns, intern("round"), &[])?;
-    Ok((wi, expect_int(th, ns)?))
+    let fr = root(call(th, v, intern("-"), &[w])?);
+    let nsr = root(call(th, fr, intern("*"), &[fix(1_000_000_000)])?);
+    let nsf = root(call(th, nsr, intern("floor"), &[])?);
+    let ns = expect_int(th, nsf)?;
+    let rem = root(call(th, nsr, intern("-"), &[nsf])?);
+    let mut sub = (0, 1);
+    if rem.is_heap() && class_name(obj_class(rem)) == "Rational" {
+        let (n, d) = (call(th, rem, intern("numerator"), &[])?, call(th, rem, intern("denominator"), &[])?);
+        if n.is_fixnum() && d.is_fixnum() && n.as_fixnum() > 0 && d.as_fixnum() > 0 {
+            sub = (n.as_fixnum(), d.as_fixnum());
+        }
+    }
+    Ok((wi, ns, sub))
+}
+/// sec_ns plus the sub-nanosecond part of a Rational (only Rationals carry one).
+fn sec_ns_sub(th: &mut Thread, v: Value) -> R<(i64, i64, (i64, i64))> {
+    if v.is_heap() && class_name(obj_class(v)) == "Rational" {
+        return rational_sec_ns(th, v);
+    }
+    // a Float with a fraction is converted exactly (CRuby: Time.at(1.9).nsec == 899999999,
+    // Time + 0.1234560001 keeps its digits below the nanosecond)
+    if is_float(v) && float_val(v).is_finite() && float_val(v).fract() != 0.0 {
+        let r = call(th, v, intern("to_r"), &[])?;
+        return rational_sec_ns(th, r);
+    }
+    let (s, n) = sec_ns(th, v)?;
+    Ok((s, n, (0, 1)))
+}
+/// a + b of two sub-nanosecond fractions: (carry in ns, fraction)
+fn sub_add(a: (i64, i64), b: (i64, i64)) -> (i64, (i64, i64)) {
+    let (n, d) = (a.0 as i128 * b.1 as i128 + b.0 as i128 * a.1 as i128, a.1 as i128 * b.1 as i128);
+    let g = gcd_i128(n.abs(), d).max(1);
+    let (n, d) = (n / g, d / g);
+    let carry = n.div_euclid(d);
+    let n = n.rem_euclid(d);
+    match (i64::try_from(n), i64::try_from(d)) {
+        (Ok(n), Ok(d)) if n != 0 => (carry as i64, (n, d)),
+        _ => (carry as i64, (0, 1)),
+    }
+}
+/// exact order of two times (sec, nsec, then the sub-nanosecond fractions)
+fn tcmp(a: &TimeData, b: &TimeData) -> std::cmp::Ordering {
+    (a.sec, a.nsec).cmp(&(b.sec, b.nsec)).then_with(|| (a.sub.0 as i128 * b.sub.1 as i128).cmp(&(b.sub.0 as i128 * a.sub.1 as i128)))
+}
+/// Time#subsec: nsec/1e9 plus the sub-nanosecond fraction (Integer 0 when none)
+fn subsec_r(th: &mut Thread, s: Value) -> R {
+    let (n, sub) = (td(s).nsec, td(s).sub);
+    if n == 0 && sub.0 == 0 {
+        return Ok(fix(0));
+    }
+    let r = rational(th, n, 1_000_000_000)?;
+    if sub.0 == 0 {
+        return Ok(r);
+    }
+    let _g = root_scope();
+    root(r);
+    let f = root(rational(th, sub.0, sub.1)?);
+    let f = root(call(th, f, intern("/"), &[fix(1_000_000_000)])?);
+    call(th, r, intern("+"), &[f])
+}
+/// `k` decimal digits below the nanosecond of a sub fraction (truncated)
+pub fn sub_digits(sub: (i64, i64), k: usize) -> String {
+    let mut out = String::with_capacity(k);
+    let (mut n, d) = (sub.0 as i128, sub.1 as i128);
+    for _ in 0..k {
+        n *= 10;
+        out.push((b'0' + (n / d) as u8) as char);
+        n %= d;
+    }
+    out
+}
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 fn comp_int(th: &mut Thread, v: Value, i: usize) -> R<i64> {
+    // time.c month_arg: rb_check_string_type first (#to_str), then obj2ubits (#to_int)
+    if i == 1 && !is_string(v) && v.is_heap() && !is_integer(v) && !is_float(v) && respond_to(v, intern("to_str"), true) {
+        let s = call(th, v, intern("to_str"), &[])?;
+        if is_string(s) {
+            return comp_int(th, s, i);
+        }
+    }
     if is_string(v) {
         let st = str_lossy(v).to_ascii_lowercase();
         if i == 1 {
@@ -507,12 +640,18 @@ fn comp_int(th: &mut Thread, v: Value, i: usize) -> R<i64> {
 fn from_civil(th: &mut Thread, cls: Value, a: &[Value], mode: Mode) -> R {
     let mut p = [2000i64, 1, 1, 0, 0, 0];
     let mut ns = 0;
+    let mut sub = (0i64, 1i64);
     for (i, &v) in a.iter().take(6).enumerate() {
+        // the year is required (time.c obj2vint -> NUM2INT: nil is a TypeError)
+        if i == 0 && v.is_nil() {
+            return Err(th.type_error("no implicit conversion of nil into Integer"));
+        }
         if v.is_nil() {
             continue;
         }
         if i == 5 {
-            let (s, n) = sec_ns(th, v)?;
+            let (s, n, f) = sec_ns_sub(th, v)?;
+            sub = f;
             p[5] = s;
             ns = n;
         } else {
@@ -568,7 +707,10 @@ fn from_civil(th: &mut Thread, cls: Value, a: &[Value], mode: Mode) -> R {
             }
         }
     };
-    Ok(mk(cls, sec, ns, mode))
+    let t = mk(cls, sec, ns, mode);
+    td(t).sub = sub; // Rational / Float seconds keep their part below 1 ns (date_core DateTime#to_time)
+    fix_local(td(t));
+    Ok(t)
 }
 
 fn s_new(th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
@@ -619,6 +761,14 @@ fn parse_new_string(th: &mut Thread, c: Value, s: Value, inz: Option<Value>, pre
         if *i == st { None } else { std::str::from_utf8(&b[st..*i]).ok()?.parse().ok() }
     };
     let y = rd(&mut i, 10).ok_or_else(|| bad(th))?;
+    // a String of just the year: Jan 1 of that year (time.c time_init_parse)
+    if i >= b.len() && i >= 4 {
+        let mode = match inz {
+            Some(z) => parse_off(th, z)?,
+            None => Mode::Local,
+        };
+        return from_civil(th, c, &[fix(y)], mode);
+    }
     if i >= b.len() || i < 4 {
         return Err(if i < 4 { th.arg_error(format!("year must be 4 or more digits: {}", &st[..i.min(st.len())])) } else { th.arg_error("no time information") });
     }
@@ -700,6 +850,19 @@ fn time_invcmp(th: &mut Thread, s: Value, o: Value) -> R {
 fn add_usec_arg(th: &mut Thread, t: Value, u: Option<Value>) -> R {
     let Some(u) = u.filter(|u| !u.is_nil()) else { return Ok(t) };
     let u = if is_string(u) { call(th, u, intern("to_r"), &[])? } else { u };
+    if u.is_heap() && class_name(obj_class(u)) == "Rational" {
+        // exact: usec/1e6 seconds, the part below 1 ns kept (time.rb Time.parse of
+        // "...00.123456789123456789Z" passes a Rational usec; compat5, oj odd_xml_time)
+        let secs = call(th, u, intern("quo"), &[Value::fixnum(1_000_000)])?;
+        let (s, ns, sub) = sec_ns_sub(th, secs)?;
+        let d = td(t);
+        let (carry, sub) = sub_add(d.sub, sub);
+        let n = d.nsec + ns + carry;
+        d.sec += s + n.div_euclid(1_000_000_000);
+        d.nsec = n.rem_euclid(1_000_000_000);
+        d.sub = sub;
+        return Ok(t);
+    }
     let (whole, frac_ns) = sec_ns(th, u)?; // whole microseconds + fraction (as ns of a second-unit)
     let add = whole * 1000 + frac_ns / 1_000_000;
     let d = td(t);
@@ -724,6 +887,7 @@ fn s_local(th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
                     let (o2, _, d2) = local_info(s2);
                     if o2 == off && d2 == want {
                         x.sec = s2;
+                        fix_local(x);
                         break;
                     }
                 }
@@ -741,9 +905,9 @@ fn s_at(th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     check_args(th, &a, 1, 3)?;
     let inz = kw_get(th, kw, "in")?;
-    let (mut sec, mut ns, mode) = if let Some(t) = typed::<TimeData>(a[0]) { (t.sec, t.nsec, t.mode) } else {
-        let (s, n) = sec_ns(th, a[0])?;
-        (s, n, Mode::Local)
+    let (mut sec, mut ns, mode, mut frac) = if let Some(t) = typed::<TimeData>(a[0]) { (t.sec, t.nsec, t.mode, t.sub) } else {
+        let (s, n, sb) = sec_ns_sub(th, a[0])?;
+        (s, n, Mode::Local, sb)
     };
     if let Some(&sub) = a.get(1) {
         let unit = a.get(2).map(|u| sym_str(*u)).unwrap_or_else(|| "microsecond".into());
@@ -755,6 +919,15 @@ fn s_at(th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
         };
         if is_integer(sub) {
             ns += expect_int(th, sub)? * mul;
+        } else if sub.is_heap() && class_name(obj_class(sub)) == "Rational" {
+            // exact: sub * unit nanoseconds, the part below 1 ns kept in `frac`
+            let x = call(th, sub, intern("*"), &[fix(mul)])?;
+            let x = call(th, x, intern("/"), &[fix(1_000_000_000)])?;
+            let (s2, n2, f2) = rational_sec_ns(th, x)?;
+            let (carry, f) = sub_add(frac, f2);
+            frac = f;
+            sec += s2;
+            ns += n2 + carry;
         } else {
             let f = expect_f64(th, sub)?;
             ns += (f * mul as f64).round() as i64;
@@ -764,9 +937,12 @@ fn s_at(th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
     }
     let tz = typed::<TimeData>(a[0]).map(|_| tz_obj(a[0])).unwrap_or(Value::NIL);
     if inz.is_none() && tz.truthy() {
-        return mk_like(th, a[0], sec, ns);
+        let v = mk_like(th, c, a[0], sec, ns)?;
+        td(v).sub = frac;
+        return Ok(v);
     }
     let v = mk(c, sec, ns, mode);
+    td(v).sub = frac;
     if let Some(z) = inz {
         let _g = root_scope();
         root(v);
@@ -779,12 +955,20 @@ fn plus(th: &mut Thread, s: Value, d: Value, neg: bool) -> R {
     if typed::<TimeData>(d).is_some() {
         return Err(th.type_error("time + time?"));
     }
-    let (ds, dn) = sec_ns(th, d)?;
+    let (ds, dn, dsub) = sec_ns_sub(th, d)?;
     let t = td(s);
-    let (ds, dn) = if neg { (-ds, -dn) } else { (ds, dn) };
-    let (sec, ns) = (t.sec + ds, t.nsec + dn);
+    // -(ds s + dn ns + n/d ns) = -ds s + (-dn - 1) ns + (d - n)/d ns
+    let (ds, dn, dsub) = match (neg, dsub) {
+        (false, _) => (ds, dn, dsub),
+        (true, (0, _)) => (-ds, -dn, (0, 1)),
+        (true, (n, den)) => (-ds, -dn - 1, (den - n, den)),
+    };
+    let (carry, sub) = sub_add(t.sub, dsub);
+    let (sec, ns) = (t.sec + ds, t.nsec + dn + carry);
     let (sec, ns) = (sec + ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
-    mk_like(th, s, sec, ns)
+    let v = mk_like(th, vm().c.time, s, sec, ns)?;
+    td(v).sub = sub;
+    Ok(v)
 }
 
 fn rational(th: &mut Thread, num: i64, den: i64) -> R {
@@ -802,16 +986,17 @@ pub fn init() {
     def_s(t, "mktime", -1, s_local);
     def_s(t, "utc", -1, s_utc);
     def_s(t, "gm", -1, s_utc);
-    def(t, "initialize_copy", 1, |_, s, a, _| { let o = td(a[0]); let n = td(s); n.sec = o.sec; n.nsec = o.nsec; n.mode = o.mode; Ok(s) });
+    def(t, "initialize_copy", 1, |_, s, a, _| { let o = td(a[0]); let n = td(s); n.sec = o.sec; n.nsec = o.nsec; n.mode = o.mode; n.loc = o.loc.clone(); n.sub = o.sub; Ok(s) });
     def(t, "to_i", 0, |_, s, _, _| Ok(fix(td(s).sec)));
     def(t, "tv_sec", 0, |_, s, _, _| Ok(fix(td(s).sec)));
     def(t, "to_f", 0, |_, s, _, _| Ok(float_new(td(s).sec as f64 + td(s).nsec as f64 / 1e9)));
-    def(t, "to_r", 0, |th, s, _, _| { let x = td(s); let r = rational(th, x.nsec, 1_000_000_000)?; call(th, r, intern("+"), &[fix(x.sec)]) });
+    // always a Rational (Integer + Rational(0) would collapse to an Integer)
+    def(t, "to_r", 0, |th, s, _, _| { let r = subsec_r(th, s)?; let r = if is_integer(r) { rational(th, 0, 1)? } else { r }; let _g = root_scope(); root(r); let w = rational(th, td(s).sec, 1)?; call(th, w, intern("+"), &[r]) });
     def(t, "usec", 0, |_, s, _, _| Ok(fix(td(s).nsec / 1000)));
     def(t, "tv_usec", 0, |_, s, _, _| Ok(fix(td(s).nsec / 1000)));
     def(t, "nsec", 0, |_, s, _, _| Ok(fix(td(s).nsec)));
     def(t, "tv_nsec", 0, |_, s, _, _| Ok(fix(td(s).nsec)));
-    def(t, "subsec", 0, |th, s, _, _| { let n = td(s).nsec; if n == 0 { return Ok(fix(0)); } rational(th, n, 1_000_000_000) });
+    def(t, "subsec", 0, |th, s, _, _| subsec_r(th, s));
     def(t, "-", 1, |th, s, a, _| {
         if let Some(o) = typed::<TimeData>(a[0]) {
             let x = td(s);
@@ -823,16 +1008,16 @@ pub fn init() {
     // no Time#succ: removed in CRuby 3.x+ ((Time..Time).each must raise "can't iterate from Time")
     // Non-Time operands: CRuby's time_cmp falls back to rb_invcmp (-(other <=> self)), and
     // Time#== is Comparable#== over it, so Time == ActiveSupport::TimeWithZone works.
-    def(t, "<=>", 1, |th, s, a, _| match typed::<TimeData>(a[0]) { Some(o) => { let x = td(s); Ok(fix(((x.sec, x.nsec).cmp(&(o.sec, o.nsec))) as i64)) } None => time_invcmp(th, s, a[0]) });
+    def(t, "<=>", 1, |th, s, a, _| match typed::<TimeData>(a[0]) { Some(o) => { let x = td(s); Ok(fix(tcmp(x, o) as i64)) } None => time_invcmp(th, s, a[0]) });
     def(t, "==", 1, |th, s, a, _| {
-        if let Some(o) = typed::<TimeData>(a[0]) { return Ok(bool_v((o.sec, o.nsec) == (td(s).sec, td(s).nsec))); }
+        if let Some(o) = typed::<TimeData>(a[0]) { return Ok(bool_v(tcmp(td(s), o).is_eq())); }
         // Comparable#==: dynamic `self <=> other` (ActiveSupport's Time#<=> coerces Strings
         // via String#to_datetime: message_metadata_tests JSON round trips)
         if a[0] == s { return Ok(Value::TRUE); }
         let r = call(th, s, intern("<=>"), &[a[0]])?;
         Ok(bool_v(r.is_fixnum() && r.as_fixnum() == 0))
     });
-    def(t, "eql?", 1, |_, s, a, _| Ok(bool_v(typed::<TimeData>(a[0]).is_some_and(|o| (o.sec, o.nsec) == (td(s).sec, td(s).nsec)))));
+    def(t, "eql?", 1, |_, s, a, _| Ok(bool_v(typed::<TimeData>(a[0]).is_some_and(|o| tcmp(td(s), o).is_eq()))));
     def(t, "hash", 0, |_, s, _, _| { let x = td(s); Ok(fix(((x.sec.wrapping_mul(1_000_000_007) ^ x.nsec) >> 2) & FIXNUM_MAX)) });
     for (n, i) in [("year", 0), ("month", 1), ("mon", 1), ("day", 2), ("mday", 2), ("hour", 3), ("min", 4), ("sec", 5), ("wday", 6), ("yday", 7)] {
         let f: RFn = match i {
@@ -905,9 +1090,9 @@ pub fn init() {
     def(t, "utc?", 0, |_, s, _, _| Ok(bool_v(td(s).mode == Mode::Utc)));
     def(t, "gmt?", 0, |_, s, _, _| Ok(bool_v(td(s).mode == Mode::Utc)));
     def(t, "localtime", -1, |th, s, a, _| { apply_zone(th, s, a.first().copied().unwrap_or(Value::NIL))?; Ok(s) });
-    def(t, "getlocal", -1, |th, s, a, _| { let x = td(s); let v = mk(obj_class(s), x.sec, x.nsec, x.mode); let _g = root_scope(); root(v); apply_zone(th, v, a.first().copied().unwrap_or(Value::NIL))?; Ok(v) });
-    def(t, "getutc", 0, |_, s, _, _| { let x = td(s); Ok(mk(obj_class(s), x.sec, x.nsec, Mode::Utc)) });
-    def(t, "getgm", 0, |_, s, _, _| { let x = td(s); Ok(mk(obj_class(s), x.sec, x.nsec, Mode::Utc)) });
+    def(t, "getlocal", -1, |th, s, a, _| { let x = td(s); let v = mk(obj_class(s), x.sec, x.nsec, x.mode); td(v).sub = x.sub; let _g = root_scope(); root(v); apply_zone(th, v, a.first().copied().unwrap_or(Value::NIL))?; Ok(v) });
+    def(t, "getutc", 0, |_, s, _, _| { let x = td(s); let v = mk(obj_class(s), x.sec, x.nsec, Mode::Utc); td(v).sub = x.sub; Ok(v) });
+    def(t, "getgm", 0, |_, s, _, _| { let x = td(s); let v = mk(obj_class(s), x.sec, x.nsec, Mode::Utc); td(v).sub = x.sub; Ok(v) });
     for n in ["utc_offset", "gmt_offset", "gmtoff"] {
         def(t, n, 0, |_, s, _, _| Ok(fix(offset_of(td(s)))));
     }
@@ -922,14 +1107,14 @@ pub fn init() {
             }
             return Ok(Value::FALSE);
         }
-        Ok(bool_v(td(s).mode == Mode::Local && local_info(td(s).sec).2))
+        Ok(bool_v(td(s).mode == Mode::Local && loc(td(s)).2))
     }
     def(t, "dst?", 0, |th, s, _, _| dst(th, s));
     def(t, "isdst", 0, |th, s, _, _| dst(th, s));
     def(t, "to_a", 0, |_, s, _, _| {
         let x = td(s);
         let c = civil(x);
-        let isdst = x.mode == Mode::Local && local_info(x.sec).2;
+        let isdst = x.mode == Mode::Local && loc(x).2;
         let out = ary_new(vec![fix(c.s), fix(c.mi), fix(c.h), fix(c.d), fix(c.m), fix(c.y), fix(c.wday), fix(c.yday), bool_v(isdst)]);
         ary_push(out, zone_of(x).map_or(Value::NIL, str_from));
         Ok(out)
@@ -948,7 +1133,7 @@ pub fn init() {
         }
         let ss = if x.nsec == 0 { fix(0) } else { rational(th, x.nsec, 1_000_000_000)? };
         hash_set(th, h, intern("subsec"), ss)?;
-        hash_set(th, h, intern("dst"), bool_v(x.mode == Mode::Local && local_info(x.sec).2))?;
+        hash_set(th, h, intern("dst"), bool_v(x.mode == Mode::Local && loc(x).2))?;
         let z = zone_of(x).map_or(Value::NIL, str_from);
         hash_set(th, h, intern("zone"), z)?;
         Ok(h)
@@ -1012,7 +1197,7 @@ fn round(th: &mut Thread, s: Value, a: &[Value], kind: u8) -> R {
     let n = if a.is_empty() { 0 } else { expect_int(th, a[0])? };
     let x = td(s);
     if n >= 9 {
-        return Ok(mk(obj_class(s), x.sec, x.nsec, x.mode));
+        return Ok(mk(vm().c.time, x.sec, x.nsec, x.mode));
     }
     let unit = 10i64.pow((9 - n.max(0)) as u32);
     let rem = x.nsec % unit;
@@ -1022,7 +1207,7 @@ fn round(th: &mut Thread, s: Value, a: &[Value], kind: u8) -> R {
         1 => base,
         _ => if rem > 0 { base + unit } else { base },
     };
-    Ok(mk(obj_class(s), x.sec, ns, x.mode))
+    Ok(mk(vm().c.time, x.sec, ns, x.mode))
 }
 
 fn xmlschema(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -1032,7 +1217,7 @@ fn xmlschema(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if n > 0 {
         let ns = format!("{:09}", x.nsec);
         out.push('.');
-        if n <= 9 { out.push_str(&ns[..n]); } else { out.push_str(&ns); out.push_str(&"0".repeat(n - 9)); }
+        if n <= 9 { out.push_str(&ns[..n]); } else { out.push_str(&ns); out.push_str(&sub_digits(x.sub, n - 9)); }
     }
     if x.mode == Mode::Utc {
         out.push('Z');

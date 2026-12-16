@@ -31,6 +31,10 @@ unsafe fn t_fin(o: *mut Header) {
         DOUBLE.fetch_add(1, Ordering::Relaxed);
     }
 }
+static GENR: Mutex<GenRoots> = Mutex::new(GenRoots::new());
+unsafe fn t_genroots(v: &mut Visitor) {
+    lock(&GENR).visit(v);
+}
 unsafe fn t_roots(v: &mut Visitor) {
     for r in TROOTS.iter() {
         // root slots are updated in place when their object is evacuated
@@ -95,22 +99,188 @@ fn run_inner<R>(f: &mut dyn FnMut() -> R) -> R {
 fn with_thread<R>(mut f: impl FnMut() -> R) -> R {
     let _g = lock(&SERIAL);
     SETUP.call_once(|| {
+        // the unit tests run with rt20's young-root mechanisms on (unless
+        // the environment says otherwise)
+        if std::env::var_os("JDRUBY_GC_YOUNG_ROOTS").is_none() {
+            std::env::set_var("JDRUBY_GC_YOUNG_ROOTS", "1");
+        }
         set_kind_hooks(TK, Some(t_trace), Some(t_fin));
         set_kind_hooks(TM, Some(t_trace), None);
         set_move_hooks(TM, Some(t_can_move), None);
         add_root_provider(t_roots);
+        add_root_provider(t_genroots);
     });
     clear_roots();
     init(Config::default());
     let anchor = 0u64;
     let base = black_box(&anchor) as *const u64 as *const u8;
     unsafe { register_thread(core::ptr::null_mut(), base) };
+    // A failing test must not leave its mutator registered: every later
+    // collection would wait forever for that dead thread to stop (the
+    // "hang" of rt16's testloop was buffer_retired_during_cycle_freed_by_it
+    // FAILING and the next tests blocking on the stop-the-world request).
+    struct Unreg;
+    impl Drop for Unreg {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                clear_roots();
+                unsafe { unregister_thread(core::ptr::null_mut()) };
+                init(Config::default());
+            }
+        }
+    }
+    let unreg = Unreg;
     let r = run_inner(&mut f);
+    core::mem::forget(unreg);
     clear_roots();
     collect(true);
     unsafe { unregister_thread(core::ptr::null_mut()) };
     init(Config::default());
     r
+}
+
+/// Regression (rt16's testloop "hangs"): a test that panics inside
+/// `with_thread` left its mutator registered and RUNNING, so the next
+/// test's first collection waited forever in `stop_world`. Now the failure
+/// stays a failure: the next collection completes.
+#[test]
+fn failed_test_does_not_block_the_next_collection() {
+    let t = std::thread::spawn(|| {
+        with_thread(|| unsafe {
+            let _ = make_garbage(100, 1);
+            panic!("deliberate test failure");
+        })
+    });
+    assert!(t.join().is_err());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        with_thread(|| unsafe {
+            let _ = make_garbage(100, 1);
+            collect(true);
+        });
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(60)).is_ok(), "collection after a failed test hung");
+}
+
+/// `JDRUBY_GC_WATCHDOG_MS`: a mutator that never reaches a safepoint makes
+/// the stop-the-world request abort with a thread dump instead of hanging.
+/// Runs the ignored child test below in a subprocess.
+#[test]
+fn watchdog_aborts_unanswered_stop() {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        // --nocapture: the report is written just before abort()
+        .args(["--exact", "tests::watchdog_child", "--ignored", "--test-threads", "1", "--nocapture"])
+        .env("JDRUBY_GC_WATCHDOG_MS", "300")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "child did not abort: {err}");
+    assert!(err.contains("stop-the-world request not answered"), "no watchdog report: {err}");
+    assert!(err.contains("state=RUNNING"), "no thread dump: {err}");
+}
+
+#[test]
+#[ignore]
+fn watchdog_child() {
+    with_thread(|| unsafe {
+        std::thread::spawn(|| {
+            let anchor = 0u64;
+            register_thread(core::ptr::null_mut(), black_box(&anchor) as *const u64 as *const u8);
+            // never polls a safepoint
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        collect(true);
+    });
+}
+
+/// rt22: a frame-allocated (`FL_STACK`) TK object with `n` slots in
+/// memory the conservative scan does not see (a Box), so its fields are
+/// kept alive only by precise tracing through a root.
+unsafe fn new_stack_obj(n: usize) -> (Box<[u64]>, *mut Header) {
+    let mut mem = vec![0u64; 3 + n].into_boxed_slice();
+    let o = mem.as_mut_ptr() as *mut Header;
+    init_stack_obj(o, TK as u64 | ((n as u64) << 32), Value::NIL);
+    *slot(o, 0) = Value::fixnum(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    (mem, o)
+}
+
+#[inline(never)]
+unsafe fn stack_child(s: *mut Header) -> i64 {
+    let y = new_obj(0);
+    set(s, 1, Value::from_ptr(y));
+    id(y)
+}
+
+#[test]
+fn stack_objects_are_roots_only() {
+    with_thread(|| unsafe {
+        let (_mem, s) = new_stack_obj(2);
+        assert!(is_stack_obj(Value::from_ptr(s)));
+        assert!(!is_heap_object(s as u64), "a stack object is not a heap object");
+        root(0, s);
+        let mut ids = Vec::new();
+        for round in 0..6 {
+            // young child stored with the stack object as owner: the
+            // barrier must not remember it
+            let y = new_obj(1);
+            let z = new_obj(0);
+            set(y, 1, Value::from_ptr(z));
+            set(s, 1 + round % 2, Value::from_ptr(y));
+            remember(s);
+            ids.push((id(y), id(z)));
+            clobber_stack();
+            collect(round == 3);
+            assert_eq!((*s).flags & GC_BITS_MASK, 0, "stack object got GC bits: {:#x}", (*s).flags);
+            let y = get(s, 1 + round % 2);
+            assert_eq!(id(y), ids[round].0);
+            assert_eq!(id(get(y, 1)), ids[round].1);
+        }
+        // a stack object reached only through another stack object
+        let (_m2, s2) = new_stack_obj(1);
+        let yid = stack_child(s2);
+        set(s, 1, Value::from_ptr(s2));
+        clobber_stack();
+        collect(false);
+        collect(true);
+        assert_eq!(id(get(s2, 1)), yid);
+        assert!(!finalized(yid));
+        // dropped from the root: its children die
+        clear_roots();
+        clobber_stack();
+        collect(true);
+        collect(true);
+        assert!(finalized(yid), "child of an unreachable stack object survived");
+    });
+}
+
+/// The verifier reports a heap object referring to a stack object.
+#[test]
+fn stack_object_escape_is_reported() {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .args(["--exact", "tests::stack_escape_child", "--ignored", "--test-threads", "1", "--nocapture"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "child did not abort: {err}");
+    assert!(err.contains("refer to stack-allocated objects"), "no escape report: {err}");
+}
+
+#[test]
+#[ignore]
+fn stack_escape_child() {
+    with_thread(|| unsafe {
+        let (_mem, s) = new_stack_obj(0);
+        let h = new_obj(1);
+        root(0, h);
+        set(h, 1, Value::from_ptr(s));
+        collect(true);
+    });
 }
 
 /// Build a list of `n` nodes; returns the head.
@@ -264,7 +434,7 @@ fn remembered_set() {
         collect(false);
         assert_eq!((*o).flags & (GC_MARK | GC_AGED), GC_AGED, "first survivor is aged, still young");
         collect(false);
-        assert_ne!((*o).flags & GC_MARK, 0, "second survivor must be old");
+        assert_ne!((*o).flags & GC_MARK, 0, "survivor past young_age must be old");
         let mut zids = Vec::new();
         for _ in 0..50 {
             zids.push(store_young(get_root(0)));
@@ -313,6 +483,98 @@ fn large_objects() {
         let idx = heap::INDEX.read().unwrap();
         assert_eq!(idx.find(big as usize + 80_000, true), Some(big));
         assert_eq!(idx.find(big as usize + 8, false), None);
+    });
+}
+
+/// rt22: a refused address-space reservation (RLIMIT_AS, overcommit
+/// policy; simulated by `JDRUBY_GC_TEST_REFUSE_RESERVE`) falls back to a
+/// plain mapping: growth in place is refused, the object works.
+#[test]
+fn large_reserve_refused_falls_back() {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .args(["--exact", "tests::large_reserve_refused_child", "--ignored", "--test-threads", "1", "--nocapture"])
+        .env("JDRUBY_GC_TEST_REFUSE_RESERVE", "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let o = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child failed: {err} {o}");
+    assert!(o.contains("1 passed"), "child did not run: {o}");
+}
+
+#[test]
+#[ignore]
+fn large_reserve_refused_child() {
+    with_thread(|| unsafe {
+        let n0 = 40_000;
+        let big = new_obj(n0);
+        root(0, big);
+        let c = new_obj(0);
+        let cid = id(c);
+        set(big, n0, Value::from_ptr(c));
+        collect(false);
+        collect(false);
+        assert!(!grow_large(big, 16 + 8 * (3 * n0 + 1)), "no reservation: no growth in place");
+        clobber_stack();
+        collect(true);
+        assert_eq!(id(get(big, n0)), cid);
+        assert_eq!(heap::RESERVE_STATS[0].load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn large_grow_in_place() {
+    with_thread(|| unsafe {
+        let n0 = 40_000; // 320 KB: mapped, address space reserved
+        let big = new_obj(n0);
+        root(0, big);
+        let c1 = new_obj(0);
+        let c1id = id(c1);
+        set(big, n0, Value::from_ptr(c1));
+        collect(false);
+        collect(false); // big (and c1) old
+        let n1 = 3 * n0;
+        let ok = grow_large(big, 16 + 8 * (n1 + 1));
+        if !cfg!(target_os = "linux") {
+            assert!(!ok);
+            return;
+        }
+        assert!(ok, "grow in place");
+        // the new part reads as zero; widen the fake object to it
+        for i in (n0 + 1)..=n1 {
+            assert_eq!((*slot(big, i)).0, 0);
+        }
+        (*big).flags = ((*big).flags & 0xffff_ffff) | ((n1 as u64) << 32);
+        let c2 = new_obj(0);
+        let c2id = id(c2);
+        set(big, n1, Value::from_ptr(c2)); // young into old, new card
+        clobber_stack();
+        collect(false);
+        assert_eq!(id(get(big, n1)), c2id);
+        assert_eq!(id(get(big, n0)), c1id);
+        collect(true);
+        assert!(!finalized(c1id) && !finalized(c2id) && !finalized(id(big)));
+        {
+            let idx = heap::INDEX.read().unwrap();
+            assert_eq!(idx.find(big as usize + 8 * n1, true), Some(big));
+            assert_eq!(idx.large.get(&(big as usize)).copied(), Some(16 + 8 * (n1 + 1)));
+        }
+        // past the reserve: refused, object unchanged
+        assert!(!grow_large(big, 16 + 8 * (80 * n0)));
+        assert_eq!(id(get(big, n1)), c2id);
+        // freeing unmaps the whole reservation (garbage grown buffers)
+        clear_roots();
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let g = new_obj(n0);
+            ids.push(id(g));
+            assert!(grow_large(g, 16 + 8 * (2 * n0 + 1)));
+        }
+        clobber_stack();
+        collect(true);
+        collect(true);
+        assert!(count_finalized(&ids) >= 3);
     });
 }
 
@@ -466,12 +728,37 @@ fn external_memory_drives_collection() {
     });
 }
 
+/// `JDRUBY_ALLOC_STATS` (allocstats.rs): allocations are counted by kind and
+/// a rooted object is counted as promoted once it gets old; garbage is not.
+#[test]
+fn alloc_stats_count_and_promotion() {
+    with_thread(|| unsafe {
+        init(Config::default());
+        let _ = allocstats::take_kind(TK);
+        allocstats::ON.store(true, Ordering::Relaxed);
+        let keep = new_obj(0);
+        root(0, keep);
+        let _ = make_garbage(500, 0);
+        clobber_stack();
+        for _ in 0..3 {
+            collect(false);
+        }
+        allocstats::ON.store(false, Ordering::Relaxed);
+        assert_ne!((*get_root(0)).flags & GC_MARK, 0, "kept object old");
+        let (n, promoted) = allocstats::take_kind(TK);
+        assert!(n >= 501, "allocations not recorded: {n}");
+        assert!(promoted >= 1 && promoted < 100, "promoted {promoted} of {n}");
+        assert!(alloc_stats_report(5).contains("JDGC alloc"));
+    });
+}
+
 /// Aging: a young object surviving one young collection stays young (and
 /// dies in the next young one if dropped); a promoted object that refers to
 /// an aging one is remembered so the aging object survives.
 #[test]
 fn aging_and_promotion_edges() {
     with_thread(|| unsafe {
+        init(Config::default());
         let o = new_obj(1);
         root(0, o);
         collect(true); // o old
@@ -590,6 +877,40 @@ fn incremental_cycle_with_mutation() {
         }
         assert_eq!(DOUBLE.load(Ordering::Relaxed), 0);
     });
+}
+
+/// rt23: the same mutation rounds with concurrent marking (conc.rs): the
+/// marker thread traces while this thread moves payloads from untraced
+/// nodes into traced ones; the verifier (on in tests) checks every cycle.
+/// `stress`: the marker sleeps / yields at random points.
+unsafe fn concurrent_rounds(stress: bool, rounds: u64) {
+    crate::conc::FORCE.store(1, Ordering::Relaxed);
+    crate::conc::STRESS_FORCE.store(stress, Ordering::Relaxed);
+    set_kind_concurrent(TK, true);
+    let c0 = crate::conc::HANDOVERS.load(Ordering::Relaxed);
+    let m0 = crate::conc::MARKED.load(Ordering::Relaxed);
+    for k in 0..rounds {
+        incremental_round(0x51ed_270b_27a1_c3e5 ^ k ^ (stress as u64) << 40, 3000, k % 2 == 0);
+        clear_roots();
+    }
+    let c = crate::conc::HANDOVERS.load(Ordering::Relaxed) - c0;
+    let m = crate::conc::MARKED.load(Ordering::Relaxed) - m0;
+    crate::conc::FORCE.store(0, Ordering::Relaxed);
+    crate::conc::STRESS_FORCE.store(false, Ordering::Relaxed);
+    set_kind_concurrent(TK, false);
+    assert_eq!(DOUBLE.load(Ordering::Relaxed), 0);
+    // (the marker may get no CPU on a loaded machine: only the handover is required)
+    assert!(c > 0, "no work was handed to the markers (handovers {c}, traced {m})");
+}
+
+#[test]
+fn concurrent_cycle_with_mutation() {
+    with_thread(|| unsafe { concurrent_rounds(false, 10) });
+}
+
+#[test]
+fn concurrent_cycle_with_mutation_stress() {
+    with_thread(|| unsafe { concurrent_rounds(true, 6) });
 }
 
 fn young_active() -> bool {
@@ -802,7 +1123,9 @@ fn incremental_new_objects_on_stack() {
         let holder = get_root(1);
         let mut want: Vec<Vec<i64>> = (0..HOLD).map(|i| list_ids(get(holder, i + 1))).collect();
         let mut k = 0;
-        while cycle_active() && k < 20_000 {
+        // (the cycle normally ends within a few thousand rounds; on a loaded
+        // machine it took more than 20k in ~3% of runs, the known flake)
+        while cycle_active() && k < 200_000 {
             let l = make_list(20);
             want[k * 7 % HOLD] = list_ids(l);
             set(holder, k * 7 % HOLD + 1, Value::from_ptr(l));
@@ -817,6 +1140,228 @@ fn incremental_new_objects_on_stack() {
             assert_eq!(list_ids(get(holder, i + 1)), want[i]);
         }
         assert_eq!(list_ids(keep), list_ids(get_root(0)));
+    });
+}
+
+#[inline(never)]
+unsafe fn rt19_store_young(big: *mut Header, i: usize) -> i64 {
+    let x = new_obj(1);
+    *slot(big, i) = Value::from_ptr(x);
+    write_barrier_slot(big, slot(big, i), Value::from_ptr(x));
+    id(x)
+}
+
+/// State of the young object in slot `i` of old large `big`: aging in the
+/// running young collection and its card already scanned (card = tag).
+#[inline(never)]
+unsafe fn rt19_card_tagged(big: *mut Header, i: usize) -> bool {
+    let x = get(big, i);
+    let c = *heap::cards_of(big as usize).add((slot(big, i) as usize - big as usize) >> heap::CARD_SHIFT);
+    (*x).flags & (GC_MARK | GC_AGING) == (GC_MARK | GC_AGING) && c > 1
+}
+
+/// The rails-new dangling Hash key (root cause): an old large buffer with a
+/// young reference stored through the barrier carries GC_CREM (its entry is
+/// pending in a remembered set). When the running young collection traces
+/// the buffer (it was adopted / promoted in it, so it is traced through its
+/// owner) the cards holding aging references get the collection's tag; if
+/// the holder is not recorded then because of GC_CREM, the pending entry's
+/// scan skips the tagged cards and clears GC_CREM, nothing remembers the
+/// buffer for the next collection and that one frees the referents.
+/// `JDRUBY_GC_CHECK_LARGE=1` showed exactly this state on the box (tagged
+/// card, buffer in no remembered set, key unmarked).
+#[test]
+fn carded_trace_records_holder_with_pending_entry() {
+    with_thread(|| unsafe {
+        init(Config::default());
+        const N: usize = 4000;
+        let big = new_obj(N);
+        root(6, big);
+        collect(false);
+        collect(false);
+        assert!((*big).flags & GC_MARK != 0 && (*big).flags & GC_LARGE != 0);
+        let x = new_obj(1);
+        *slot(big, 9) = Value::from_ptr(x);
+        write_barrier_slot(big, slot(big, 9), Value::from_ptr(x));
+        assert!((*big).flags & GC_CREM != 0, "barrier did not leave a pending card entry");
+        assert!(collect::test_carded_trace_records(big, slot(big, 1), N), "tagged cards of a GC_CREM holder were not recorded");
+        // leave a clean state: the next collection rescans the card
+        *heap::cards_of(big as usize).add((slot(big, 9) as usize - big as usize) >> heap::CARD_SHIFT) = 1;
+        collect(false);
+        collect(false);
+        TROOTS[6].store(Value::NIL.0, Ordering::Relaxed);
+    });
+}
+
+/// One regrow of `owner`'s old large buffer (slot 1) during an incremental
+/// young collection, as hash.rs `regrow` does it (copy, owner field updated
+/// without a barrier, `adopt_buffer`, `retire_buffer`). `aging_new`: wait
+/// until the fresh buffer is aging (found on the stack by the running
+/// collection) before adopting it; else wait until the old buffer's card
+/// holding the young key was scanned in it (card = tag). Returns the key's
+/// id and the new buffer's id when the state was reached. Kept out of the
+/// test's frame so no stale stack word keeps the buffers alive.
+#[inline(never)]
+unsafe fn rt19_regrow(owner: *mut Header, aging_new: bool) -> Option<(i64, i64)> {
+    const N: usize = 4000;
+    init(Config::default());
+    let b = new_obj(N);
+    set(owner, 1, Value::from_ptr(b));
+    collect(false);
+    collect(false); // owner and b old
+    assert!((*b).flags & GC_MARK != 0 && (*b).flags & GC_LARGE != 0);
+    init(Config { slice_ns: 1, slice_bytes: 0, young_size: 256 << 10, verify: true, ..Config::default() });
+    let xid = rt19_store_young(b, 7);
+    let ready = |nb: *mut Header| young_active() && if aging_new { (*nb).flags & GC_AGING != 0 } else { rt19_card_tagged(b, 7) };
+    let mut n = 0;
+    let mut nb = core::ptr::null_mut();
+    if aging_new {
+        nb = black_box(new_obj(N));
+    }
+    while !ready(nb) && n < 100_000 {
+        let _ = make_garbage(8, 2);
+        n += 1;
+    }
+    if !aging_new {
+        nb = new_obj(N);
+    }
+    let ok = ready(nb);
+    core::ptr::copy_nonoverlapping(slot(b, 1), slot(nb, 1), N);
+    // the owner refers to its buffer without a barrier (hash.rs regrow)
+    *slot(owner, 1) = Value::from_ptr(nb);
+    if !adopt_buffer(owner, nb, b, N) {
+        write_barrier(owner, Value::from_ptr(nb));
+    }
+    retire_buffer(b);
+    let nid = id(nb);
+    while young_active() {
+        let _ = make_garbage(16, 2);
+    }
+    if ok {
+        Some((xid, nid))
+    } else {
+        None
+    }
+}
+
+unsafe fn rt19_regrow_test(aging_new: bool) {
+    let owner = new_obj(1);
+    root(4, owner);
+    let mut hit = false;
+    for _trial in 0..300 {
+        let Some((xid, nid)) = rt19_regrow(owner, aging_new) else { continue };
+        hit = true;
+        clobber_stack();
+        for _ in 0..4 {
+            collect(false);
+            let _ = make_garbage(2000, 2);
+        }
+        assert!(!finalized(nid), "adopted buffer freed under its old owner");
+        assert!(!finalized(xid), "key freed while its adopted buffer refers to it");
+        assert_eq!(id(get(get(owner, 1), 7)), xid);
+        break;
+    }
+    TROOTS[4].store(Value::NIL.0, Ordering::Relaxed);
+    init(Config::default());
+    assert!(hit, "state never reached in a running young collection");
+}
+
+/// Regrow of an old Hash's large entry buffer during an incremental young
+/// collection (rails-new `bundle install` dangling Hash key): the old
+/// buffer's card holding a young key was already scanned in the running
+/// collection (card byte = the collection's tag); `adopt_buffer` copies the
+/// tag into the new buffer, whose next scan skips that card, so the new
+/// buffer must be put in the collection's deferred remembered list.
+#[test]
+fn adopted_buffer_keeps_tagged_cards() {
+    with_thread(|| unsafe { rt19_regrow_test(false) });
+}
+
+/// A fresh large buffer found on the stack by a termination attempt of the
+/// running young collection is aging (`GC_MARK|GC_AGING`) when its old
+/// owner adopts it; `adopt_buffer` must make it old for good, otherwise the
+/// collection's end unmarks it (young again, referenced only by an old,
+/// unremembered owner) and the next young collection frees the whole entry
+/// buffer under the Hash.
+#[test]
+fn adopted_buffer_aging_at_adoption() {
+    with_thread(|| unsafe { rt19_regrow_test(true) });
+}
+/// crash1 (the Rails dangling key of String's __fstrings Hash): the owner's
+/// large entry buffer `b` was young when the running incremental young
+/// collection started and has been promoted by it (in `new_large`: a second
+/// survival, tenure, or found first through a conservative root, which
+/// marks a buffer without tracing its entries). Stores into it while it was
+/// young were never carded, so its card bytes are 0 although it holds young
+/// references. When the owner regrows into `nb` now, `adopt_buffer` must
+/// not copy those clean cards: `nb` is born old and the owner's later trace
+/// skips it (`visit_pairs`), so only dirty cards keep the young keys. Fails
+/// with `JDRUBY_GC_ADOPT_FIX=0` (the card of slot 7 stays 0, no GC_CREM).
+#[test]
+fn adopted_buffer_promoted_by_running_collection() {
+    with_thread(|| unsafe {
+        const N: usize = 4000;
+        init(Config::default());
+        let owner = new_obj(1);
+        root(4, owner);
+        let mut hit = false;
+        for _trial in 0..300 {
+            init(Config::default());
+            let b = new_obj(N);
+            set(owner, 1, Value::from_ptr(b));
+            let x = new_obj(1);
+            *slot(b, 7) = Value::from_ptr(x);
+            write_barrier_slot(b, slot(b, 7), Value::from_ptr(x));
+            let xid = id(x);
+            collect(false); // owner, b and x aged (young)
+            assert!((*b).flags & GC_MARK == 0, "b must still be young");
+            init(Config { slice_ns: 1, slice_bytes: 0, young_size: 256 << 10, verify: true, ..Config::default() });
+            // until the running young collection has promoted b (marked, not aging)
+            let ready = || young_active() && (*b).flags & (GC_MARK | GC_AGING) == GC_MARK;
+            // allocated before the wait: an allocation between `ready` and the
+            // adoption could finish the collection (then b is old for good and
+            // its clean cards are exact)
+            let nb = black_box(new_obj(N));
+            let mut n = 0;
+            while !ready() && n < 100_000 {
+                let _ = make_garbage(8, 2);
+                n += 1;
+            }
+            if !ready() {
+                while young_active() {
+                    let _ = make_garbage(16, 2);
+                }
+                continue;
+            }
+            hit = true;
+            let card = |o: *mut Header| *heap::cards_of(o as usize).add((slot(o, 7) as usize - o as usize) >> heap::CARD_SHIFT);
+            assert_eq!(card(b), 0, "stores into the young buffer were not carded");
+            core::ptr::copy_nonoverlapping(slot(b, 1), slot(nb, 1), N);
+            // the owner refers to its buffer without a barrier (hash.rs regrow)
+            *slot(owner, 1) = Value::from_ptr(nb);
+            let adopted = adopt_buffer(owner, nb, b, N);
+            if !adopted {
+                write_barrier(owner, Value::from_ptr(nb));
+            } else {
+                assert!(card(nb) != 0, "adopt_buffer copied the clean cards of a buffer promoted by the running collection");
+                assert!((*nb).flags & GC_CREM != 0, "adopted buffer with dirty cards is in no remembered set");
+            }
+            retire_buffer(b);
+            while young_active() {
+                let _ = make_garbage(16, 2);
+            }
+            clobber_stack();
+            for _ in 0..4 {
+                collect(false);
+                let _ = make_garbage(2000, 2);
+            }
+            assert!(!finalized(xid), "young key freed under its adopted buffer");
+            assert_eq!(id(get(get(owner, 1), 7)), xid);
+            break;
+        }
+        TROOTS[4].store(Value::NIL.0, Ordering::Relaxed);
+        init(Config::default());
+        assert!(hit, "state never reached in a running young collection");
     });
 }
 
@@ -905,6 +1450,36 @@ fn runaway_slices_are_capped() {
     }
 }
 
+/// A young collection that hits the aging cap promotes its aging objects too
+/// instead of remembering every promoted object that points to one (the
+/// deferred `rem` list was ~one entry per survivor: 14 ms in one pause).
+#[test]
+fn aging_cap_promotes_all_survivors() {
+    with_thread(|| unsafe {
+        // holder: 100 objects A first (they fill the cap and age), then
+        // 2000 objects B (promoted), each pointing to an A
+        let (na, nb) = (100, 2000);
+        let r = new_obj(na + nb);
+        root(0, r);
+        for i in 1..=na {
+            set(r, i, Value::from_ptr(new_obj(0)));
+        }
+        for j in 0..nb {
+            let b = new_obj(1);
+            set(b, 1, Value::from_ptr(get(r, 1 + j % na)));
+            set(r, na + 1 + j, Value::from_ptr(b));
+        }
+        let cap = collect::AGING_CAP_N.swap(na, Ordering::Relaxed);
+        collect(false);
+        collect::AGING_CAP_N.store(cap, Ordering::Relaxed);
+        let young = (1..=na + nb).filter(|&i| (*get(r, i)).flags & GC_MARK == 0).count();
+        let remset = lock(&heap::GLOBAL_REMSET).len();
+        assert_eq!(young, 0, "aging objects left young past the cap");
+        assert!(remset < 50, "{remset} objects remembered for aging ones");
+        collect(true);
+    });
+}
+
 /// One OS-thread mutator for `incremental_cycle_multi_thread`: a card-marked
 /// large holder (kept only on this thread's stack) whose slots are shuffled
 /// and refilled with fresh objects through `write_barrier_slot` while other
@@ -935,7 +1510,10 @@ fn cycle_mutator(t: usize, rounds: usize) {
         // run at least `rounds`, then until two full cycles have finished
         let start = stats().full_collections;
         let mut r = 0;
-        while r < rounds || (stats().full_collections < start + 2 && r < 50 * rounds) {
+        // bounded by time, not rounds: on a loaded box (load 15-40) 50x
+        // the rounds sometimes ended before two 2 us-slice cycles finished
+        let t0 = std::time::Instant::now();
+        while r < rounds || (stats().full_collections < start + 2 && t0.elapsed() < std::time::Duration::from_secs(60)) {
             r += 1;
             let (i, j) = ((r * 31 + t * 7) % N, (r * 17 + 3) % N);
             put(j, get(holder, i + 1));
@@ -1044,6 +1622,16 @@ unsafe fn swap_buffer(o: *mut Header) -> (usize, i64) {
     (hidden, nid)
 }
 
+#[inline(never)]
+unsafe fn buffer_marked(o: *mut Header) -> bool {
+    (*get(o, 1)).flags & GC_MARK != 0
+}
+#[inline(never)]
+fn step_cycle(work: usize) -> bool {
+    clobber_stack();
+    unsafe { collect::step_cycle(&mut heap::lock_heap(thread::current()), work) }
+}
+
 fn cycle_marking() -> bool {
     matches!(heap::lock_heap(thread::current()).cycle, collect::Cycle::Marking { .. })
 }
@@ -1062,30 +1650,26 @@ fn buffer_retired_during_cycle_freed_by_it() {
         set(get(o, 1), 1, Value::from_ptr(make_list(50_000)));
         clobber_stack();
         collect(true); // old
-        init(Config { slice_ns: 1, slice_bytes: 0, ..Config::default() });
         clobber_stack();
+        // Slices bounded by work, driven here (before: 1 ns time slices
+        // taken by allocation; on a loaded box the cycle sometimes ended
+        // before marking the buffer, or a stale stack word pinned it).
         collect::start_cycle(&mut heap::lock_heap(thread::current()));
         let mut n = 0;
-        while !cycle_marking() && n < 1_000_000 {
-            let _ = make_garbage(16, 2);
-            n += 1;
-        }
-        assert!(cycle_marking(), "the cycle never reached marking");
-        // wait until the cycle has marked the buffer (the case under test)
-        let hb = get(o, 1) as usize ^ 0x5555_0000_0000_5555;
-        let mut n = 0;
-        while (*((hb ^ 0x5555_0000_0000_5555) as *mut Header)).flags & GC_MARK == 0 && n < 1_000_000 {
-            let _ = make_garbage(16, 2);
+        while !(cycle_marking() && buffer_marked(o)) && n < 1_000_000 {
+            step_cycle(64);
             n += 1;
         }
         assert!(cycle_marking(), "the cycle ended before marking the buffer");
+        assert!(buffer_marked(o), "the cycle never marked the buffer");
         let before = stats().full_collections;
         let (hidden, nid) = swap_buffer(o);
         clobber_stack();
-        while cycle_active() {
-            let _ = make_garbage(16, 2);
+        let mut n = 0;
+        while !step_cycle(64) && n < 10_000_000 {
+            n += 1;
         }
-        init(Config::default());
+        assert!(!cycle_active(), "the cycle never ended");
         assert_eq!(stats().full_collections, before + 1);
         // the large sweep is lazy: finish it
         clobber_stack();
@@ -1129,6 +1713,7 @@ fn collector_stack_window_is_snapshotted() {
             regs: [0; thread::NREGS],
             state: std::sync::atomic::AtomicU8::new(thread::RUNNING),
             remset: Vec::new(),
+            block_seq: std::sync::atomic::AtomicU64::new(0),
         };
         let wp = words.as_mut_ptr();
         let r: *mut thread::ThreadRec = &mut rec;
@@ -1218,5 +1803,116 @@ fn evacuation_moves_and_updates_slots() {
         let after = list_ids_checked(get_root(1));
         assert_eq!(&after[40..], &before[..]);
         let _ = m1;
+    });
+}
+
+/// `GenRoots`: young collections skip the old prefix, entries stay alive
+/// through young and full collections, entries added later are visited.
+#[test]
+fn genroots_skip_old_prefix_keep_alive() {
+    with_thread(|| unsafe {
+        let mut ids = Vec::new();
+        for _ in 0..50 {
+            let o = new_obj(1);
+            ids.push(id(o));
+            lock(&GENR).push(Value::from_ptr(o));
+        }
+        clobber_stack();
+        collect(false); // aged
+        clobber_stack();
+        collect(false); // promoted
+        clobber_stack();
+        collect(false); // prefix advanced over the old entries
+        assert_eq!(lock(&GENR).old_prefix(), 50);
+        // a young entry after the old prefix
+        let y = new_obj(0);
+        let yid = id(y);
+        lock(&GENR).push(Value::from_ptr(y));
+        for _ in 0..3 {
+            let _ = make_garbage(300, 1);
+            clobber_stack();
+            collect(false);
+        }
+        assert_eq!(lock(&GENR).old_prefix(), 51);
+        clobber_stack();
+        collect(true);
+        let _ = make_garbage(300, 1);
+        clobber_stack();
+        collect(false);
+        assert_eq!(count_finalized(&ids), 0, "old GenRoots entries freed");
+        assert!(!finalized(yid), "young GenRoots entry freed");
+        *lock(&GENR) = GenRoots::new();
+    });
+}
+
+/// Timing probe (ignored; `cargo test --release -p jdruby-gc -- --ignored
+/// stack_scan_cost --nocapture`): ns per conservative word for a 50k-word
+/// suspended range of typical stack contents (small ints, stack and code
+/// addresses), re-registered before every collection (no cache).
+#[test]
+#[ignore]
+fn stack_scan_cost() {
+    with_thread(|| unsafe {
+        let n = 50_000;
+        let mut fake: Vec<u64> = (0..n as u64).map(|i| match i % 4 { 0 => i, 1 => 0x7ffd_0000_0000 + i * 8, 2 => 0x5555_0000_0000 + i * 16, _ => 0 }).collect();
+        let lo = fake.as_mut_ptr() as usize;
+        let s0 = stats().phase_ns[PH_STACKS_T];
+        let rounds = 50;
+        for _ in 0..rounds {
+            stack_range_set(0xbeef, core::ptr::null_mut(), lo, lo + n * 8);
+            collect(false);
+        }
+        let ns = stats().phase_ns[PH_STACKS_T] - s0;
+        eprintln!("stack_scan_cost: {:.2} ns/word (incl. thread stack)", ns as f64 / (rounds * n) as f64);
+        stack_range_remove(0xbeef);
+        black_box(&fake);
+    });
+}
+const PH_STACKS_T: usize = 3;
+
+/// Suspended stack ranges: a range not re-registered is replayed from its
+/// cached hits by young collections; its young referents survive aging and
+/// promotion, also across a full collection, and a re-registered range
+/// (resumed coroutine) with a new referent keeps that one alive.
+#[test]
+fn suspended_range_cache_keeps_referents() {
+    with_thread(|| unsafe {
+        #[inline(never)]
+        unsafe fn put(fake: &mut [u64], i: usize, off: u64) -> i64 {
+            let o = new_obj(0);
+            fake[i] = o as u64 + off;
+            id(o)
+        }
+        let mut fake: Vec<u64> = vec![0x1234; 512];
+        let aid = put(&mut fake, 100, 8); // interior pointer
+        let lo = fake.as_ptr() as usize;
+        let hi = lo + fake.len() * 8;
+        stack_range_set(0xfeed, core::ptr::null_mut(), lo, hi);
+        for _ in 0..4 {
+            let _ = make_garbage(300, 1);
+            clobber_stack();
+            collect(false);
+        }
+        assert!(!finalized(aid), "referent of a cached suspended range freed");
+        collect(true);
+        let bid = put(&mut fake, 200, 0);
+        stack_range_set(0xfeed, core::ptr::null_mut(), lo, hi);
+        for _ in 0..3 {
+            let _ = make_garbage(300, 1);
+            clobber_stack();
+            collect(false);
+        }
+        assert!(!finalized(aid) && !finalized(bid), "referents of a re-registered range freed");
+        stack_range_remove(0xfeed);
+        black_box(&fake);
+        // control: without the range they die (the test sees the range)
+        for v in fake.iter_mut() {
+            *v = 0;
+        }
+        clobber_stack();
+        collect(true);
+        clobber_stack();
+        collect(true);
+        assert!(finalized(bid), "control: b still alive without its range");
     });
 }

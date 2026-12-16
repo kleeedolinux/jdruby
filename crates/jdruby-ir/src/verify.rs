@@ -37,7 +37,7 @@ pub fn inst_regs(i: &Inst, out: &mut Vec<Reg>) {
     match i {
         Nil(d) | True(d) | False(d) | SelfVal(d) | Int(d, _) | BigInt(d, _) | Float(d, _) | Sym(d, _) => out.push(*d),
         Str { dst, .. } => out.push(*dst),
-        Move { dst, src } | Splat { dst, src } | StrToSym { dst, src } | Not { dst, src } | IsNil { dst, src } => {
+        Move { dst, src } | Splat { dst, src } | StrToSym { dst, src } | Not { dst, src } | IsNil { dst, src } | IsType { dst, src, .. } => {
             out.extend([*dst, *src])
         }
         Regexp { dst, src, .. } => out.extend([*dst, *src]),
@@ -85,7 +85,12 @@ pub fn inst_regs(i: &Inst, out: &mut Vec<Reg>) {
             out.push(*dst);
             out.extend(parts)
         }
-        DefMethod { dst, .. } | DefModule { dst, .. } => out.push(*dst),
+        DefMethod { dst, .. } => out.push(*dst),
+        // cg26: the scoped base is an operand too (`module A::B`)
+        DefModule { dst, base, .. } => {
+            out.push(*dst);
+            cb(base, out);
+        }
         DefSingletonMethod { dst, recv, .. } => out.extend([*dst, *recv]),
         DefClass { dst, base, superclass, .. } => {
             out.push(*dst);

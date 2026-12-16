@@ -1,6 +1,10 @@
 //! Start-up glue linked into ahead-of-time executables (`jdruby build`).
 //! The emitted object's `main` calls `jdruby_aot_start`.
 
+pub mod driver;
+mod premain;
+mod prof;
+
 use jdruby_abi::{FuncMeta, JdFn};
 use std::ffi::{c_char, CStr};
 
@@ -24,9 +28,7 @@ pub unsafe extern "C" fn jdruby_aot_start(
         args.push(CStr::from_ptr(*argv.add(i)).to_string_lossy().into_owned());
     }
     let prog = if argc > 0 { CStr::from_ptr(*argv).to_string_lossy().into_owned() } else { "jdruby".into() };
-    boot(&prog, args);
-    let meta = init();
-    jdruby_runtime::run_main(entry, meta)
+    driver::aot_main(prog, args, init, entry)
 }
 
 /// Initialises the runtime and the core library (shared by the JIT driver

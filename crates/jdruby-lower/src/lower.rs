@@ -7,6 +7,32 @@ use jdruby_syntax::prism::{self, Node};
 use jdruby_syntax::Diagnostic;
 use std::collections::HashMap;
 
+/// Can `n` (an ensure body) leave by break/next/return/redo/retry? Over-approximates
+/// (jumps inside nested blocks count too).
+fn ensure_jumps(n: &Node<'_>) -> bool {
+    struct J(bool);
+    impl<'pr> prism::Visit<'pr> for J {
+        fn visit_break_node(&mut self, _: &prism::BreakNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_next_node(&mut self, _: &prism::NextNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_return_node(&mut self, _: &prism::ReturnNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_redo_node(&mut self, _: &prism::RedoNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_retry_node(&mut self, _: &prism::RetryNode<'pr>) {
+            self.0 = true;
+        }
+    }
+    let mut j = J(false);
+    prism::Visit::visit(&mut j, n);
+    j.0
+}
+
 /// Local name of the `k`-th (1-based) parameter called `nm` in one parameter list: the
 /// first keeps the name, repeats (only legal for `_`-names) get a hidden name.
 fn dup_param_name(nm: &[u8], k: u32) -> Vec<u8> {
@@ -16,6 +42,12 @@ fn dup_param_name(nm: &[u8], k: u32) -> Vec<u8> {
     let mut v = nm.to_vec();
     v.extend_from_slice(format!("\0dup{}", k).as_bytes());
     v
+}
+
+/// yj6: lazy `&blk` env slots (bind_slots); JDRUBY_LAZY_BLK_ENV=0 turns them off.
+fn lazy_blk_env_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_LAZY_BLK_ENV").map_or(true, |v| v != "0"))
 }
 
 /// Onigmo option bits of a regexp literal node, plus the literal's encoding in bits 24..27
@@ -42,6 +74,11 @@ macro_rules! re_opts_of {
 pub(crate) enum Var {
     Reg(Reg),
     Env(u32),
+    /// yj6: a method's never-assigned `&blk` parameter that closures capture
+    /// (or Proc#binding may see): the method reads the register; the env slot
+    /// (same name) is filled lazily by the runtime (FUNC_BLK_LAZY_ENV);
+    /// closures read it through `read_local_x`.
+    LazyBlk(Reg, u32),
 }
 
 struct Loop {
@@ -106,9 +143,31 @@ pub(crate) struct Lower<'pr> {
     /// Active pattern matches (innermost last).
     pm: Vec<Pm>,
     /// Compile-time warnings printed when the top level starts.
-    pub warnings: Vec<String>,
+    /// (text, verbose only: printed when $VERBOSE is true; cg26)
+    pub warnings: Vec<(String, bool)>,
     /// Source encoding from the magic comment (None = UTF-8).
     pub src_enc: Option<String>,
+    /// `#:` signatures (RBS inline, docs/annotations.md) by the line of the
+    /// `def` they precede.
+    pub sigs: HashMap<u32, String>,
+    /// `--enable-frozen-string-literal` and no `frozen_string_literal: false` comment: plain literals are frozen.
+    pub fsl_force: bool,
+    /// Lazy relowering (cg22): lower only these methods' bodies (sorted
+    /// function ids, with their ancestors), skip the other `def` bodies
+    /// keeping indices (`Program::def_spans` of the first lowering).
+    pub partial: Option<(Vec<u32>, HashMap<u32, (u32, u32)>)>,
+    /// Hint bits of the annotation calls around the `def` lowered next
+    /// (`never_inline def ...`).
+    pending_hints: u8,
+    /// cg24 lazy defs: `def` bodies become stubs (`Program::lazy`).
+    pub lazy: bool,
+    /// Record `Program::def_starts` (the `JDRUBY_LAZY_CHECK` oracle).
+    pub record_defs: bool,
+    /// The source being lowered (heredoc checks of lazy defs).
+    pub src: &'pr [u8],
+    /// Added to node offsets that name things (`END` flags): a lazy def's
+    /// slice gets the offsets of the whole file.
+    pub off_base: i64,
 }
 
 struct Pm {
@@ -166,7 +225,33 @@ fn big_decimal(neg: bool, digits: &[u32]) -> String {
 
 impl<'pr> Lower<'pr> {
     pub fn new(file: &str, caps: Captures, outer: Vec<Vec<String>>) -> Self {
-        Lower { prog: Program { file: file.to_string(), ..Default::default() }, file: file.to_string(), caps, fs: vec![], errs: vec![], outer, void_ctx: false, pm: vec![], warnings: vec![], src_enc: None }
+        Lower { prog: Program { file: file.to_string(), ..Default::default() }, file: file.to_string(), caps, fs: vec![], errs: vec![], outer, void_ctx: false, pm: vec![], warnings: vec![], src_enc: None, sigs: HashMap::new(), pending_hints: 0, fsl_force: false, partial: None, lazy: false, record_defs: false, src: &[], off_base: 0 }
+    }
+
+    /// Sets the annotation hints of the next `def` (a lazily lowered def slice).
+    pub fn set_pending_hints(&mut self, h: u8) {
+        self.pending_hints = h;
+    }
+
+    /// A `def` that can be lowered later from its own source slice: it has
+    /// an `end` (endless defs may end in a heredoc opener), and no heredoc
+    /// opener shares a line with its first or its last line outside the
+    /// slice's own lines (a heredoc body after `end`, or one opened before
+    /// the `def` on its first line, would not be part of the slice).
+    fn lazy_ok(&self, d: &prism::DefNode<'pr>) -> bool {
+        let src = self.src;
+        let s = d.location().start() as usize;
+        let t = d.end_keyword_loc().map_or(d.location().end() as usize, |e| e.end() as usize);
+        if t > src.len() || s >= t || t - s < crate::lazy_min() {
+            return false;
+        }
+        let line_of = |at: usize| {
+            let a = src[..at].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+            let b = src[at..].iter().position(|&c| c == b'\n').map_or(src.len(), |p| at + p);
+            &src[a..b]
+        };
+        let heredoc = |l: &[u8]| l.windows(3).any(|w| w[0] == b'<' && w[1] == b'<' && (matches!(w[2], b'~' | b'-' | b'"' | b'\'' | b'`') || w[2].is_ascii_alphabetic() || w[2] == b'_'));
+        !heredoc(line_of(s)) && !heredoc(line_of(t - 1))
     }
 
     // ------------------------------------------------------------------
@@ -216,6 +301,25 @@ impl<'pr> Lower<'pr> {
     }
     fn branch(&mut self, cond: Reg, then: BlockId, els: BlockId) {
         self.term(Term::Branch { cond, then, els });
+    }
+    /// cg26: `/#{x}/o`: the first Regexp built at this site is kept in a
+    /// global with an unspellable name (as END's once flag) and reused.
+    fn re_once(&mut self, once: bool, site: u32, build: impl FnOnce(&mut Self) -> Reg) -> Reg {
+        if !once {
+            return build(self);
+        }
+        let g = self.sym(format!("$%RE_O:{}:{}", self.file, site).as_bytes());
+        let r = self.reg();
+        self.emit(Inst::GvarGet { dst: r, name: g });
+        let (mk, done) = (self.nb(), self.nb());
+        self.branch(r, done, mk);
+        self.goto(mk);
+        let v = build(self);
+        self.emit(Inst::GvarSet { name: g, src: v });
+        self.emit(Inst::Move { dst: r, src: v });
+        self.jump(done);
+        self.goto(done);
+        r
     }
     /// Continue in a fresh block whose exception handler is `h`.
     fn enter_region(&mut self, h: Option<BlockId>) {
@@ -341,6 +445,9 @@ impl<'pr> Lower<'pr> {
         self.prog.funcs.push(mk(vec![]));
         let mut f = mk(vec![Block::default()]);
         f.full_env = self.caps.full_env.contains(&key);
+        // yj8: binding/eval in a method: code evaluated on its binding may
+        // `return` (directly or from a proc made there) to this frame
+        f.catches_return = f.full_env && kind == FuncKind::Method;
         self.fs.push(Fs {
             id,
             f,
@@ -440,10 +547,42 @@ impl<'pr> Lower<'pr> {
     }
 
     fn read_local(&mut self, n: &Node<'pr>, name: &[u8], depth: u32) -> Reg {
+        self.read_local_x(n, name, depth, true)
+    }
+
+    /// `esc`: the value may be kept (false: only passed on as `&x`).
+    fn read_local_x(&mut self, n: &Node<'pr>, name: &[u8], depth: u32, esc: bool) -> Reg {
         match self.resolve(name, depth) {
-            Some((0, Var::Reg(r))) => {
+            Some((0, Var::Reg(r) | Var::LazyBlk(r, _))) => {
                 let d = self.reg();
                 self.mv(d, r);
+                d
+            }
+            // yj6: an enclosing method's lazy `&blk` from a closure: the env slot
+            // once a heap Proc of the activation exists (call.rs blk_env_fill),
+            // else (this closure runs as a frame block) the home block itself
+            Some((h, Var::LazyBlk(_, slot))) => {
+                let d = self.reg();
+                self.emit(Inst::EnvGet { dst: d, depth: h, slot });
+                let c = self.reg();
+                self.emit(Inst::IsNil { dst: c, src: d });
+                let then = self.nb();
+                let done = self.nb();
+                self.term(Term::Branch { cond: c, then, els: done });
+                self.goto(then);
+                let e = self.reg();
+                self.emit(if esc { Inst::True(e) } else { Inst::False(e) });
+                // receiver nil (fcall: the private Kernel helper), never self: a
+                // BasicObject / method_missing proxy / instance_exec self has no
+                // Kernel (yj8, chat 25356); the helper reads only the caller frame
+                let recv = self.reg();
+                self.emit(Inst::Nil(recv));
+                let name = self.sym(b"__jd_outer_blk");
+                let v = self.reg();
+                self.emit(Inst::Send { dst: v, recv, name, args: vec![e], blk: None, flags: CallFlags { fcall: true, ..Default::default() } });
+                self.mv(d, v);
+                self.jump(done);
+                self.goto(done);
                 d
             }
             Some((h, Var::Env(slot))) => {
@@ -458,6 +597,10 @@ impl<'pr> Lower<'pr> {
     fn write_local(&mut self, n: &Node<'pr>, name: &[u8], depth: u32, v: Reg) {
         match self.resolve(name, depth) {
             Some((0, Var::Reg(r))) => self.mv(r, v),
+            // (never assigned by construction: scope.rs `written`)
+            Some((_, Var::LazyBlk(..))) => {
+                self.unsupported(n, &format!("assignment to lazy block parameter `{}`", lossy(name)));
+            }
             Some((h, Var::Env(slot))) => self.emit(Inst::EnvSet { depth: h, slot, src: v }),
             _ => {
                 self.unsupported(n, &format!("local variable `{}` (scope resolution)", lossy(name)));
@@ -590,6 +733,7 @@ impl<'pr> Lower<'pr> {
     }
 
     /// slots: (name, plain, Some((node, is_multi)) for default / destructure).
+    /// (yj6: JDRUBY_LAZY_BLK_ENV=0 disables the lazy `&blk` env slot)
     fn bind_slots(&mut self, mut pr: Params, slots: Vec<(Option<Vec<u8>>, bool, Option<(Node<'pr>, bool)>)>) {
         let n = slots.len() as u32;
         pr.names = slots.iter().map(|(nm, _, _)| nm.as_ref().map(|x| lossy(x)).unwrap_or_default()).collect();
@@ -604,6 +748,26 @@ impl<'pr> Lower<'pr> {
                 let k = seen.entry(nm.clone()).or_insert(0);
                 *k += 1;
                 let key = dup_param_name(nm, *k);
+                // yj6 (FUNC_BLK_LAZY_ENV): a method's never-assigned `&blk`
+                // that is in the env only for Proc#binding stays in its
+                // register; the env slot keeps the name and is filled from
+                // Frame.blk by the runtime (call.rs blk_env_fill) when a heap
+                // Proc of this activation is made
+                let sk = self.t().key;
+                if i + 1 == n as usize
+                    && self.t().f.params.block
+                    && matches!(self.t().f.kind, FuncKind::Method)
+                    && !self.t().f.full_env
+                    && !self.t().vars.contains_key(&key)
+                    && self.caps.lazy_blk_ok(sk, &key)
+                    && lazy_blk_env_on()
+                {
+                    let f = &mut self.t().f;
+                    f.env_slots.push(lossy(&key));
+                    let v = Var::LazyBlk(i as Reg, f.env_slots.len() as u32 - 1);
+                    self.t().vars.insert(key.clone(), v);
+                    return v;
+                }
                 self.declare(&key, Some(i as Reg))
             }));
         }
@@ -660,9 +824,23 @@ impl<'pr> Lower<'pr> {
             let name = self.sym(b"DATA");
             self.emit(Inst::ConstSet { base: ConstBase::Scoped(obj), name, src: fobj });
         }
-        for w in std::mem::take(&mut self.warnings) {
+        for (w, verbose) in std::mem::take(&mut self.warnings) {
+            if !verbose {
+                let s = self.strv(w.as_bytes(), false);
+                self.fsend(b"warn", vec![s]);
+                continue;
+            }
+            // `warn(w) if $VERBOSE`
+            let g = self.sym(b"$VERBOSE");
+            let v = self.reg();
+            self.emit(Inst::GvarGet { dst: v, name: g });
+            let (yes, done) = (self.nb(), self.nb());
+            self.branch(v, yes, done);
+            self.goto(yes);
             let s = self.strv(w.as_bytes(), false);
             self.fsend(b"warn", vec![s]);
+            self.jump(done);
+            self.goto(done);
         }
         // BEGIN { } blocks run first, in source order
         for n in p.statements().body().iter() {
@@ -808,13 +986,16 @@ impl<'pr> Lower<'pr> {
                 let dst = self.reg();
                 if let Some(enc) = self.src_enc_other().filter(|_| !s.is_forced_binary_encoding() && !s.is_forced_utf8_encoding()) {
                     // literal in a non-UTF-8, non-binary source encoding (us-ascii, euc-jp, ...):
-                    // a fresh string re-tagged with the source encoding
-                    self.emit(Inst::Str { dst, s: id, binary: false, frozen: false });
+                    // a fresh string re-tagged with the source encoding; built from a dup of
+                    // the (unchilled) fstring so force_encoding does not emit the chilled
+                    // literal deprecation warning
+                    self.emit(Inst::Str { dst, s: id, binary: false, frozen: true });
+                    let d = self.send(dst, b"dup", vec![]);
                     let e = self.strv(enc.as_bytes(), true);
-                    let r = self.send(dst, b"force_encoding", vec![e]);
-                    return if s.is_frozen() { self.send(r, b"-@", vec![]) } else { r };
+                    let r = self.send(d, b"force_encoding", vec![e]);
+                    return if s.is_frozen() || self.fsl_force { self.send(r, b"-@", vec![]) } else { r };
                 }
-                self.emit(Inst::Str { dst, s: id, binary: s.is_forced_binary_encoding() || (self.src_binary() && !s.is_forced_utf8_encoding()), frozen: s.is_frozen() });
+                self.emit(Inst::Str { dst, s: id, binary: s.is_forced_binary_encoding() || (self.src_binary() && !s.is_forced_utf8_encoding()), frozen: s.is_frozen() || self.fsl_force });
                 dst
             }
             N::XStringNode { .. } => {
@@ -844,34 +1025,45 @@ impl<'pr> Lower<'pr> {
             }
             N::RegularExpressionNode { .. } => {
                 let s = n.as_regular_expression_node().unwrap();
-                let opts = re_opts_of!(self, s);
+                let opts = re_opts_of!(self, s) | jdruby_ir::RE_STATIC;
                 let src = self.strv(s.unescaped(), true);
                 let r = self.reg();
-                self.emit(Inst::Regexp { dst: r, src, opts });
+                let site = (n.location().start() as i64 + self.off_base) as u32;
+                self.emit(Inst::Regexp { dst: r, src, opts, site });
                 r
             }
             N::InterpolatedRegularExpressionNode { .. } => {
                 let s = n.as_interpolated_regular_expression_node().unwrap();
                 let opts = re_opts_of!(self, s);
-                let src = self.interp(s.parts(), false);
-                let r = self.reg();
-                self.emit(Inst::Regexp { dst: r, src, opts });
-                r
+                let site = (n.location().start() as i64 + self.off_base) as u32;
+                let once = s.is_once();
+                self.re_once(once, site, |l| {
+                    let src = l.interp(s.parts(), false);
+                    let r = l.reg();
+                    l.emit(Inst::Regexp { dst: r, src, opts, site });
+                    r
+                })
             }
             N::MatchLastLineNode { .. } => {
                 let s = n.as_match_last_line_node().unwrap();
-                let opts = re_opts_of!(self, s);
+                let opts = re_opts_of!(self, s) | jdruby_ir::RE_STATIC;
                 let src = self.strv(s.unescaped(), true);
                 let re = self.reg();
-                self.emit(Inst::Regexp { dst: re, src, opts });
+                let site = (n.location().start() as i64 + self.off_base) as u32;
+                self.emit(Inst::Regexp { dst: re, src, opts, site });
                 self.match_last_line(re)
             }
             N::InterpolatedMatchLastLineNode { .. } => {
                 let s = n.as_interpolated_match_last_line_node().unwrap();
                 let opts = re_opts_of!(self, s);
-                let src = self.interp(s.parts(), false);
-                let re = self.reg();
-                self.emit(Inst::Regexp { dst: re, src, opts });
+                let site = (n.location().start() as i64 + self.off_base) as u32;
+                // CRuby 4.0.9 rebuilds `if /#{x}/o` (match against $_) every time
+                let re = self.re_once(false, site, |l| {
+                    let src = l.interp(s.parts(), false);
+                    let re = l.reg();
+                    l.emit(Inst::Regexp { dst: re, src, opts, site });
+                    re
+                });
                 self.match_last_line(re)
             }
             N::ArrayNode { .. } => {
@@ -896,7 +1088,7 @@ impl<'pr> Lower<'pr> {
             }
             N::SourceFileNode { .. } => {
                 let f = n.as_source_file_node().unwrap();
-                self.strv(f.filepath(), f.is_frozen())
+                self.strv(f.filepath(), f.is_frozen() || self.fsl_force)
             }
             N::SourceLineNode { .. } => {
                 let l = n.location().start_line() as i64;
@@ -1263,6 +1455,15 @@ impl<'pr> Lower<'pr> {
             }
             N::YieldNode { .. } => {
                 let y = n.as_yield_node().unwrap();
+                // CRuby compile error "Invalid yield": a yield whose home (skipping blocks) is
+                // a class/module body (prism's partial-script eval parse accepts it)
+                let home = self.fs.iter().rev().map(|f| f.f.kind).find(|k| !matches!(k, FuncKind::Block | FuncKind::Lambda));
+                if home == Some(FuncKind::ClassBody) {
+                    let loc = n.location();
+                    let line = loc.start_line().max(1) as u32;
+                    self.errs.push(Diagnostic::new(&self.file, line, loc.start_column(), "Invalid yield".to_string()));
+                    return self.nil();
+                }
                 let a = self.args(y.arguments(), None);
                 let d = self.reg();
                 self.emit(Inst::Yield { dst: d, args: a.regs, flags: a.flags });
@@ -1401,7 +1602,7 @@ impl<'pr> Lower<'pr> {
                 // END { } == at_exit { }, registered the first time it is
                 // reached (once flag: a global with an unspellable name).
                 let p = n.as_post_execution_node().unwrap();
-                let flag = self.sym(format!("$%END:{}:{}", self.file, n.location().start()).as_bytes());
+                let flag = self.sym(format!("$%END:{}:{}", self.file, n.location().start() as i64 + self.off_base).as_bytes());
                 let fv = self.reg();
                 self.emit(Inst::GvarGet { dst: fv, name: flag });
                 let (reg_b, done) = (self.nb(), self.nb());
@@ -2113,6 +2314,12 @@ impl<'pr> Lower<'pr> {
         if let Some(b) = blk {
             if let Some(ba) = b.as_block_argument_node() {
                 let r = match ba.expression() {
+                    // yj6: `&blk` of an enclosing method's lazy block param: no escape
+                    // needed (the callee re-checks at its boundary)
+                    Some(e) if e.as_local_variable_read_node().is_some() => {
+                        let lv = e.as_local_variable_read_node().unwrap();
+                        self.read_local_x(&e, lv.name().as_slice(), lv.depth(), false)
+                    }
                     Some(e) => self.expr(&e),
                     None => self.hidden(&b, b"&"),
                 };
@@ -2150,6 +2357,23 @@ impl<'pr> Lower<'pr> {
 
     fn call(&mut self, n: &prism::CallNode<'pr>) -> Reg {
         let name = n.name().as_slice();
+        if n.receiver().is_none() {
+            if let Some(h) = crate::annot::hint_bit(name) {
+                // `never_inline def f ...` (possibly nested: `final hot def f`)
+                let mut bits = h;
+                let mut cur = n.arguments().and_then(|a| (a.arguments().len() == 1).then(|| a.arguments().first()).flatten());
+                while let Some(a) = cur {
+                    if a.as_def_node().is_some() {
+                        self.pending_hints |= bits;
+                        break;
+                    }
+                    let Some(c) = a.as_call_node().filter(|c| c.receiver().is_none()) else { break };
+                    let Some(b) = crate::annot::hint_bit(c.name().as_slice()) else { break };
+                    bits |= b;
+                    cur = c.arguments().and_then(|a| (a.arguments().len() == 1).then(|| a.arguments().first()).flatten());
+                }
+            }
+        }
         if n.receiver().is_none() && n.arguments().is_none() && (name == b"lambda" || name == b"proc") {
             if let Some(b) = n.block().filter(|b| b.as_block_node().is_some()) {
                 let lambda = name == b"lambda";
@@ -2164,6 +2388,17 @@ impl<'pr> Lower<'pr> {
             Some(r) => self.expr(r),
             None => self.self_reg(),
         };
+        // cg26: a receiver spanning several lines: the call runs at the
+        // line of its message (`end.call`, `\n  .map`), as CRuby reports it
+        if recv_node.is_some() {
+            if let Some(ml) = n.message_loc() {
+                let l = ml.start_line().max(1) as u32;
+                if l > self.t().line && self.t().line != 0 {
+                    self.t().line = l;
+                    self.emit(Inst::Line(l));
+                }
+            }
+        }
         // `"literal".freeze` is the deduplicated (fstring) literal, like CRuby's
         // opt_str_freeze: lowered as `-"literal"`
         if name == b"freeze" && n.arguments().is_none() && n.block().is_none() && recv_node.as_ref().is_some_and(|r| r.as_string_node().is_some()) {
@@ -2172,7 +2407,14 @@ impl<'pr> Lower<'pr> {
         if name == b"__dir__" && recv_node.is_none() && n.arguments().is_none() && n.block().is_none() && self.fs[0].f.kind != FuncKind::Eval {
             // Kernel#__dir__ == File.dirname(File.realpath(__FILE__))
             let file = self.const_top(b"File");
-            let fname = self.file.clone();
+            let mut fname = self.file.clone();
+            // a relative path is resolved now (load time), as CRuby keeps the script's
+            // realpath: __dir__ still works after a later Dir.chdir
+            if std::path::Path::new(&fname).is_relative() {
+                if let Ok(p) = std::fs::canonicalize(&fname) {
+                    fname = p.to_string_lossy().into_owned();
+                }
+            }
             let path = self.strv(fname.as_bytes(), false);
             let real = self.send(file, b"realpath", vec![path]);
             return self.send(file, b"dirname", vec![real]);
@@ -2534,7 +2776,11 @@ impl<'pr> Lower<'pr> {
         }
         let outer = self.t().handler;
         let mut hens = None;
+        let mut prev_errinfo = None;
         if let Some(e) = &ens {
+            if e.statements().is_some_and(|s| ensure_jumps(&s.as_node())) {
+                prev_errinfo = Some(self.gvar_get(b"$!"));
+            }
             let h = self.nb_h(outer);
             hens = Some(h);
             self.t().ens.push(Ens { body: e.statements().map(|s| s.as_node()), handler: outer, errinfo: None });
@@ -2575,8 +2821,17 @@ impl<'pr> Lower<'pr> {
             self.goto(h);
             let saved = self.reg();
             self.emit(Inst::PendingSave(saved));
+            // A jump out of an ensure that runs for an exception discards it: $! goes back
+            // to its value at begin entry (CRuby). Only when the body can jump.
+            let jumps = e.statements().is_some_and(|s| ensure_jumps(&s.as_node()));
+            if jumps {
+                self.t().ens.push(Ens { body: None, handler: outer, errinfo: Some(prev_errinfo.unwrap()) });
+            }
             if let Some(s) = e.statements() {
                 self.stmts(Some(s));
+            }
+            if jumps {
+                self.t().ens.pop();
             }
             self.emit(Inst::PendingRestore { saved });
             self.term(Term::Propagate);
@@ -2771,19 +3026,167 @@ impl<'pr> Lower<'pr> {
     // ------------------------------------------------------------------
     // definitions
 
+    /// Entry checks of a `#:` signature (docs/annotations.md): positional
+    /// parameter `i` (register `i`) must be `T === x` (or nil when `T?`),
+    /// else `TypeError` before the body runs.
+    fn sig_checks(&mut self, mname: &[u8], sig: &[(DeclTy, bool)]) {
+        // measurement switch only (bench/annot): JDRUBY_SIG_CHECKS=0 omits
+        // the checks (the declared types then are unchecked promises)
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("JDRUBY_SIG_CHECKS").as_deref() == Ok("0")) {
+            return;
+        }
+        for (i, &(t, nilable)) in sig.iter().enumerate() {
+            let cls: &[u8] = match t {
+                DeclTy::Untyped => continue,
+                DeclTy::Integer => b"Integer",
+                DeclTy::Float => b"Float",
+                DeclTy::String => b"String",
+                DeclTy::Array => b"Array",
+                DeclTy::Nil => b"NilClass",
+            };
+            let r = i as Reg;
+            let ok_b = self.nb();
+            let fail_b = self.nb();
+            if nilable && t != DeclTy::Nil {
+                let chk = self.nb();
+                let isn = self.reg();
+                self.emit(Inst::IsNil { dst: isn, src: r });
+                self.branch(isn, ok_b, chk);
+                self.goto(chk);
+            }
+            // dedicated tag/class test (no `T.===` send); the raise below is
+            // the cold path
+            let ok = self.reg();
+            self.emit(Inst::IsType { dst: ok, src: r, ty: t });
+            self.branch(ok, ok_b, fail_b);
+            self.goto(fail_b);
+            let pname = self.t().f.params.names.get(i).cloned().unwrap_or_default();
+            let msg = format!(
+                "{}: parameter {} must be {}{} (got ",
+                lossy(mname),
+                pname,
+                lossy(cls),
+                if nilable && t != DeclTy::Nil { " or nil" } else { "" }
+            );
+            let te = self.const_top(b"TypeError");
+            // cold path kept small (2 sends) so typed methods stay inlinable
+            // and cheap to compile: "#{msg}#{x.class})"
+            let k = self.send(r, b"class", vec![]);
+            let pre = self.strv(msg.as_bytes(), true);
+            let close = self.strv(b")", true);
+            let s2 = self.reg();
+            self.emit(Inst::StrConcat { dst: s2, parts: vec![pre, k, close] });
+            // the fail path never rejoins the body (its types would merge
+            // into the typed versions); `raise` does not return, and if a
+            // redefined one did, raising its value is what `raise x` does
+            let rv = self.fsend(b"raise", vec![te, s2]);
+            self.term(Term::Raise(rv));
+            self.goto(ok_b);
+        }
+    }
+
     fn def(&mut self, n: &Node<'pr>) -> Reg {
         let d = n.as_def_node().unwrap();
         let recv = d.receiver().map(|r| self.expr(&r));
         let name = self.sym(d.name().as_slice());
         let line = n.location().start_line().max(1) as u32;
-        self.begin_fn(lossy(d.name().as_slice()), FuncKind::Method, line, scope::key(n, scope::K_DEF), false);
+        let s0 = self.prog.strings.len() as u32;
+        let id = self.begin_fn(lossy(d.name().as_slice()), FuncKind::Method, line, scope::key(n, scope::K_DEF), false);
+        if let Some((want, spans)) = &self.partial {
+            if want.binary_search(&id.0).is_err() {
+                // not needed by this relower: an empty body, and the indices
+                // its subtree used in the first lowering stay reserved
+                let (nf, ns) = spans.get(&id.0).copied().unwrap_or((1, 0));
+                self.pending_hints = 0;
+                let (func, _) = self.end_fn();
+                self.prog.funcs[func.0 as usize].blocks = vec![];
+                for _ in 1..nf {
+                    let e = Function { name: String::new(), kind: FuncKind::Block, line: 0, parent: None, params: Params::default(), nregs: 0, env_slots: vec![], full_env: false, catches_return: false, blocks: vec![] };
+                    self.prog.funcs.push(e);
+                }
+                for _ in 0..ns {
+                    self.prog.strings.push(vec![]);
+                }
+                let dst = self.reg();
+                match recv {
+                    Some(r) => self.emit(Inst::DefSingletonMethod { dst, recv: r, name, func }),
+                    None => self.emit(Inst::DefMethod { dst, name, func }),
+                }
+                return dst;
+            }
+        }
+        if self.lazy && self.partial.is_none() && self.outer.is_empty() {
+            if self.lazy_ok(&d) {
+                return self.lazy_def(n, &d, id, recv, name, line, s0);
+            }
+            crate::LAZY_EAGER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.t().def_params = Some(d.parameters());
         self.params(d.parameters(), false);
         self.declare_locals(&d.locals());
         self.emit(Inst::Poll);
+        let hints = std::mem::take(&mut self.pending_hints);
+        let sig = self.sigs.get(&line).map(|s| crate::annot::parse_sig(s)).unwrap_or_default();
+        let npos = (self.t().f.params.req + self.t().f.params.opt) as usize;
+        let sig: Vec<(DeclTy, bool)> = sig.into_iter().take(npos).collect();
+        self.sig_checks(d.name().as_slice(), &sig);
         let v = self.body_fn(d.body());
         self.term(Term::Return(v));
         let (func, _) = self.end_fn();
+        if self.partial.is_none() {
+            let nf = self.prog.funcs.len() as u32 - func.0;
+            let ns = self.prog.strings.len() as u32 - s0;
+            self.prog.def_spans.push((func.0, nf, ns));
+        }
+        if self.record_defs {
+            self.prog.def_starts.push((n.location().start() as u32, func.0));
+        }
+        if hints != 0 || sig.iter().any(|t| t.0 != DeclTy::Untyped) {
+            self.prog.annots.push(Annot { func, hints, params: sig });
+        }
+        let dst = self.reg();
+        match recv {
+            Some(r) => self.emit(Inst::DefSingletonMethod { dst, recv: r, name, func }),
+            None => self.emit(Inst::DefMethod { dst, name, func }),
+        }
+        dst
+    }
+
+    /// The stub of a lazily lowered `def` (cg24, `Program::lazy`): its
+    /// parameters (arity, `Method#parameters`) and a `nil` body; the real
+    /// body is lowered from the def's source slice on the first call.
+    #[allow(clippy::too_many_arguments)]
+    fn lazy_def(&mut self, n: &Node<'pr>, d: &prism::DefNode<'pr>, id: FuncId, recv: Option<Reg>, name: SymId, line: u32, s0: u32) -> Reg {
+        let f0 = id.0 as usize + 1;
+        let (a0, sp0) = (self.prog.annots.len(), self.prog.def_spans.len());
+        self.t().def_params = Some(d.parameters());
+        self.params(d.parameters(), false);
+        let hints = std::mem::take(&mut self.pending_hints);
+        let sigtxt = self.sigs.get(&line).cloned();
+        let sig = sigtxt.as_deref().map(crate::annot::parse_sig).unwrap_or_default();
+        let npos = (self.t().f.params.req + self.t().f.params.opt) as usize;
+        let sig: Vec<(DeclTy, bool)> = sig.into_iter().take(npos).collect();
+        let r = self.reg();
+        {
+            let t = self.t();
+            t.f.blocks = vec![Block { insts: vec![Inst::Nil(r)], term: Term::Return(r), handler: None }];
+            t.cur = 0;
+        }
+        let (func, _) = self.end_fn();
+        // whatever the parameter defaults created belongs to the real body
+        self.prog.funcs.truncate(f0);
+        self.prog.strings.truncate(s0 as usize);
+        self.prog.annots.truncate(a0);
+        self.prog.def_spans.truncate(sp0);
+        self.prog.lazy.retain(|x| (x.func.0 as usize) < f0);
+        self.prog.def_starts.retain(|x| (x.1 as usize) < f0);
+        if hints != 0 || sig.iter().any(|t| t.0 != DeclTy::Untyped) {
+            self.prog.annots.push(Annot { func, hints, params: sig });
+        }
+        let loc = n.location();
+        let end = d.end_keyword_loc().map_or(loc.end() as u32, |e| e.end() as u32);
+        self.prog.lazy.push(jdruby_ir::LazyDef { func, start: loc.start() as u32, end, line: loc.start_line(), col: loc.start_column() as u32, hints, sig: sigtxt });
         let dst = self.reg();
         match recv {
             Some(r) => self.emit(Inst::DefSingletonMethod { dst, recv: r, name, func }),

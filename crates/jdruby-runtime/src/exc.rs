@@ -46,12 +46,20 @@ impl Thread {
 pub fn raise_value(th: &mut Thread, exc: Value) -> Exc {
     if exc.is_heap() && kind_of_heap(exc) != Kind::Internal as u8 {
         if !ivar_defined(exc, sym::IV_BT) {
-            let bt = backtrace(th, 0);
-            let a = ary_new(Vec::with_capacity(bt.len()));
-            for l in bt {
-                ary_push(a, str_from(l));
-            }
-            ivar_set_raw(exc, sym::IV_BT, a);
+            // compact frame record; the line Strings are built on first
+            // read of the backtrace (`ivar_get` -> `bt_materialize`), most
+            // rescued exceptions never are (JDRUBY_EAGER_BT=1: old way)
+            let bt = if eager_bt() {
+                let bt = backtrace(th, 0);
+                let a = ary_new(Vec::with_capacity(bt.len()));
+                for l in bt {
+                    ary_push(a, str_from(l));
+                }
+                a
+            } else {
+                bt_capture(th.head.frame)
+            };
+            ivar_set_raw(exc, sym::IV_BT, bt);
         }
         if !ivar_defined(exc, sym::IV_CAUSE) {
             let c = if th.errinfo != exc { th.errinfo } else { Value::NIL };
@@ -264,6 +272,10 @@ pub fn frame_label(fr: &Frame) -> String {
                 format!("block in {}", meta_name(fr.meta))
             }
         }
+        FuncKind::Eval => match eval_caller(fr) {
+            Some(c) => frame_label(c),
+            _ => "<eval>".into(),
+        },
         _ => {
             let n = meta_name(fr.meta);
             if n.is_empty() { "<main>".into() } else { n }
@@ -289,6 +301,11 @@ pub fn backtrace_from(f: *mut Frame, skip: usize) -> Vec<String> {
     }
     while !f.is_null() && guard < 100_000 {
         let fr = unsafe { &*f };
+        if bt_hidden(fr) {
+            f = fr.prev;
+            guard += 1;
+            continue;
+        }
         if fr.meta.is_null() {
             pending_builtins.push(frame_label(fr));
         } else {
@@ -305,6 +322,239 @@ pub fn backtrace_from(f: *mut Frame, skip: usize) -> Vec<String> {
         out.push(format!("<internal>:in '{}'", b));
     }
     out.into_iter().skip(skip).collect()
+}
+/// Streams the backtrace lines of the current frame chain, innermost first,
+/// after skipping `skip` (same lines as `backtrace`): `f` returns false to
+/// stop. Only the lines consumed are built (cg27: `each_caller_location`
+/// with an early `return`, ActiveSupport's BacktraceCleaner per SQL query).
+/// `f` may run Ruby code: only frames below the current one are walked.
+pub fn backtrace_each<E>(th: &Thread, skip: usize, mut f: impl FnMut(String) -> Result<bool, E>) -> Result<(), E> {
+    let mut fp = th.head.frame;
+    let mut pending: Vec<String> = Vec::new();
+    let mut guard = 0;
+    let mut n = 0usize;
+    let mut emit = |l: String, n: &mut usize| -> Result<bool, E> {
+        *n += 1;
+        if *n <= skip { Ok(true) } else { f(l) }
+    };
+    if !fp.is_null() {
+        let fr = unsafe { &*fp };
+        if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail") {
+            fp = fr.prev;
+        }
+    }
+    while !fp.is_null() && guard < 100_000 {
+        let fr = unsafe { &*fp };
+        let prev = fr.prev;
+        if !bt_hidden(fr) {
+            if fr.meta.is_null() {
+                pending.push(frame_label(fr));
+            } else {
+                let loc = format!("{}:{}", meta_file(fr.meta), fr.line);
+                for b in std::mem::take(&mut pending) {
+                    if !emit(format!("{}:in '{}'", loc, b), &mut n)? {
+                        return Ok(());
+                    }
+                }
+                if !emit(format!("{}:in '{}'", loc, frame_label(fr)), &mut n)? {
+                    return Ok(());
+                }
+            }
+        }
+        fp = prev;
+        guard += 1;
+    }
+    for b in pending {
+        if !emit(format!("<internal>:in '{}'", b), &mut n)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+/// Builtin frames CRuby never shows in backtraces: `Kernel#send`,
+/// `BasicObject#__send__`, `Proc#call` (and its aliases `yield`/`===`).
+fn bt_hidden(fr: &Frame) -> bool {
+    if !fr.meta.is_null() {
+        return false;
+    }
+    // a synthetic frame without method entry (string class_eval/instance_eval's lexical
+    // scope frame, core kernel.rs eval_string_in): was shown as "in '?'" (compat4)
+    if !is_internal(fr.data, INT_ME) {
+        return true;
+    }
+    let m = rme(fr.data);
+    match sym_str(m.name) {
+        "send" | "__send__" => true,
+        "call" | "yield" | "===" => m.owner == vm().c.proc_,
+        _ => false,
+    }
+}
+fn eager_bt() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("JDRUBY_EAGER_BT").is_some_and(|v| v != "0"))
+}
+/// Raw backtrace object (`Kind::Internal`/`INT_BTRAW`): header, `len: u64`,
+/// then `len` frame records of `BT_WORDS` words: `[meta, line | tag << 32 |
+/// depth << 33, me, home_meta]`. `me` (word 2) is the only Value (a method
+/// entry or nil, traced by obj.rs `tr_internal`): blocks keep their home's
+/// labels, not the Proc, so an exception does not keep closures alive.
+/// Stored in `IV_BT` until the backtrace is first read (`bt_materialize`).
+pub const BT_WORDS: usize = 4;
+pub const BT_DATA_OFFSET: usize = 24;
+pub fn bt_capture(f: *mut Frame) -> Value {
+    let skip_raise = |f: *mut Frame| -> *mut Frame {
+        if !f.is_null() {
+            let fr = unsafe { &*f };
+            if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail") {
+                return fr.prev;
+            }
+        }
+        f
+    };
+    let f = skip_raise(f);
+    let mut n = 0usize;
+    let mut p = f;
+    let mut guard = 0;
+    while !p.is_null() && guard < 100_000 {
+        if !bt_hidden(unsafe { &*p }) {
+            n += 1;
+        }
+        guard += 1;
+        p = unsafe { (*p).prev };
+    }
+    // the frames root every Value copied below; nothing allocates after this
+    let v = alloc_raw(BT_DATA_OFFSET + 8 * BT_WORDS * n, Kind::Internal, Value::FALSE);
+    set_kbits(v, INT_BTRAW);
+    let w = unsafe { (v.as_ptr() as *mut u8).add(16) as *mut u64 };
+    unsafe { *w = n as u64 };
+    let d = unsafe { (v.as_ptr() as *mut u8).add(BT_DATA_OFFSET) as *mut u64 };
+    let mut p = f;
+    for i in 0..n {
+        while bt_hidden(unsafe { &*p }) {
+            p = unsafe { (*p).prev };
+        }
+        let fr = unsafe { &*p };
+        let rec = bt_rec_eval(fr, 0);
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr(), d.add(i * BT_WORDS), BT_WORDS) };
+        p = fr.prev;
+    }
+    remember_obj(v);
+    v
+}
+/// Frame record; eval'ed code is labelled like the code that called eval (CRuby: the
+/// eval iseq inherits its parent's label): word 3 = that frame's meta, or its block
+/// home fields (compat4).
+fn bt_rec_eval(fr: &Frame, depth: u32) -> [u64; BT_WORDS] {
+    let mut rec = bt_rec(fr);
+    if depth < 16 && !fr.meta.is_null() && unsafe { (*fr.meta).kind } == FuncKind::Eval {
+        if let Some(c) = eval_caller(fr) {
+            let r2 = bt_rec_eval(c, depth + 1);
+            if r2[1] >> 32 & 1 != 0 {
+                rec[1] |= r2[1] & !0xffff_ffff;
+                rec[2] = r2[2];
+                rec[3] = r2[3];
+            } else if r2[3] != 0 {
+                // the caller is itself relabelled eval code
+                rec[2] = r2[2];
+                rec[3] = r2[3];
+            } else {
+                rec[2] = r2[2];
+                rec[3] = r2[0];
+            }
+        }
+    }
+    rec
+}
+/// Frame record without the eval relabelling (see `bt_capture`).
+fn bt_rec(fr: &Frame) -> [u64; BT_WORDS] {
+    let mut rec = [fr.meta as u64, fr.line as u64, Value::NIL.0, 0u64];
+    let is_block = !fr.meta.is_null() && matches!(unsafe { (*fr.meta).kind }, FuncKind::Block | FuncKind::Lambda);
+    if is_block && is_proc(fr.data) {
+        let pr = rproc(fr.data);
+        rec[1] |= 1 << 32 | (pr.depth as u64) << 33;
+        rec[2] = if is_internal(pr.home_me, INT_ME) { pr.home_me.0 } else { Value::NIL.0 };
+        rec[3] = pr.home_meta as u64;
+    } else if is_internal(fr.data, INT_ME) {
+        rec[2] = fr.data.0;
+    }
+    rec
+}
+/// The Ruby-level frame that called eval/instance_eval/class_eval for the eval frame
+/// `fr`: the first frame after it with code (builtin frames such as Kernel#eval skipped).
+fn eval_caller(fr: &Frame) -> Option<&'static Frame> {
+    let mut p = fr.prev;
+    let mut guard = 0;
+    while !p.is_null() && guard < 64 {
+        let f = unsafe { &*p };
+        if !f.meta.is_null() {
+            return Some(f);
+        }
+        p = f.prev;
+        guard += 1;
+    }
+    None
+}
+/// Label of a raw frame record (same rules as `frame_label`).
+fn bt_label(r: &[u64]) -> String {
+    let meta = r[0] as *const FuncMeta;
+    let me = Value(r[2]);
+    if r[1] >> 32 & 1 != 0 {
+        let h = home_label(r[3] as *const FuncMeta, me);
+        let depth = r[1] >> 33;
+        return if depth > 1 { format!("block ({} levels) in {}", depth, h) } else { format!("block in {}", h) };
+    }
+    if meta.is_null() {
+        return if is_internal(me, INT_ME) { me_label(me) } else { "?".into() };
+    }
+    match unsafe { (*meta).kind } {
+        FuncKind::Method => {
+            if is_internal(me, INT_ME) { me_label(me) } else { meta_name(meta) }
+        }
+        FuncKind::Block | FuncKind::Lambda => format!("block in {}", meta_name(meta)),
+        FuncKind::Eval if r[3] != 0 => bt_label(&[r[3], 0, r[2], 0]),
+        _ => {
+            let n = meta_name(meta);
+            if n.is_empty() { "<main>".into() } else { n }
+        }
+    }
+}
+/// Lines of a raw backtrace (same output as `backtrace_from`).
+pub fn bt_lines(raw: Value) -> Vec<String> {
+    let n = unsafe { *((raw.as_ptr() as *const u8).add(16) as *const u64) } as usize;
+    let d = unsafe { std::slice::from_raw_parts((raw.as_ptr() as *const u8).add(BT_DATA_OFFSET) as *const u64, n * BT_WORDS) };
+    let mut out = Vec::with_capacity(n);
+    let mut pending: Vec<String> = Vec::new();
+    for r in d.chunks_exact(BT_WORDS) {
+        if r[0] == 0 {
+            pending.push(bt_label(r));
+        } else {
+            let loc = format!("{}:{}", meta_file(r[0] as *const FuncMeta), r[1] as u32);
+            for b in pending.drain(..) {
+                out.push(format!("{}:in '{}'", loc, b));
+            }
+            out.push(format!("{}:in '{}'", loc, bt_label(r)));
+        }
+    }
+    for b in pending {
+        out.push(format!("<internal>:in '{}'", b));
+    }
+    out
+}
+/// `IV_BT` value `bt` of `exc` as read by Ruby: a raw record becomes the
+/// Array of Strings (stored back, so it is built once).
+pub fn bt_materialize(exc: Value, bt: Value) -> Value {
+    if !is_internal(bt, INT_BTRAW) {
+        return bt;
+    }
+    let _g = root_scope();
+    root_all(&[exc, bt]);
+    let lines = bt_lines(bt);
+    let a = ary_new(Vec::with_capacity(lines.len()));
+    for l in lines {
+        ary_push(a, str_from(l));
+    }
+    ivar_set_raw(exc, sym::IV_BT, a);
+    a
 }
 /// Current `file`, `line` of the innermost compiled frame.
 pub fn current_location(th: &Thread) -> (String, u32) {
@@ -365,7 +615,7 @@ pub fn fix_dead_break(th: &mut Thread) {
 fn block_receiver_live(th: &Thread, creator: *mut Frame, blk: Value) -> bool {
     let mut f = th.head.frame;
     while !f.is_null() && f != creator {
-        if unsafe { (*f).blk } == blk {
+        if crate::call::blk_id(unsafe { (*f).blk }) == crate::call::blk_id(blk) {
             return true;
         }
         f = unsafe { (*f).prev };
@@ -381,7 +631,7 @@ pub fn do_throw(th: &mut Thread, fr: *mut Frame, kind: u64, val: Value) -> Exc {
             if p.lambda {
                 (fr, data)
             } else {
-                if !frame_live(th, p.creator) || !block_receiver_live(th, p.creator, data) || unsafe { (*p.creator).data != p.creator_data || (*p.creator).env != p.creator_env } {
+                if !frame_live(th, p.creator) || !block_receiver_live(th, p.creator, data) || unsafe { crate::call::blk_id((*p.creator).data) != crate::call::blk_id(p.creator_data) || ((*p.creator).env != p.creator_env && crate::call::env_live((*p.creator).env) != p.creator_env) } {
                     let e = exc_new(vm().c.local_jump_error, "break from proc-closure");
                     ivar_set_raw(e, sym::IV_REASON, intern("break"));
                     ivar_set_raw(e, sym::IV_VALUE, val);

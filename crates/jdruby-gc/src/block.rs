@@ -16,6 +16,7 @@
 //! 1290            list state (u8): free / recyclable / none (see `list_state`)
 //! 1291            evacuation candidate flag (u8), only during a full cycle
 //! 1292            live bytes at the last sweep (u32), picks candidates
+//! 1296  .. 1360   unused (former age-2 bits)
 //! 1408  .. 1920   mark bitmap: bit g set <=> the object starting at g has
 //!                 `GC_MARK` (mirror of the header bit, set by `Visitor::mark`,
 //!                 cleared with the header bits at a full collection)
@@ -81,15 +82,14 @@ pub unsafe fn bm_get(b: usize, off: usize, g: usize) -> bool {
 }
 /// Clear bits `[g0, g1)`.
 pub unsafe fn bm_clear_range(b: usize, off: usize, g0: usize, g1: usize) {
+    // word-wise with edge masks (rt24: the bit loop was 70% of prepare_hole)
     let mut g = g0;
     while g < g1 {
-        if g & 63 == 0 && g + 64 <= g1 {
-            *word(b, off, g) = 0;
-            g += 64;
-        } else {
-            bm_clear(b, off, g);
-            g += 1;
-        }
+        let lo = g & 63;
+        let n = (64 - lo).min(g1 - g);
+        let mask = if n == 64 { !0u64 } else { ((1u64 << n) - 1) << lo };
+        *word(b, off, g) &= !mask;
+        g += n;
     }
 }
 /// First end bit at or after granule `s`.
@@ -163,6 +163,37 @@ pub unsafe fn evac_flag(b: usize) -> *mut u8 {
 pub unsafe fn live_bytes(b: usize) -> *mut u32 {
     (b + OFF_FIN + 4) as *mut u32
 }
+/// Bytes 1296..1328: finalizable-line bitmap (rt24): bit l set if an object
+/// that may need a finalizer (kind finalizer or `FL_FINALIZE`) starts in
+/// line l. A superset hint: set at allocation / `set_finalizable` /
+/// evacuation, cleared only for the lines of a prepared hole (no live object
+/// there). The sweep reads dead headers only in flagged lines.
+/// Byte 1328: aged flag (rt24): an aging young survivor (header GC_MARK
+/// cleared, mark bitmap bit kept) lives here; cleared by a header-reading
+/// sweep. Bytes 1329..1360: unused.
+#[inline(always)]
+pub unsafe fn aged_flag(b: usize) -> *mut u8 {
+    (b + 1328) as *mut u8
+}
+pub const OFF_FIN_LINES: usize = 1296;
+#[inline(always)]
+pub unsafe fn fin_line_set(b: usize, a: usize) {
+    let l = (a - b) / LINE_SIZE;
+    *((b + OFF_FIN_LINES + (l >> 3)) as *mut u8) |= 1 << (l & 7);
+}
+/// Granule mask (64 granules = 4 lines) of the flagged lines of word `wi`.
+#[inline(always)]
+pub unsafe fn fin_granule_mask(b: usize, wi: usize) -> u64 {
+    let lb = *((b + OFF_FIN_LINES + (wi >> 1)) as *const u8) >> ((wi & 1) * 4);
+    let mut m = 0u64;
+    for i in 0..4 {
+        if lb & (1 << i) != 0 {
+            m |= 0xffffu64 << (i * 16);
+        }
+    }
+    m
+}
+const _: () = assert!(LINE_SIZE / GRANULE == 16 && OFF_FIN_LINES + LINES / 8 <= 1360);
 pub const LS_NONE: u8 = 0;
 pub const LS_FREE: u8 = 1;
 pub const LS_RECYCLABLE: u8 = 2;
@@ -185,6 +216,9 @@ pub unsafe fn prepare_hole(start: usize, end: usize) {
     bm_clear_range(b, OFF_START_BM, g0, g1);
     bm_clear_range(b, OFF_END_BM, g0, g1);
     bm_clear_range(b, OFF_MARK_BM, g0, g1);
+    for l in (start - b) / LINE_SIZE..(end - b) / LINE_SIZE {
+        *((b + OFF_FIN_LINES + (l >> 3)) as *mut u8) &= !(1 << (l & 7));
+    }
     // data known to read as zero (fresh mapping / released pages, see
     // `released_flag` RF_*) is not cleared again
     let mut z = end;

@@ -10,6 +10,20 @@ module Gem
   def self.default_specifications_dir
     File.join(JDRUBY_DEFAULT_GEMS_DIR, "specifications", "default")
   end
+
+  # Bundled gems are installed as gems under <stdlib>/gems/4.0.0 (tools/stdlib_sync.sh), the
+  # equivalent of CRuby's Gem.default_dir: part of the default gem path (compat4).
+  JDRUBY_BUNDLED_GEMS_DIR = $LOAD_PATH.map { |d| File.join(d.to_s, "gems", RbConfig::CONFIG["ruby_version"]) }
+                                      .find { |g| File.directory?(File.join(g, "specifications")) }
+
+  class << self
+    alias_method :jdruby_orig_default_path, :default_path
+    def default_path
+      path = jdruby_orig_default_path
+      path << JDRUBY_BUNDLED_GEMS_DIR if JDRUBY_BUNDLED_GEMS_DIR && !path.include?(JDRUBY_BUNDLED_GEMS_DIR)
+      path
+    end
+  end
 end
 
 # JDRuby: FFI is built in (crates/jdruby-native, feature "jdruby/ffi_builtin"), like on

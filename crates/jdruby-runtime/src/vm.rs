@@ -50,6 +50,9 @@ pub struct Thread {
 /// the smallest length since the last visit, maintained by `truncate` and
 /// `clear` (the only operations that remove entries), so no caller has to
 /// adjust anything. Read access derefs to the slice.
+/// Old entries one bounded young pause may skip per list (~3.5 ns each).
+const SKIP_QUOTA: usize = 32 << 10;
+
 #[derive(Default)]
 pub struct RootList {
     v: Vec<Value>,
@@ -104,8 +107,12 @@ impl RootList {
         let len = self.v.len();
         let mut k = 0;
         if v.is_young() {
+            // the skip is bounded too in a bounded pause: 400k old entries
+            // (split's results, promoted at once) cost 1.4 ms of header
+            // reads; the rest is visited (or skipped) by later pauses
+            let lim = if v.root_quota_left() > usize::MAX / 2 { len } else { (self.old + SKIP_QUOTA).min(len) };
             k = self.old;
-            while k < len && v.is_old(self.v[k]) {
+            while k < lim && v.is_old(self.v[k]) {
                 k += 1;
             }
             self.old = k;
@@ -351,7 +358,9 @@ fn bootstrap(vm: &mut Vm) {
     let mk = |sup: Value| {
         let v = alloc_raw(std::mem::size_of::<RClass>(), Kind::Class, Value::NIL);
         let d = Box::new(ClassData { superclass: sup, attached: Value::NIL, lexical_parent: Value::NIL, ..Default::default() });
-        unsafe { (*(v.as_ptr() as *mut RClass)).d = Box::into_raw(d) };
+        let d = Box::into_raw(d);
+        unsafe { (*(v.as_ptr() as *mut RClass)).d = d };
+        crate::class::register_class_data(d);
         v
     };
     let bo = mk(Value::NIL);
@@ -445,10 +454,15 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
         initial_heap: mb("JDRUBY_GC_HEAP_MB").unwrap_or(d.initial_heap),
         young_size: mb("JDRUBY_GC_YOUNG_MB").unwrap_or(d.young_size),
         old_growth_pct: std::env::var("JDRUBY_GC_OLD_GROWTH").ok().and_then(|s| s.parse().ok()).unwrap_or(d.old_growth_pct),
+        young_age: std::env::var("JDRUBY_GC_AGE").ok().and_then(|s| s.parse().ok()).unwrap_or(d.young_age),
         ..d
     });
     if std::env::var_os("JDRUBY_SEGV_BT").is_some() {
         install_segv_backtrace();
+    }
+    if std::env::var_os("JDRUBY_ALLOC_STATS").is_some() {
+        jdruby_gc::allocstats::set_site_hook(alloc_site);
+        jdruby_gc::allocstats::set_site_namer(alloc_site_name);
     }
     obj::install_gc_hooks();
     #[cfg(debug_assertions)]
@@ -499,6 +513,36 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
     vm.top_cref = cref_new(vm.c.object, Value::NIL);
     rcref(vm.top_cref).visi = Visi::Private;
     unsafe { &mut *th }
+}
+/// `JDRUBY_ALLOC_STATS` site key (jdruby-gc allocstats.rs): the innermost
+/// Ruby frame's meta + line, and the method entry of the allocating builtin
+/// (innermost frame without meta), if any. Must not allocate.
+fn alloc_site() -> (u64, u32, u64) {
+    let th = main_thread();
+    let mut f = th.head.frame;
+    let mut builtin = 0u64;
+    let mut n = 0;
+    while !f.is_null() && n < 10_000 {
+        let fr = unsafe { &*f };
+        if !fr.meta.is_null() {
+            return (fr.meta as u64, fr.line, builtin);
+        }
+        if builtin == 0 && is_internal(fr.data, INT_ME) {
+            builtin = fr.data.0;
+        }
+        f = fr.prev;
+        n += 1;
+    }
+    (0, 0, builtin)
+}
+/// Text of an `alloc_site` key (at exit): `file:line` and `[Builtin#name]`.
+fn alloc_site_name(k: (u64, u32, u64)) -> String {
+    let loc = if k.0 == 0 { "<no Ruby frame>".to_string() } else { format!("{}:{}", crate::exc::meta_file(k.0 as *const FuncMeta), k.1) };
+    if k.2 != 0 && jdruby_gc::is_heap_object(k.2) {
+        format!("{loc} [{}]", crate::exc::me_label(Value(k.2)))
+    } else {
+        loc
+    }
 }
 /// Debug aid (`JDRUBY_SEGV_BT=1`): print a Rust backtrace on SIGSEGV/SIGBUS.
 /// Not async-signal-safe; only meant for diagnosing crashes without gdb.

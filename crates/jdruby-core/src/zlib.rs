@@ -162,6 +162,82 @@ fn deflate(th: &mut Thread, data: &[u8], level: i32, wbits: i32, strategy: i32) 
     unsafe { (l.deflate_end)(&mut z) };
     Ok(out)
 }
+// ---- streaming deflate (Zlib::Deflate#deflate/#flush, GzipWriter#flush) -----------------
+// Streams live in a handle table (boxed: libz keeps pointers into the struct); a stream is
+// freed by deflate_end (Deflate#finish/#close) and reused afterwards.
+static mut DSTREAMS: Vec<Option<Box<ZStream>>> = Vec::new();
+fn dstreams() -> &'static mut Vec<Option<Box<ZStream>>> {
+    unsafe { &mut *(&raw mut DSTREAMS) }
+}
+fn dstream(th: &mut Thread, h: Value) -> R<&'static mut ZStream> {
+    let i = expect_int(th, h)? as usize;
+    match dstreams().get_mut(i).and_then(|s| s.as_mut()) {
+        Some(z) => Ok(&mut **z),
+        None => Err(zerr(th, -2, "stream is not ready")),
+    }
+}
+/// Runs deflate(flush) over `data`, collecting all output (flush: 0 none, 2 sync, 3 full, 4 finish).
+fn deflate_step(th: &mut Thread, z: &mut ZStream, data: &[u8], flush: i32) -> R<Vec<u8>> {
+    let l = lib(th)?;
+    let mut out = Vec::new();
+    z.next_in = data.as_ptr();
+    z.avail_in = data.len() as u32;
+    let mut buf = vec![0u8; 65536];
+    loop {
+        z.next_out = buf.as_mut_ptr();
+        z.avail_out = buf.len() as u32;
+        let r = unsafe { (l.deflate)(z, flush) };
+        let n = buf.len() - z.avail_out as usize;
+        out.extend_from_slice(&buf[..n]);
+        if r == 1 {
+            break;
+        }
+        if r != 0 && r != -5 {
+            return Err(zerr(th, r, "deflate failed"));
+        }
+        // all input taken and (for a flush) the output buffer was not filled: done
+        if z.avail_in == 0 && z.avail_out != 0 {
+            break;
+        }
+    }
+    z.next_in = std::ptr::null();
+    Ok(out)
+}
+// streaming inflate: same table discipline as deflate
+static mut ISTREAMS: Vec<Option<Box<ZStream>>> = Vec::new();
+fn istreams() -> &'static mut Vec<Option<Box<ZStream>>> {
+    unsafe { &mut *(&raw mut ISTREAMS) }
+}
+/// Feeds `data`; returns (output, stream ended, bytes of `data` not consumed).
+fn inflate_step(th: &mut Thread, z: &mut ZStream, data: &[u8]) -> R<(Vec<u8>, bool, usize)> {
+    let l = lib(th)?;
+    let mut out = Vec::new();
+    z.next_in = data.as_ptr();
+    z.avail_in = data.len() as u32;
+    let mut buf = vec![0u8; 65536];
+    let mut ended = false;
+    loop {
+        z.next_out = buf.as_mut_ptr();
+        z.avail_out = buf.len() as u32;
+        let r = unsafe { (l.inflate)(z, 0) };
+        let n = buf.len() - z.avail_out as usize;
+        out.extend_from_slice(&buf[..n]);
+        if r == 1 {
+            ended = true;
+            break;
+        }
+        if r == -5 || (r == 0 && z.avail_in == 0 && z.avail_out != 0) {
+            break; // needs more input
+        }
+        if r != 0 {
+            let msg = if z.msg.is_null() { "invalid compressed data".to_string() } else { unsafe { std::ffi::CStr::from_ptr(z.msg) }.to_string_lossy().into_owned() };
+            return Err(zerr(th, r, &msg));
+        }
+    }
+    let rest = z.avail_in as usize;
+    z.next_in = std::ptr::null();
+    Ok((out, ended, rest))
+}
 fn bytes_arg(th: &mut Thread, v: Value) -> R<Vec<u8>> {
     let s = expect_str(th, v)?;
     Ok(str_bytes(s).to_vec())
@@ -189,6 +265,83 @@ fn define() {
         let w = expect_int(th, a[2])? as i32;
         let st = expect_int(th, a[3])? as i32;
         Ok(str_from_vec(deflate(th, &d, lv, w, st)?, ENC_BINARY))
+    });
+    // Zlib::Native.deflate_new(level, wbits, strategy) -> handle
+    def_s(n, "deflate_new", 3, |th, _, a, _| {
+        let l = lib(th)?;
+        let (lv, w, st) = (expect_int(th, a[0])? as i32, expect_int(th, a[1])? as i32, expect_int(th, a[2])? as i32);
+        let mut z = Box::new(new_stream());
+        let r = unsafe { (l.deflate_init)(&mut *z, lv, 8, w, 8, st, c"1.2.11".as_ptr(), std::mem::size_of::<ZStream>() as i32) };
+        if r != 0 {
+            return Err(zerr(th, r, "deflateInit failed"));
+        }
+        let t = dstreams();
+        let i = match t.iter().position(|s| s.is_none()) {
+            Some(i) => {
+                t[i] = Some(z);
+                i
+            }
+            None => {
+                t.push(Some(z));
+                t.len() - 1
+            }
+        };
+        Ok(usz(i))
+    });
+    // Zlib::Native.deflate_step(handle, data, flush) -> compressed output so far
+    def_s(n, "deflate_step", 3, |th, _, a, _| {
+        let d = bytes_arg(th, a[1])?;
+        let f = expect_int(th, a[2])? as i32;
+        let z = dstream(th, a[0])?;
+        Ok(str_from_vec(deflate_step(th, z, &d, f)?, ENC_BINARY))
+    });
+    // Zlib::Native.deflate_end(handle) -> nil (frees the stream)
+    def_s(n, "deflate_end", 1, |th, _, a, _| {
+        let i = expect_int(th, a[0])? as usize;
+        if let Some(mut z) = dstreams().get_mut(i).and_then(|s| s.take()) {
+            let l = lib(th)?;
+            unsafe { (l.deflate_end)(&mut *z) };
+        }
+        Ok(Value::NIL)
+    });
+    // Zlib::Native.inflate_new(wbits) -> handle
+    def_s(n, "inflate_new", 1, |th, _, a, _| {
+        let l = lib(th)?;
+        let w = expect_int(th, a[0])? as i32;
+        let mut z = Box::new(new_stream());
+        let r = unsafe { (l.inflate_init)(&mut *z, w, c"1.2.11".as_ptr(), std::mem::size_of::<ZStream>() as i32) };
+        if r != 0 {
+            return Err(zerr(th, r, "inflateInit failed"));
+        }
+        let t = istreams();
+        let i = match t.iter().position(|s| s.is_none()) {
+            Some(i) => {
+                t[i] = Some(z);
+                i
+            }
+            None => {
+                t.push(Some(z));
+                t.len() - 1
+            }
+        };
+        Ok(usz(i))
+    });
+    // Zlib::Native.inflate_step(handle, data) -> [output, ended, unconsumed byte count]
+    def_s(n, "inflate_step", 2, |th, _, a, _| {
+        let d = bytes_arg(th, a[1])?;
+        let i = expect_int(th, a[0])? as usize;
+        let Some(z) = istreams().get_mut(i).and_then(|s| s.as_mut()) else { return Err(zerr(th, -2, "stream is not ready")) };
+        let z: &mut ZStream = z;
+        let (o, ended, rest) = inflate_step(th, z, &d)?;
+        Ok(ary_new(vec![str_from_vec(o, ENC_BINARY), bool_v(ended), usz(rest)]))
+    });
+    def_s(n, "inflate_end", 1, |th, _, a, _| {
+        let i = expect_int(th, a[0])? as usize;
+        if let Some(mut z) = istreams().get_mut(i).and_then(|s| s.take()) {
+            let l = lib(th)?;
+            unsafe { (l.inflate_end)(&mut *z) };
+        }
+        Ok(Value::NIL)
     });
     def_mf(z, "crc32", -1, |th, _, a, _| {
         let l = lib(th)?;

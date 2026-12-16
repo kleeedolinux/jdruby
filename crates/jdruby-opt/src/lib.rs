@@ -84,6 +84,11 @@ pub fn optimize(p: &mut Program, level: u32) {
     // before inlining: the inliner's type hints see registers, not env loads
     envdemote::demote_all(p);
     inline::inline_calls(p, &defs);
+    for f in &mut p.funcs {
+        if fold_type_checks(f) {
+            prune_unreachable(f);
+        }
+    }
     for fi in 0..p.funcs.len() {
         if !p.funcs[fi].blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::NewObj { .. }))) {
             continue;
@@ -123,6 +128,8 @@ pub fn optimize_osr(p: &mut Program, fi: usize, level: u32) {
     };
     let defs = inline::Defs::find(p);
     inline::inline_one(p, fi, &defs);
+    // keeps block ids (the dead fail blocks stay, unreachable)
+    fold_type_checks(&mut p.funcs[fi]);
     // scalar replacement of objects allocated after the loop entry (keeps
     // block ids and registers: the S version is the original numbering)
     if std::env::var("JDRUBY_OSR_SROA").as_deref() != Ok("0")
@@ -133,6 +140,66 @@ pub fn optimize_osr(p: &mut Program, fi: usize, level: u32) {
         sroa::scalar_replace(p, &mut f, Some(&entries));
         p.funcs[fi] = f;
     }
+}
+
+/// Static `#:` type of register `r` in `blocks` when its only definition
+/// (following moves) is a literal: `Int`/`BigInt` Integer, `Float`, `Str`,
+/// `Array`, `Nil`. Parameters (`r < nparams`) have an implicit definition.
+pub(crate) fn lit_ty(blocks: &[jdruby_ir::Block], nparams: usize, r: Reg) -> Option<jdruby_ir::DeclTy> {
+    use jdruby_ir::DeclTy as D;
+    let mut r = r;
+    for _ in 0..8 {
+        if (r as usize) < nparams {
+            return None;
+        }
+        let mut def = None;
+        let mut n = 0;
+        for b in blocks {
+            for i in &b.insts {
+                if let Ok(Some(d)) = dst_of(i) {
+                    if d == r {
+                        n += 1;
+                        def = Some(i);
+                    }
+                }
+            }
+        }
+        if n != 1 {
+            return None;
+        }
+        match def? {
+            Inst::Int(..) | Inst::BigInt(..) => return Some(D::Integer),
+            Inst::Float(..) => return Some(D::Float),
+            Inst::Str { .. } => return Some(D::String),
+            Inst::Array { .. } => return Some(D::Array),
+            Inst::Nil(_) => return Some(D::Nil),
+            Inst::Move { src, .. } => r = *src,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// `IsType` of a register whose type is a literal's (`lit_ty`), with the
+/// block branching on it: the branch becomes a jump to the passing side
+/// (the raising side becomes unreachable). Returns whether anything changed.
+pub fn fold_type_checks(f: &mut Function) -> bool {
+    let np = f.params.slot_count() as usize;
+    let mut hits = vec![];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if let (Some(Inst::IsType { dst, src, ty }), Term::Branch { cond, then, .. }) = (b.insts.last(), &b.term) {
+            if cond == dst && lit_ty(&f.blocks, np, *src) == Some(*ty) {
+                hits.push((bi, *dst, *then));
+            }
+        }
+    }
+    for &(bi, dst, then) in &hits {
+        let b = &mut f.blocks[bi];
+        b.insts.pop();
+        b.insts.push(Inst::True(dst));
+        b.term = Term::Jump(then);
+    }
+    !hits.is_empty()
 }
 
 fn empty_fn() -> Function {
@@ -193,7 +260,7 @@ pub fn dst_of(i: &Inst) -> Result<Option<Reg>, ()> {
             Some(*dst)
         }
         SingletonClass { dst, .. } | ExcMatch { dst, .. } | Defined { dst, .. } | Not { dst, .. } => Some(*dst),
-        IsNil { dst, .. } => Some(*dst),
+        IsNil { dst, .. } | IsType { dst, .. } => Some(*dst),
         InlineCheck { dst, .. } | NewCheck { dst, .. } | NewObj { dst, .. } | IvarGetOf { dst, .. } => Some(*dst),
         IvarSetOf { .. } | FramePush { .. } | FrameSet { .. } => None,
         BlockProc(d) | ExcTake(d) | PendingSave(d) | CatchBreak(d) => Some(*d),

@@ -1,0 +1,20 @@
+# quoted-printable / uuencode / base64 edge cases (mail gem's encodings)
+p "a=0Db=\r\nc".unpack1("M")
+p "a=0D=\nb".unpack1("M")
+p "a=0Ab".unpack1("M")
+p "a_b=3D=\n".unpack1("M")
+p "abc =\r\n".unpack1("M")
+p "x=4".unpack1("M")
+p "x=4g".unpack1("M")
+p ["a\r\nb\tc  \n" + "x" * 80].pack("M")
+p ["café"].pack("M")
+p "M86)C9&5F9VAI:FML;6YO<'%R<W1U=G=X>7H*".unpack1("u")
+p ["hello world"].pack("u")
+p "aGVsbG8=".unpack1("m")
+p "aGVs\nbG8=".unpack1("m")
+p "\xFE\xFF\x00h\x00i".dup.force_encoding("UTF-16").encode("UTF-8")
+p "\x00\x00\xFE\xFF\x00\x00\x00h".dup.force_encoding("UTF-32").encode("UTF-8")
+p "\e$B$3$s\e(B".dup.force_encoding("ISO-2022-JP").encode("UTF-8")
+p "Linds\xE4r".dup.force_encoding("ISO-8859-1").ascii_only?
+p "Mikel Lindsär".encode("ISO-8859-1").bytes.size
+p "a\nb\n" =~ /\A\s*\z/

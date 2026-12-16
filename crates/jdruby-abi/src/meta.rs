@@ -73,6 +73,15 @@ pub struct FuncMeta {
 }
 /// Function calls `binding`/`eval`-like methods: all locals live in the env.
 pub const FUNC_FULL_ENV: u32 = 1;
+/// yj5: the method's `&blk` parameter does not escape (jdruby-ir blkesc.rs):
+/// a frame-allocated block may be bound to it (runtime call.rs `blk_ok`).
+pub const FUNC_BLK_NOESCAPE: u32 = 2;
+/// yj6: the method's `&blk` parameter has an env slot (same name in
+/// `env_names`, kept for Proc#binding) that compiled code never reads or
+/// writes; it starts nil and the runtime fills it from `Frame.blk` when a
+/// heap Proc of the activation is made (jdruby-runtime call.rs
+/// `blk_env_fill`). jdruby-ir blkesc.rs `blk_lazy_env`.
+pub const FUNC_BLK_LAZY_ENV: u32 = 4;
 
 // Statics holding raw pointers to other immutable statics.
 unsafe impl Sync for FuncMeta {}
@@ -134,15 +143,35 @@ pub const OBJ_SLOTS_OFFSET: usize = 24;
 /// inline attribute accessors found in a CallCache: `kind` byte and the
 /// accessor's ivar SlotCache (`ic = [key, index + 1]`, same rules as
 /// `SlotCache`). Runtime owns the layout; keep in sync with `obj.rs::RMe`.
-pub const ME_KIND_OFFSET: usize = 49;
-pub const ME_IC_OFFSET: usize = 96;
-pub const ME_OWNER_OFFSET: usize = 24;
-pub const ME_ORIG_NAME_OFFSET: usize = 40;
+pub const ME_KIND_OFFSET: usize = OBJ_BASE_SIZE + 25;
+pub const ME_IC_OFFSET: usize = OBJ_BASE_SIZE + 72;
+pub const ME_OWNER_OFFSET: usize = OBJ_BASE_SIZE;
+pub const ME_ORIG_NAME_OFFSET: usize = OBJ_BASE_SIZE + 16;
 /// `RMe.meta` (`*const FuncMeta` of a compiled method; inlining guards compare
 /// it, see jdruby-opt inline.rs). Runtime test `rme_meta_offset` checks it.
-pub const ME_META_OFFSET: usize = 72;
+pub const ME_META_OFFSET: usize = OBJ_BASE_SIZE + 48;
 /// `RMe.func` (current code of the entry; tier promotion swaps it).
-pub const ME_FUNC_OFFSET: usize = 56;
+pub const ME_FUNC_OFFSET: usize = OBJ_BASE_SIZE + 32;
+/// Size of the common base of runtime objects other than Object/Exception/
+/// Class/Env/buffers (runtime obj.rs `RBasic`): the 16-byte header plus
+/// padding. Every offset below follows from it; the runtime asserts them
+/// and compiled code (emit.rs, baseline.rs) must use these constants.
+/// (16 = no padding, since obj1's flip, chat 24476; it was 24 with the old
+/// per-object ivars word.)
+pub const OBJ_BASE_SIZE: usize = 16;
+/// Array/String storage (runtime buf.rs `GcVec`, right after the base):
+/// element pointer, `u32` length, `u32` capacity, then the inline
+/// elements. `ptr == obj + ARY_INLINE_OFFSET` <=> inline.
+pub const ARY_PTR_OFFSET: usize = OBJ_BASE_SIZE;
+pub const ARY_LEN_OFFSET: usize = OBJ_BASE_SIZE + 8;
+pub const ARY_CAP_OFFSET: usize = OBJ_BASE_SIZE + 12;
+pub const ARY_INLINE_OFFSET: usize = OBJ_BASE_SIZE + 16;
+/// Proc (runtime `RProc`): captured env and self.
+pub const PROC_ENV_OFFSET: usize = OBJ_BASE_SIZE;
+pub const PROC_SELF_OFFSET: usize = OBJ_BASE_SIZE + 8;
+// (AOT objects and the precompiled library are keyed by the jdruby
+// executable's identity, driver.rs `exe_id`, so a layout change needs no
+// extra version check.)
 pub const ME_KIND_ATTR_READER: u8 = 2;
 pub const ME_KIND_ATTR_WRITER: u8 = 3;
 

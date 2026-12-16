@@ -50,6 +50,9 @@ pub struct CData {
     pub mark: Option<unsafe extern "C" fn(*mut c_void)>,
     pub free: usize,
     pub obj: u64,
+    /// class of the object (rb_obj_class): a dup'ed payload has obj 0, and dup of that copy
+    /// looked up class_of(0): "can't dup Nokogiri::HTML5::Document" (actiontext). compat5
+    pub klass: Value,
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_jd_data_struct(v: Value) -> *mut CData {
@@ -78,12 +81,13 @@ unsafe fn run_mark(d: &CData, v: &mut Visitor) {
 
 impl Payload for CData {
     fn trace(&mut self, v: &mut Visitor) {
+        v.visit_slot(&mut self.klass);
         unsafe { run_mark(self, v) }
     }
     /// `dup`/`clone`: CRuby allocates through the class's allocator and then
     /// calls `initialize_copy`; take the fresh allocation's payload.
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        let cls = class_of(Value(self.obj));
+        let cls = if self.klass.is_heap() { self.klass } else { class_of(Value(self.obj)) };
         let f = unsafe { crate::method::rb_get_alloc_func(cls) };
         if f.is_null() {
             return None;
@@ -94,7 +98,7 @@ impl Payload for CData {
         })
         .ok()?;
         let d = cdata_of(o)?;
-        let n = CData { data: d.data, ty: d.ty, mark: d.mark, free: d.free, obj: 0 };
+        let n = CData { data: d.data, ty: d.ty, mark: d.mark, free: d.free, obj: 0, klass: cls };
         d.data = std::ptr::null_mut();
         Some(Box::new(n))
     }
@@ -173,7 +177,7 @@ fn need_data(v: Value) -> &'static mut CData {
 
 fn wrap(klass: Value, datap: *mut c_void, ty: *const DataType, mark: Option<unsafe extern "C" fn(*mut c_void)>, free: usize) -> Value {
     let klass = if klass.is_heap() { klass } else { vm().c.object };
-    let d = CData { data: datap, ty, mark, free, obj: 0 };
+    let d = CData { data: datap, ty, mark, free, obj: 0, klass };
     let v = typed_new(klass, Kind::Data, Box::new(d));
     let protected = !ty.is_null() && unsafe { (*ty).flags.0 & RUBY_TYPED_WB_PROTECTED != 0 };
     if let Some(d) = typed::<CData>(v) {

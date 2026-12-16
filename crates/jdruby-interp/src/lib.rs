@@ -22,6 +22,7 @@
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 mod baseline;
+mod ic_const;
 
 use jdruby_abi::*;
 use jdruby_ir::{BlockArg, ConstBase, DefinedKind, FuncKind, Inst, Program, Reg, Special, Term, ThrowKind};
@@ -55,6 +56,20 @@ fn cur_tier() -> u32 {
         u32::MAX => tier(),
         t => t,
     }
+}
+/// yj2: TracePoint events the runtime fires for every tier (raise: exc.rs,
+/// thread begin/end, script_compiled). A TracePoint enabled only for those
+/// (Rails dev: a permanent `:raise` hook) must not keep the process in the
+/// interpreter: before this, every call went through `tramp` and nothing was
+/// promoted after boot. `JDRUBY_TRACE_NEUTRAL=0` restores the old behaviour.
+pub(crate) fn trace_code_events() -> u32 {
+    use rt::trace_ev::*;
+    static M: OnceLock<u32> = OnceLock::new();
+    *M.get_or_init(|| if std::env::var("JDRUBY_TRACE_NEUTRAL").is_ok_and(|v| v == "0") { u32::MAX } else { !(RAISE | THREAD_BEGIN | THREAD_END | SCRIPT_COMPILED) })
+}
+#[inline]
+fn tracing_code() -> bool {
+    rt::TRACE_MASK.load(Relaxed) & trace_code_events() != 0
 }
 fn env_u32(k: &str, d: u32) -> u32 {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
@@ -125,7 +140,8 @@ pub struct IFunc {
     loops: AtomicU32,
     /// 1 once a compile was attempted (success or failure).
     tried: AtomicU32,
-    osr: UnsafeCell<Vec<(u32, usize)>>,
+    // boxed on first use (cg26: 8 B instead of 24 in every IFunc; most never OSR)
+    osr: UnsafeCell<Option<Box<Vec<(u32, usize)>>>>,
     /// Deoptimisations of this function's compiled code (ADR-0003).
     deopts: AtomicU32,
     /// 1 once a recompile without typed speculation was requested.
@@ -141,11 +157,12 @@ unsafe impl Sync for IFunc {}
 unsafe impl Send for IFunc {}
 
 pub struct Module {
-    pub prog: Program,
+    pub prog: jdruby_ir::ProgCell,
     funcs: Box<[IFunc]>,
     syms: Vec<Value>,
     arrays: Vec<Box<[u64]>>,
-    opt: OnceLock<Program>,
+    // boxed: most modules never compile (cg26, ~200 B each of 8.5k on Rails)
+    opt: OnceLock<Box<Program>>,
     /// Env of the last activation of an Eval-kind entry (binding adoption).
     eval_env: Cell<Value>,
     /// Deopt module (ADR-0003): the interpreter's copy of a program that was
@@ -163,6 +180,53 @@ pub struct Module {
     /// Held by readers of other functions' bodies off the Ruby thread (the
     /// compiler thread's optimisers) and by `release_hir`.
     hir_lock: std::sync::Mutex<()>,
+    /// Lowers the module's program again from its source (file + source
+    /// hash, kept by the loader: `set_relower`): a run-once body whose HIR
+    /// was released gets it back from there when it is entered again. Only
+    /// modules with one release HIR.
+    relower: OnceLock<Relower>,
+    /// A compile job was submitted for this module: its bodies are never
+    /// dropped again (lazy lowering, `release_lazy`).
+    jitted: std::sync::atomic::AtomicBool,
+    /// Lowers a lazy def of this module (cg24, `set_lazy_def`).
+    lazy_hook: OnceLock<LazyHook>,
+    /// A lazy-def module (cg24): its entry function `.0` is reached through
+    /// the stub `IFunc` `.1` of the defining module (method entries hold
+    /// the stub's meta), so compiled code refers to that one.
+    alias: Option<(u32, usize)>,
+    /// cg26: a lazy-def module: (defining module, its `LazyDef`), to lower
+    /// the program again (normally a `.defs` cache read) when a compile job
+    /// needs bodies whose HIR was dropped after decoding (`drop_hir`).
+    refetch: OnceLock<(usize, jdruby_ir::LazyDef)>,
+    /// Some function of this module had its HIR dropped (`drop_hir`).
+    hir_dropped: std::sync::atomic::AtomicBool,
+}
+
+/// Lowers lazy def `d` of a module (`Program::lazy`, cg24): a program whose
+/// entry is the method (`jdruby_lower::lower_def`), or an error message.
+pub type LazyHook = Box<dyn Fn(&jdruby_ir::LazyDef) -> Result<Program, String> + Send + Sync>;
+
+/// Gives module `m` the way to lower its lazy defs (without one, calling a
+/// stub raises).
+pub fn set_lazy_def(m: &Module, h: LazyHook) {
+    let _ = m.lazy_hook.set(h);
+}
+
+/// Lazy defs: stubs created at load / lowered on their first call / failed.
+pub static LAZYDEF_STATS: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// See `Module::relower`: returns the same program `load` got (None: the
+/// source changed or is gone).
+/// The argument: lower only some method bodies (`(symbols, def_spans,
+/// wanted functions)` of the loaded program, cg22 lazy lowering; None: all).
+pub type Relower = Box<dyn Fn(Option<Partial>) -> Option<Program> + Send + Sync>;
+/// See `Relower`.
+pub type Partial = std::sync::Arc<(Vec<String>, Vec<(u32, u32, u32)>, Vec<u32>)>;
+
+/// Gives module `m` a way to rebuild its HIR from source; with one, the HIR
+/// of its run-once bodies is released after they ran (`release_hir`).
+pub fn set_relower(m: &Module, r: Relower) {
+    let _ = m.relower.set(r);
 }
 
 impl Module {
@@ -192,11 +256,27 @@ fn kw_perm(p: &jdruby_ir::Params) -> Vec<usize> {
 
 /// Builds the metas of every function of `prog` (code is decoded lazily, on
 /// the first call). The runtime must be initialised (symbols are interned).
-pub fn load(mut prog: Program) -> &'static Module {
+pub fn load(prog: Program) -> &'static Module {
+    load_with(prog, None)
+}
+
+/// `load`; `alias`: the stub this lazy-def program's entry replaces (cg24).
+fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Module {
     shrink_prog(&mut prog);
+    if hir_drop_on() {
+        // cg26: a lazy def's stub body (`nil`) is only read by a compile of
+        // this module: `restore_stubs` puts it back there
+        for fi in 0..prog.funcs.len() {
+            if prog.is_lazy_stub(fi as u32) {
+                prog.funcs[fi].blocks = vec![];
+            }
+        }
+    }
+    LAZYDEF_STATS[0].fetch_add(prog.lazy.len(), Relaxed);
+    let alias = alias.and_then(|a| prog.entry.map(|e| (e.0, a as *const IFunc as usize)));
     let syms: Vec<Value> = prog.symbols.iter().map(|s| Value(intern(s))).collect();
     let m: &'static mut Module = Box::leak(Box::new(Module {
-        prog,
+        prog: jdruby_ir::ProgCell::new(prog),
         funcs: Box::new([]),
         syms,
         arrays: vec![],
@@ -207,6 +287,12 @@ pub fn load(mut prog: Program) -> &'static Module {
         dosr: UnsafeCell::new(vec![]),
         bans: UnsafeCell::new(vec![]),
         hir_lock: std::sync::Mutex::new(()),
+        relower: OnceLock::new(),
+        jitted: std::sync::atomic::AtomicBool::new(false),
+        lazy_hook: OnceLock::new(),
+        alias,
+        refetch: OnceLock::new(),
+        hir_dropped: std::sync::atomic::AtomicBool::new(false),
     }));
     let once = once_bodies(&m.prog);
     let mp = m as *const Module;
@@ -286,7 +372,9 @@ pub fn load(mut prog: Program) -> &'static Module {
                 },
                 env_slots: f.env_slots.len() as u32,
                 env_names,
-                flags: if f.full_env { FUNC_FULL_ENV } else { 0 },
+                flags: (if f.full_env { FUNC_FULL_ENV } else { 0 })
+                    | (if jdruby_ir::blkesc::blk_noescape(&m.prog, fi, f) { jdruby_abi::FUNC_BLK_NOESCAPE } else { 0 })
+                    | (if jdruby_ir::blkesc::blk_lazy_env(&m.prog, fi, f) { jdruby_abi::FUNC_BLK_LAZY_ENV } else { 0 }),
                 param_names,
                 parent: std::ptr::null(),
             },
@@ -295,7 +383,9 @@ pub fn load(mut prog: Program) -> &'static Module {
             fi: fi as u32,
             code: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             rel: std::sync::atomic::AtomicU8::new(
-                if once[fi] {
+                if m.prog.is_lazy_stub(fi as u32) {
+                    REL_STUB
+                } else if once[fi] {
                     REL_ONCE_HIR
                 } else if matches!(f.kind, FuncKind::Top | FuncKind::ClassBody | FuncKind::Eval) {
                     REL_ONCE
@@ -306,10 +396,16 @@ pub fn load(mut prog: Program) -> &'static Module {
             active: AtomicU32::new(0),
             cold: AtomicU32::new(0),
             compiled: AtomicUsize::new(0),
-            calls: AtomicU32::new(0),
+            // `hot def` promotes on its 2nd call, `cold def` is never promoted by its call count (the counter
+            // starts past every threshold; loops still OSR; docs/annotations.md)
+            calls: AtomicU32::new(match m.prog.annot(fi).map_or(0, |a| a.hints) {
+                h if h & jdruby_ir::HINT_COLD != 0 => u32::MAX / 2,
+                h if h & jdruby_ir::HINT_HOT != 0 => call_threshold().saturating_sub(2),
+                _ => 0,
+            }),
             loops: AtomicU32::new(0),
             tried: AtomicU32::new(0),
-            osr: UnsafeCell::new(vec![]),
+            osr: UnsafeCell::new(None),
             deopts: AtomicU32::new(0),
             respec: AtomicU32::new(0),
             bl: AtomicUsize::new(0),
@@ -318,6 +414,13 @@ pub fn load(mut prog: Program) -> &'static Module {
     }
     m.arrays = arrays;
     m.funcs = fs.into_boxed_slice();
+    if hir_drop_on() {
+        // cg26: parameter names live on as interned symbols in the metas
+        // (`param_names`); nothing reads the strings after this point
+        for f in m.prog.get_mut().funcs.iter_mut() {
+            f.params.names = Vec::new();
+        }
+    }
     MODS.lock().unwrap_or_else(|e| e.into_inner()).push(mp as usize);
     // nearest lexical ancestor owning an env (= whose env is env.parent)
     for fi in 0..m.funcs.len() {
@@ -329,7 +432,11 @@ pub fn load(mut prog: Program) -> &'static Module {
         while let Some(c) = cur {
             let pf = &m.prog.funcs[c.0 as usize];
             if !pf.env_slots.is_empty() {
-                let p = &m.funcs[c.0 as usize].meta as *const FuncMeta;
+                let p = match m.alias {
+                    // the method's frames run under the stub's meta
+                    Some((e, a)) if e == c.0 => unsafe { &(*(a as *const IFunc)).meta as *const FuncMeta },
+                    _ => &m.funcs[c.0 as usize].meta as *const FuncMeta,
+                };
                 m.funcs[fi].meta.parent = p;
                 break;
             }
@@ -357,9 +464,13 @@ pub fn main_entry(m: &'static Module) -> (JdFn, *const FuncMeta) {
 /// Runs the entry function of `m` (loader, eval) and returns its result and,
 /// for Eval-kind entries, the env it created (`Value(0)` if none).
 pub unsafe fn run_entry(m: &'static Module, th: *mut ThreadHead, self_: Value, data: Value) -> (Value, Value) {
+    run_entry_blk(m, th, self_, data, NIL)
+}
+/// `run_entry` with block `blk` (eval code: the block of the binding's frame, so `yield` works).
+pub unsafe fn run_entry_blk(m: &'static Module, th: *mut ThreadHead, self_: Value, data: Value, blk: Value) -> (Value, Value) {
     let e = m.prog.entry.map(|e| e.0 as usize).unwrap_or(0);
     m.eval_env.set(Value(0));
-    let r = enter(&m.funcs[e], th, self_, 0, std::ptr::null(), NIL, data);
+    let r = enter(&m.funcs[e], th, self_, 0, std::ptr::null(), blk, data);
     (r, m.eval_env.get())
 }
 
@@ -404,17 +515,61 @@ struct SendOp {
     cc2: UnsafeCell<CallCache>,
 }
 
+/// Per-site fstring caching of frozen literals (`JDRUBY_FSTR_CACHE=0`: off,
+/// every evaluation looks the literal up in the fstring table).
+pub fn fstr_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JDRUBY_FSTR_CACHE").as_deref() != Ok("0"))
+}
+
+#[inline]
+unsafe fn fstr_op(th: *mut ThreadHead, n: u32, fl: u32, p: *const u8, c: &UnsafeCell<Value>) -> Value {
+    let v = *c.get();
+    if !v.is_undef() {
+        return v;
+    }
+    let v = rt::assume::jd_rt_fstr_site(th, p, n as usize, fl as u64);
+    *c.get() = v;
+    v
+}
+
+/// cg25: constant regexp literal through its per-site cell (UNDEF: raised).
+#[inline]
+unsafe fn relit_op(th: *mut ThreadHead, src: Value, opts: u64, c: &UnsafeCell<Value>) -> Value {
+    let v = *c.get();
+    if !v.is_undef() {
+        return v;
+    }
+    let v = rt::assume::jd_rt_regexp_lit(th, src, opts);
+    if !v.is_undef() {
+        *c.get() = v;
+    }
+    v
+}
+
 enum Op {
     Imm(R, Value),
     SelfV(R),
     Mov(R, R),
     Str(R, *const u8, usize, u64),
+    /// Frozen literal: the fstring, resolved on first evaluation and cached
+    /// in the cell (pinned and rooted by the fstring table:
+    /// assume.rs `jd_rt_fstr_site`). (dst, len, flags, bytes, cell)
+    FStr(R, u32, u32, *const u8, UnsafeCell<Value>),
+    /// Constant regexp literal (cg25): the shared per-site Regexp
+    /// (assume.rs `jd_rt_regexp_lit`, pinned), cached in the cell after the
+    /// first evaluation. (dst, source reg, opts | site << 32, cell)
+    ReLit(R, R, u64, UnsafeCell<Value>),
     /// hops == NOH: own env (depth 0); else `outer` followed `hops` parents.
     EnvGet(R, u32, u32),
     EnvSet(u32, u32, R),
     IvarGet(R, Value, Box<UnsafeCell<SlotCache>>),
     IvarSet(Value, R, Box<UnsafeCell<SlotCache>>),
     ConstLex(R, Value, Box<UnsafeCell<SlotCache>>),
+    /// yj2 ic_const.rs: `::Name` (words [serial, value]).
+    ConstTop(R, Value, Box<UnsafeCell<SlotCache>>),
+    /// yj2 ic_const.rs: `base::Name` (dst, base, name, [serial, base, value]).
+    ConstScoped(R, R, Value, Box<UnsafeCell<ic_const::ScopedIc>>),
     Send(Box<SendOp>),
     Bin(BinK, R, R, R),
     Aset(R, R, R, R),
@@ -422,6 +577,7 @@ enum Op {
     Arr(R, Box<[R]>),
     Not(R, R),
     IsNil(R, R),
+    IsType(R, R, u8),
     Line(u32),
     Poll,
     /// Inlined-callee virtual frames (only met in resumed compiled code).
@@ -446,7 +602,14 @@ struct Code {
     nregs: usize,
     /// Registers + bound-argument area + zsuper scratch.
     nslots: usize,
+    /// yj7: words of the frame Env area after the slots (0 = heap Env).
+    senv: usize,
+    /// Why the Env stays on the heap (stats: 1 full_env, 2 large, 3 deopt, 4 kind).
+    senv_why: u8,
 }
+
+/// yj7: Envs with more slots than this stay on the heap.
+const STACK_ENV_MAX: usize = 32;
 
 fn op_kind(name: &str, argc: usize) -> Option<BinK> {
     Some(match (name, argc) {
@@ -516,22 +679,116 @@ fn env_hops(p: &Program, fi: usize, depth: u32) -> u32 {
     hops
 }
 
+/// `JDRUBY_DEAD_TEMPS=0`: do not clear dead temporaries (see `dead_temps`).
+fn dead_temps_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_DEAD_TEMPS").map_or(true, |v| v != "0"))
+}
+
+/// yj5 (rt22's stale-slot finding, bench/gc/rt22_stale.rb): registers of a
+/// long-lived frame (top level, class body) keep the last value they held
+/// until the frame ends, e.g. `check(make_tree(17))` keeps the dead tree
+/// reachable through the conservatively scanned register array. For every
+/// register whose occurrences all lie in one block (not its terminator) and
+/// whose first occurrence writes it, returns per block the (instruction
+/// index, register) after which it is dead, sorted by index; `decode` puts
+/// an `Imm(r, nil)` there. Not for deopt modules (resume pcs are
+/// `starts[b] + i`).
+fn dead_temps(f: &jdruby_ir::Function) -> Vec<Vec<(usize, Reg)>> {
+    fn dst_of(i: &Inst) -> Option<Reg> {
+        Some(match i {
+            Inst::Send { dst, .. } | Inst::Super { dst, .. } | Inst::Yield { dst, .. } | Inst::Array { dst, .. } | Inst::Hash { dst, .. } => *dst,
+            Inst::StrConcat { dst, .. } | Inst::Str { dst, .. } | Inst::Move { dst, .. } | Inst::MakeProc { dst, .. } | Inst::Range { dst, .. } => *dst,
+            Inst::EnvGet { dst, .. } | Inst::IvarGet { dst, .. } | Inst::GvarGet { dst, .. } | Inst::ConstGet { dst, .. } => *dst,
+            Inst::Splat { dst, .. } | Inst::Not { dst, .. } | Inst::IsNil { dst, .. } => *dst,
+            _ => return None,
+        })
+    }
+    // per register: (block, last index, valid)
+    const MANY: usize = usize::MAX;
+    let n = f.nregs as usize;
+    let mut blk = vec![MANY - 1; n]; // MANY-1 = unseen, MANY = disqualified
+    let mut last = vec![0usize; n];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            let mut regs: Vec<Reg> = Vec::new();
+            i.clone().map_regs(&mut |r| {
+                regs.push(r);
+                r
+            });
+            // `map_regs` does not visit DefModule's base (jdruby-ir lib.rs,
+            // the only register operand it skips; checked by reading every
+            // `..` pattern there)
+            if let Inst::DefModule { base: ConstBase::Scoped(r), .. } = i {
+                regs.push(*r);
+            }
+            let d = dst_of(i);
+            for &r in &regs {
+                let r = r as usize;
+                if r >= n || blk[r] == MANY {
+                    continue;
+                }
+                if blk[r] == MANY - 1 {
+                    // first occurrence: must be a pure write
+                    let pure = d == Some(r as Reg) && regs.iter().filter(|&&x| x as usize == r).count() == 1;
+                    blk[r] = if pure { bi } else { MANY };
+                } else if blk[r] != bi {
+                    blk[r] = MANY;
+                }
+                last[r] = ii;
+            }
+        }
+        let mut t = b.term.clone();
+        t.map(
+            &mut |r| {
+                if (r as usize) < n {
+                    blk[r as usize] = MANY;
+                }
+                r
+            },
+            &mut |x| x,
+        );
+    }
+    let mut out = vec![Vec::new(); f.blocks.len()];
+    // not inside loops: a temp there is overwritten by the next iteration,
+    // and the extra ops cost (+17% on tier-0 method_call.rb's top-level loop)
+    let looped: Vec<bool> = (0..f.blocks.len()).map(|b| on_cycle(f, b)).collect();
+    for r in 0..n {
+        if blk[r] < MANY - 1 && !looped[blk[r]] {
+            out[blk[r]].push((last[r], r as Reg));
+        }
+    }
+    for v in out.iter_mut() {
+        v.sort_unstable();
+    }
+    out
+}
+
 fn decode(m: &Module, fi: usize) -> Code {
     let p = &m.prog;
     let f = &p.funcs[fi];
+    let kills = if dead_temps_on() && !m.is_deopt() && matches!(f.kind, FuncKind::Top | FuncKind::ClassBody) { dead_temps(f) } else { Vec::new() };
     let mut starts = Vec::with_capacity(f.blocks.len());
     let mut n = 0u32;
-    for b in &f.blocks {
+    for (bi, b) in f.blocks.iter().enumerate() {
         starts.push(n);
-        n += b.insts.len() as u32 + 1;
+        n += b.insts.len() as u32 + 1 + kills.get(bi).map_or(0, |k| k.len() as u32);
     }
     let st = |b: jdruby_ir::BlockId| starts[b.0 as usize];
     let mut ops = Vec::with_capacity(n as usize);
     let mut hand = Vec::with_capacity(n as usize);
     let mut kwmax = 0usize;
-    for b in &f.blocks {
+    for (bi, b) in f.blocks.iter().enumerate() {
         let h = b.handler.map(st).unwrap_or(NOH);
-        for i in &b.insts {
+        let kb: &[(usize, Reg)] = kills.get(bi).map_or(&[], |k| k.as_slice());
+        let mut kn = 0;
+        for (ii, i) in b.insts.iter().enumerate() {
+            // (after the previous instruction) clear temporaries that died there
+            while kn < kb.len() && kb[kn].0 + 1 == ii {
+                ops.push(Op::Imm(kb[kn].1, NIL));
+                hand.push(h);
+                kn += 1;
+            }
             let op = match i {
                 Inst::Nil(d) => Op::Imm(*d, NIL),
                 Inst::True(d) => Op::Imm(*d, Value::TRUE),
@@ -542,7 +799,14 @@ fn decode(m: &Module, fi: usize) -> Code {
                 Inst::Float(d, x) if Value::flonum(*x).is_some() => Op::Imm(*d, Value::flonum(*x).unwrap()),
                 Inst::Str { dst, s, binary, frozen } => {
                     let b = &p.strings[s.0 as usize];
-                    Op::Str(*dst, b.as_ptr(), b.len(), (*binary as u64) | ((*frozen as u64) << 1))
+                    if *frozen && fstr_cache() && b.len() <= u32::MAX as usize {
+                        Op::FStr(*dst, b.len() as u32, (*binary as u32) | 2, b.as_ptr(), UnsafeCell::new(Value::UNDEF))
+                    } else {
+                        Op::Str(*dst, b.as_ptr(), b.len(), (*binary as u64) | ((*frozen as u64) << 1))
+                    }
+                }
+                Inst::Regexp { dst, src, opts, site } if *opts & jdruby_ir::RE_STATIC != 0 && rt::assume::re_cache() => {
+                    Op::ReLit(*dst, *src, ((*site as u64) << 32) | *opts as u64, UnsafeCell::new(Value::UNDEF))
                 }
                 Inst::Move { dst, src } => Op::Mov(*dst, *src),
                 Inst::EnvGet { dst, depth, slot } => Op::EnvGet(*dst, env_hops(p, fi, *depth), *slot),
@@ -551,6 +815,12 @@ fn decode(m: &Module, fi: usize) -> Code {
                 Inst::IvarSet { name, src } => Op::IvarSet(m.syms[name.0 as usize], *src, zero_sc()),
                 Inst::ConstGet { dst, base: ConstBase::Lexical, name } => {
                     Op::ConstLex(*dst, m.syms[name.0 as usize], zero_sc())
+                }
+                Inst::ConstGet { dst, base: ConstBase::Top, name } if ic_const::enabled() => {
+                    Op::ConstTop(*dst, m.syms[name.0 as usize], zero_sc())
+                }
+                Inst::ConstGet { dst, base: ConstBase::Scoped(b), name } if ic_const::enabled() => {
+                    Op::ConstScoped(*dst, *b, m.syms[name.0 as usize], Box::new(UnsafeCell::new([0; 3])))
                 }
                 Inst::Send { dst, recv, name, args, blk, flags } => {
                     let nm = p.symbols[name.0 as usize].as_str();
@@ -587,6 +857,7 @@ fn decode(m: &Module, fi: usize) -> Code {
                 Inst::Array { dst, elems } => Op::Arr(*dst, elems.clone().into_boxed_slice()),
                 Inst::Not { dst, src } => Op::Not(*dst, *src),
                 Inst::IsNil { dst, src } => Op::IsNil(*dst, *src),
+                Inst::IsType { dst, src, ty } => Op::IsType(*dst, *src, *ty as u8),
                 Inst::Line(n) => Op::Line(*n),
                 Inst::Poll => Op::Poll,
                 Inst::FrameSet { slot } => Op::FrameSet(slot.unwrap_or(NOH)),
@@ -602,6 +873,11 @@ fn decode(m: &Module, fi: usize) -> Code {
             };
             ops.push(op);
             hand.push(h);
+        }
+        while kn < kb.len() {
+            ops.push(Op::Imm(kb[kn].1, NIL));
+            hand.push(h);
+            kn += 1;
         }
         let t = match &b.term {
             Term::Unset | Term::Propagate => Op::Prop,
@@ -624,7 +900,22 @@ fn decode(m: &Module, fi: usize) -> Code {
     }
     let nregs = f.nregs as usize;
     let nslots = nregs + f.params.slot_count() as usize + 4 + 2 * kwmax;
-    Code { ops, hand, starts, nregs, nslots }
+    // yj7: frame Env (eval roots, class bodies and deopt code keep a heap Env)
+    let ns = f.env_slots.len();
+    // full_env (binding/eval/zsuper) is fine: every Binding/eval data escapes the Env
+    let senv_why = if ns == 0 {
+        0
+    } else if ns > STACK_ENV_MAX {
+        2
+    } else if m.is_deopt() {
+        3
+    } else if !matches!(f.kind, FuncKind::Method | FuncKind::Block | FuncKind::Lambda) {
+        4
+    } else {
+        0
+    };
+    let senv = if ns != 0 && senv_why == 0 { rt::stack_env_words(ns) } else { 0 };
+    Code { ops, hand, starts, nregs, nslots, senv, senv_why }
 }
 
 impl IFunc {
@@ -640,7 +931,10 @@ impl IFunc {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let b = Box::into_raw(Box::new(decode(unsafe { &*self.module }, self.fi as usize)));
         match self.code.compare_exchange(std::ptr::null_mut(), b, AcqRel, Acquire) {
-            Ok(_) => unsafe { &*b },
+            Ok(_) => {
+                drop_hir(self);
+                unsafe { &*b }
+            }
             Err(cur) => {
                 drop(unsafe { Box::from_raw(b) });
                 unsafe { &*cur }
@@ -649,6 +943,13 @@ impl IFunc {
     }
     fn module(&self) -> &'static Module {
         unsafe { &*self.module }
+    }
+    /// OSR entries (bb, code) of this function, allocated on first use.
+    /// # Safety
+    /// As the former `&mut *self.osr.get()`: the Ruby thread only.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn osr_tab(&self) -> &mut Vec<(u32, usize)> {
+        (*self.osr.get()).get_or_insert_with(Default::default)
     }
 }
 
@@ -702,9 +1003,12 @@ unsafe fn enter(f: &'static IFunc, th: *mut ThreadHead, self_: Value, argc: usiz
     poll_jit();
     let c = f.compiled.load(Relaxed);
     // while tracing, calls that reach the trampoline are interpreted
-    if c != 0 && rt::TRACE_MASK.load(Relaxed) == 0 {
+    if c != 0 && !tracing_code() {
         let cf: JdFn = std::mem::transmute(c);
         return cf(th, self_, argc, argv, blk, data);
+    }
+    if f.rel.load(Relaxed) == REL_STUB {
+        return enter_stub(f, th, self_, argc, argv, blk, data);
     }
     let n = f.calls.load(Relaxed).wrapping_add(1);
     f.calls.store(n, Relaxed);
@@ -739,13 +1043,42 @@ unsafe fn enter_once(f: &'static IFunc, th: *mut ThreadHead, self_: Value, argc:
         f.active.fetch_add(1, Relaxed);
         match f.rel.load(Relaxed) {
             REL_RELEASED => f.rel.store(REL_NEVER, Relaxed),
+            REL_LAZY => {
+                if !restore_lazy(f) {
+                    f.active.fetch_sub(1, Relaxed);
+                    let m = f.module();
+                    let msg = format!(
+                        "jdruby: {} ({}:{}) is lowered on its first call, but its source changed or is gone (JDRUBY_LAZY_LOWER=0 lowers everything at load, the default)",
+                        m.prog.funcs[f.fi as usize].name, m.prog.file, f.meta.line
+                    );
+                    return rt::jd_rt_raise(th, rt::exc::exc_new(rt::vm::vm().c.runtime_error, &msg));
+                }
+            }
             REL_HIR_RELEASED => {
+                // the body was released: lower the file again and put the
+                // function's body back (cg19); it is never released again
                 let m = f.module();
-                eprintln!(
-                    "jdruby: internal error: run-once body {} ({}:{}) entered again",
+                if let Some(p) = m.relower.get().and_then(|r| r(None)).filter(|p| p.funcs.len() == m.prog.funcs.len()) {
+                    let mut p = p;
+                    shrink_prog(&mut p);
+                    let body = std::mem::take(&mut p.funcs[f.fi as usize].blocks);
+                    let nregs = p.funcs[f.fi as usize].nregs;
+                    {
+                        let _h = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        drop(m.prog.replace_body(f.fi as usize, body, nregs));
+                    }
+                    RELOWERED.fetch_add(1, Relaxed);
+                    f.rel.store(REL_NEVER, Relaxed);
+                } else {
+                // source gone or changed: the entry fails with a Ruby
+                // exception (never an abort)
+                f.active.fetch_sub(1, Relaxed);
+                let msg = format!(
+                    "jdruby: run-once body {} ({}:{}) entered again after its HIR was released and its source changed (JDRUBY_RELEASE_HIR=0 keeps it)",
                     m.prog.funcs[f.fi as usize].name, m.prog.file, f.meta.line
                 );
-                std::process::abort()
+                return rt::jd_rt_raise(th, rt::exc::exc_new(rt::vm::vm().c.runtime_error, &msg));
+                }
             }
             _ => {}
         }
@@ -756,10 +1089,12 @@ unsafe fn enter_once(f: &'static IFunc, th: *mut ThreadHead, self_: Value, argc:
         let left = f.active.fetch_sub(1, Relaxed) - 1;
         let st = f.rel.load(Relaxed);
         if left == 0 && (st == REL_ONCE || st == REL_ONCE_HIR) && f.compiled.load(Relaxed) == 0 {
-            f.rel.store(if st == REL_ONCE { REL_RELEASED } else { REL_HIR_RELEASED }, Relaxed);
+            let hir = st == REL_ONCE_HIR && hir_release_on() && f.module().relower.get().is_some();
+            f.rel.store(if hir { REL_HIR_RELEASED } else { REL_RELEASED }, Relaxed);
             // baseline code embeds addresses of these ops: compile again if needed
             f.bl.store(0, Relaxed);
-            (f.code.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel), st == REL_ONCE_HIR)
+            f.blx.store(0, Relaxed);
+            (f.code.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel), hir)
         } else {
             (std::ptr::null_mut(), false)
         }
@@ -767,7 +1102,7 @@ unsafe fn enter_once(f: &'static IFunc, th: *mut ThreadHead, self_: Value, argc:
     if !dead.is_null() {
         drop(Box::from_raw(dead));
     }
-    if hir && hir_release_on() {
+    if hir {
         release_hir(f);
     }
     r
@@ -776,11 +1111,83 @@ unsafe fn enter_once(f: &'static IFunc, th: *mut ThreadHead, self_: Value, argc:
 const REL_ONCE_HIR: u8 = 3;
 const REL_HIR_RELEASED: u8 = 4;
 
-/// `JDRUBY_KEEP_HIR=1`: keep the HIR of run-once bodies (A/B switch).
+// ---- lazy defs (cg24) ------------------------------------------------------
+//
+// A file loaded with `JDRUBY_LAZY_DEF` is lowered with its `def` bodies as
+// stubs (`Program::lazy`: parameters and a `nil` body; `REL_STUB`). The first
+// call lowers the def's source slice into a program of its own
+// (`Module::lazy_hook`, `jdruby_lower::lower_def`), loads it as a module and
+// turns the stub `IFunc` into that program's method in place: its meta
+// becomes the real one and it runs, decodes and compiles as function
+// `entry` of the new module. Method entries, literal-block ops and compiled
+// code keep pointing at the stub, which stays the function's identity (the
+// new module's own `IFunc` for it is only reached by index from inside that
+// module: `Module::alias` maps compiled references to the stub).
+const REL_STUB: u8 = 6;
+
+#[cold]
+#[inline(never)]
+unsafe fn enter_stub(f: &'static IFunc, th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
+    if let Err(msg) = resolve_stub(f) {
+        LAZYDEF_STATS[2].fetch_add(1, Relaxed);
+        return rt::jd_rt_raise(th, rt::exc::exc_new(rt::vm::vm().c.runtime_error, &msg));
+    }
+    enter(f, th, self_, argc, argv, blk, data)
+}
+
+/// Lowers stub `f` and makes it the real function (see above).
+unsafe fn resolve_stub(f: &'static IFunc) -> Result<(), String> {
+    let _g = REL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if f.rel.load(Relaxed) != REL_STUB {
+        return Ok(());
+    }
+    let m = f.module();
+    let d = m.prog.lazy_def(f.fi).cloned().ok_or("jdruby: lazy def without a source range")?;
+    let name = &m.prog.funcs[f.fi as usize].name;
+    let hook = m.lazy_hook.get().ok_or_else(|| format!("jdruby: {name} ({}:{}) is lowered on its first call, but its file has no source (JDRUBY_LAZY_DEF=0 lowers everything at load)", m.prog.file, d.line))?;
+    let p = hook(&d).map_err(|e| format!("jdruby: {name} ({}:{}) is lowered on its first call and failed: {e} (JDRUBY_LAZY_DEF=0 lowers everything at load)", m.prog.file, d.line))?;
+    let e = p.entry.map(|e| e.0 as usize).ok_or("jdruby: lazy def without entry")?;
+    let sub = load_with(p, Some(f));
+    let _ = sub.refetch.set((m as *const Module as usize, d.clone()));
+    let real = &sub.funcs[e];
+    if lazy_check() {
+        let (a, b) = (&f.meta.params, &real.meta.params);
+        let names = |x: &FuncMeta| -> Vec<u64> {
+            let n = x.params.req + x.params.opt + x.params.post + (x.params.rest_slot >= 0) as u32 + x.params.kw_count + (x.params.kwrest_slot >= 0) as u32 + (x.params.block_slot >= 0) as u32;
+            if x.param_names.is_null() { vec![] } else { std::slice::from_raw_parts(x.param_names, n as usize).to_vec() }
+        };
+        let same = a.req == b.req && a.opt == b.opt && a.post == b.post && a.rest_slot == b.rest_slot && a.kw_count == b.kw_count && a.kw_required == b.kw_required
+            && a.kwrest_slot == b.kwrest_slot && a.block_slot == b.block_slot && a.flags == b.flags && f.meta.line == real.meta.line && names(&f.meta) == names(&real.meta)
+            && std::mem::discriminant(&f.meta.kind) == std::mem::discriminant(&real.meta.kind);
+        if !same {
+            eprintln!("jdruby: lazy def check: the stub of {name} ({}:{}) differs from the lowered method (parameters / line)", m.prog.file, d.line);
+            std::process::abort();
+        }
+    }
+    let fp = f as *const IFunc as *mut IFunc;
+    // SAFETY: Ruby code runs on one OS thread and holds REL_LOCK here; the
+    // stub never ran, was never decoded or compiled (REL_STUB), and the
+    // compiler thread only reads the addresses of its meta
+    std::ptr::write_volatile(std::ptr::addr_of_mut!((*fp).meta), std::ptr::read(&real.meta));
+    std::ptr::write_volatile(std::ptr::addr_of_mut!((*fp).module), sub as *const Module);
+    std::ptr::write_volatile(std::ptr::addr_of_mut!((*fp).fi), e as u32);
+    f.calls.store(real.calls.load(Relaxed), Relaxed);
+    LAZYDEF_STATS[1].fetch_add(1, Relaxed);
+    f.rel.store(REL_NEVER, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Replace the HIR of run-once bodies by a stub after they ran (cg17), in
+/// modules that can lower their source again (`set_relower`: a re-entered
+/// body gets its HIR back from there, cg19). Default on;
+/// `JDRUBY_RELEASE_HIR=0` keeps every body.
 fn hir_release_on() -> bool {
     static T: OnceLock<bool> = OnceLock::new();
-    *T.get_or_init(|| std::env::var_os("JDRUBY_KEEP_HIR").is_none())
+    *T.get_or_init(|| std::env::var("JDRUBY_RELEASE_HIR").as_deref() != Ok("0"))
 }
+
+/// Released run-once bodies that were entered again and lowered anew.
+pub static RELOWERED: AtomicUsize = AtomicUsize::new(0);
 
 /// Replaces the body of a run-once function that has run (`once_bodies`)
 /// with `r0 = nil; return r0` (cg17; Rails smoke: 24.6 MB of 64 MB HIR).
@@ -794,14 +1201,316 @@ unsafe fn release_hir(f: &IFunc) {
     use jdruby_ir::Block;
     let m = f.module();
     let _g = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let fp = &m.prog.funcs[f.fi as usize] as *const jdruby_ir::Function as *mut jdruby_ir::Function;
     let r0: jdruby_ir::Reg = 0;
     let stub = vec![Block { insts: vec![Inst::Nil(r0)], term: Term::Return(r0), handler: None }];
-    let old = std::mem::replace(&mut (*fp).blocks, stub);
-    if (*fp).nregs == 0 {
-        (*fp).nregs = 1;
+    // SAFETY: readers of this body (compiler thread) hold `hir_lock`; Ruby
+    // threads decode it only on entry, which `rel == REL_HIR_RELEASED` refuses
+    drop(m.prog.replace_body(f.fi as usize, stub, 1));
+}
+
+// ---- HIR drop after decoding (cg26) ---------------------------------------
+//
+// Once a function of a lazy-def module has its interpreter ops, nothing but
+// a compile job reads its blocks again (decode reads only its own function;
+// the baseline tier translates ops; metas, parameters and env slots stay).
+// So the blocks are dropped right after decoding, and `submit` gets them back
+// by lowering the def again through the defining module's lazy hook (a
+// `.defs` cache read when warm) before the optimisers see the module.
+// `JDRUBY_HIR_DROP=0` keeps every body.
+fn hir_drop_on() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_HIR_DROP").as_deref() != Ok("0") && !lazy_check())
+}
+
+/// Bodies dropped / modules whose bodies were lowered again / refetch failures.
+pub static HIR_DROP_STATS: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+
+fn drop_hir(f: &IFunc) {
+    let m = f.module();
+    if !hir_drop_on() || m.alias.is_none() || m.refetch.get().is_none() || m.is_deopt() || f.rel.load(Relaxed) != REL_NEVER {
+        return;
     }
-    drop(old);
+    let _g = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if m.jitted.load(std::sync::atomic::Ordering::SeqCst) || m.prog.funcs[f.fi as usize].blocks.is_empty() {
+        return;
+    }
+    m.hir_dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+    let nregs = m.prog.funcs[f.fi as usize].nregs;
+    // SAFETY: under hir_lock (the compiler thread reads bodies under it and
+    // never one of a module that is not `jitted`); this function's ops exist,
+    // so no Ruby thread decodes it again
+    drop(unsafe { m.prog.replace_body(f.fi as usize, vec![], nregs) });
+    HIR_DROP_STATS[0].fetch_add(1, Relaxed);
+}
+
+/// Puts back the bodies `drop_hir` dropped in `m` (false: they cannot be
+/// lowered again; the module is not compiled). `m.jitted` is set: nothing
+/// is dropped from here on.
+fn restore_dropped(m: &'static Module) -> bool {
+    if !m.hir_dropped.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
+    let _r = REL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !m.hir_dropped.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
+    let p = m.refetch.get().and_then(|(pm, d)| {
+        // SAFETY: modules are leaked, never freed
+        let pm = unsafe { &*(*pm as *const Module) };
+        pm.lazy_hook.get().and_then(|h| h(d).ok())
+    });
+    let Some(mut p) = p.filter(|p| p.funcs.len() == m.prog.funcs.len() && p.strings.len() == m.prog.strings.len() && p.symbols.len() == m.prog.symbols.len()) else {
+        HIR_DROP_STATS[2].fetch_add(1, Relaxed);
+        return false;
+    };
+    shrink_prog(&mut p);
+    let _h = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
+    for fi in 0..p.funcs.len() {
+        if m.prog.funcs[fi].blocks.is_empty() && !p.funcs[fi].blocks.is_empty() {
+            let body = std::mem::take(&mut p.funcs[fi].blocks);
+            // SAFETY: under hir_lock; the module is jitted, so no compile of
+            // it ran before and none reads it until this returns
+            drop(unsafe { m.prog.replace_body(fi, body, p.funcs[fi].nregs) });
+        }
+    }
+    m.hir_dropped.store(false, std::sync::atomic::Ordering::SeqCst);
+    HIR_DROP_STATS[1].fetch_add(1, Relaxed);
+    true
+}
+
+/// Gives the lazy-def stubs of `m` whose body `load_with` dropped their
+/// `r = nil; return r` body back (before the optimisers read the module).
+fn restore_stubs(m: &'static Module) {
+    if m.prog.lazy.is_empty() {
+        return;
+    }
+    use jdruby_ir::Block;
+    let _h = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
+    for fi in 0..m.prog.funcs.len() {
+        if m.prog.is_lazy_stub(fi as u32) && m.prog.funcs[fi].blocks.is_empty() {
+            let r = m.prog.funcs[fi].nregs;
+            let stub = vec![Block { insts: vec![Inst::Nil(r)], term: Term::Return(r), handler: None }];
+            // SAFETY: under hir_lock; a stub is never decoded (REL_STUB:
+            // it is resolved first) and the module is not compiled yet
+            drop(unsafe { m.prog.replace_body(fi, stub, r + 1) });
+        }
+    }
+}
+
+// ---- lazy lowering (cg22) -------------------------------------------------
+//
+// A loaded file is lowered completely (syntax errors and warnings are
+// reported exactly as before), then the HIR of every method body, and of
+// blocks / lambdas nested in a method, that has not run yet is dropped
+// (`release_lazy`): only its meta stays (name, line, parameters, env slot
+// names: `Method#parameters`, `source_location`, arity, binding locals).
+// The first entry lowers the file again through the module's relower (the
+// same source, checked by hash; embedded files come from the VFS) and puts
+// that function's body back (`restore_lazy`); the relowered program is kept
+// in a small LRU (`JDRUBY_LAZY_CACHE`, 8 files) so that a burst of first calls into one file lowers
+// it once. A compile job (LLVM, OSR) needs every body of its module (the
+// whole-module optimiser inlines across functions and is built once):
+// `restore_all_lazy` before submitting. Opt-in for now: `JDRUBY_LAZY_LOWER=1`
+// (2 = whole-file restores); see the cg22 report for why it is not default.
+const REL_LAZY: u8 = 5;
+
+fn lazy_lower_on() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| matches!(std::env::var("JDRUBY_LAZY_LOWER").as_deref(), Ok("1") | Ok("2")))
+}
+
+/// (module address, relowered program whose bodies are taken one by one).
+static LAZY_CACHE: std::sync::Mutex<Vec<(usize, Program)>> = std::sync::Mutex::new(Vec::new());
+/// Bodies dropped at load / put back on first call / file relowers for that.
+pub static LAZY_STATS: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Drops the HIR of the not yet run method bodies of `m` (see above). Only
+/// for modules with a relower (`set_relower`), never in a deopt module.
+///
+/// The drop is deferred by `JDRUBY_LAZY_WINDOW` (default 256) later loads:
+/// methods a file calls while it (and the files right after it) load keep
+/// their HIR, so boot does not lower them twice; what has not run by then
+/// is dropped. Ruby code runs on one OS thread (sched.rs green threads), and
+/// this runs on it: no function of `m` is being decoded meanwhile.
+pub fn release_lazy(m: &'static Module) {
+    if !lazy_lower_on() || m.relower.get().is_none() || m.is_deopt() || rt::entry::COVERAGE_ON.load(Relaxed) {
+        return;
+    }
+    static WINDOW: OnceLock<usize> = OnceLock::new();
+    static QUEUE: std::sync::Mutex<std::collections::VecDeque<usize>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+    let w = *WINDOW.get_or_init(|| std::env::var("JDRUBY_LAZY_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(256));
+    let old = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(m as *const Module as usize);
+        if q.len() > w { q.pop_front() } else { None }
+    };
+    if let Some(o) = old {
+        // SAFETY: modules are leaked, never freed
+        release_lazy_now(unsafe { &*(o as *const Module) });
+    }
+}
+
+fn release_lazy_now(m: &'static Module) {
+    if m.jitted.load(Relaxed) {
+        return;
+    }
+    let p = &m.prog;
+    let n = p.funcs.len();
+    // in a method: the function is a method or nested (transitively) in one
+    let mut in_method = vec![false; n];
+    for fi in 0..n {
+        let mut cur = Some(jdruby_ir::FuncId(fi as u32));
+        while let Some(c) = cur {
+            let pf = &p.funcs[c.0 as usize];
+            if pf.kind == FuncKind::Method {
+                in_method[fi] = true;
+                break;
+            }
+            if !matches!(pf.kind, FuncKind::Block | FuncKind::Lambda) {
+                break;
+            }
+            cur = pf.parent;
+        }
+    }
+    let _h = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut k = 0;
+    for f in m.funcs.iter() {
+        let fi = f.fi as usize;
+        if !in_method[fi] || f.rel.load(Relaxed) != REL_NEVER || !f.code.load(std::sync::atomic::Ordering::Acquire).is_null() || p.funcs[fi].blocks.is_empty() {
+            continue;
+        }
+        f.rel.store(REL_LAZY, Relaxed);
+        // SAFETY: under hir_lock; nothing decoded this function yet
+        drop(unsafe { p.replace_body(fi, vec![], 0) });
+        k += 1;
+    }
+    LAZY_STATS[0].fetch_add(k, Relaxed);
+}
+
+/// Puts the body of lazy function `f` back (false: the source changed or
+/// is gone). Caller holds `REL_LOCK`.
+fn restore_lazy(f: &IFunc) -> bool {
+    let m = f.module();
+    let fi = f.fi as usize;
+    let key = m as *const Module as usize;
+    let mut c = LAZY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if f.rel.load(Relaxed) != REL_LAZY {
+        return true;
+    }
+    let i = match c.iter().position(|(k, p)| *k == key && !p.funcs[fi].blocks.is_empty()) {
+        Some(i) => i,
+        None => {
+            // only the method bodies on the way to `fi` (cg22 partial relower;
+            // whole-file mode and modules without spans lower everything)
+            let part: Option<Partial> = (lazy_partial() && !lazy_whole_file() && !m.prog.def_spans.is_empty()).then(|| {
+                let mut want = vec![];
+                let mut cur = Some(jdruby_ir::FuncId(f.fi));
+                while let Some(x) = cur {
+                    want.push(x.0);
+                    cur = m.prog.funcs[x.0 as usize].parent;
+                }
+                std::sync::Arc::new((m.prog.symbols.clone(), m.prog.def_spans.clone(), want))
+            });
+            let Some(mut p) = m
+                .relower
+                .get()
+                .and_then(|r| r(part.clone()))
+                .filter(|p| p.funcs.len() == m.prog.funcs.len() && p.strings.len() == m.prog.strings.len() && p.symbols.len() == m.prog.symbols.len())
+            else {
+                return false;
+            };
+            if part.is_some() && lazy_check() {
+                // JDRUBY_LAZY_CHECK=1: the partial body equals the full one
+                let full = m.relower.get().and_then(|r| r(None));
+                let ok = full.as_ref().is_some_and(|q| format!("{:?}", q.funcs[fi].blocks) == format!("{:?}", p.funcs[fi].blocks));
+                if !ok {
+                    eprintln!("jdruby: lazy lowering: partial relower of {} ({}:{}) differs from the full one", m.prog.funcs[fi].name, m.prog.file, f.meta.line);
+                    std::process::abort();
+                }
+            }
+            shrink_prog(&mut p);
+            LAZY_STATS[2].fetch_add(1, Relaxed);
+            c.retain(|(k, _)| *k != key);
+            if c.len() >= lazy_cache_cap() {
+                c.remove(0);
+            }
+            c.push((key, p));
+            c.len() - 1
+        }
+    };
+    // most recently used last
+    let e = c.remove(i);
+    c.push(e);
+    let p = &mut c.last_mut().unwrap().1;
+    // whole-file mode: every lazy body of the module comes back at once
+    let all = lazy_whole_file();
+    let mut left = false;
+    let _h = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
+    for g in m.funcs.iter() {
+        if g.rel.load(Relaxed) != REL_LAZY {
+            continue;
+        }
+        let gi = g.fi as usize;
+        if gi != fi && (!all || p.funcs[gi].blocks.is_empty()) {
+            left = true;
+            continue;
+        }
+        let body = std::mem::take(&mut p.funcs[gi].blocks);
+        let nregs = p.funcs[gi].nregs;
+        // SAFETY: under hir_lock; the function is not decoded (lazy)
+        drop(unsafe { m.prog.replace_body(gi, body, nregs) });
+        g.rel.store(REL_NEVER, Relaxed);
+        LAZY_STATS[1].fetch_add(1, Relaxed);
+    }
+    // the last lazy body of the module: the cached program is dead
+    if !left {
+        c.pop();
+    }
+    true
+}
+
+/// Relowered programs kept for the next first calls (`JDRUBY_LAZY_CACHE`,
+/// default 8 files).
+fn lazy_cache_cap() -> usize {
+    static T: OnceLock<usize> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_LAZY_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1))
+}
+
+/// `JDRUBY_LAZY_PARTIAL=1`: relower only the needed method (skipping the
+/// other `def` bodies). Off by default: measured slower on Rails boot (1288
+/// partial vs 475 whole-file relowers, boot 1.38 vs 1.19 s, window 64): the
+/// per-relower fixed cost (read, hash, parse, scope analysis, class bodies)
+/// dominates, and a whole-file relower also serves the file's next calls.
+fn lazy_partial() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_LAZY_PARTIAL").as_deref() == Ok("1"))
+}
+
+fn lazy_check() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_LAZY_CHECK").as_deref() == Ok("1"))
+}
+
+/// `JDRUBY_LAZY_LOWER=2`: the first call into a file restores all of it.
+fn lazy_whole_file() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_LAZY_LOWER").as_deref() == Ok("2"))
+}
+
+/// Every lazy body of `m` back (before a compile job reads the module).
+fn restore_all_lazy(m: &'static Module) -> bool {
+    if !m.funcs.iter().any(|x| x.rel.load(Relaxed) == REL_LAZY) {
+        return true;
+    }
+    let _g = REL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for f in m.funcs.iter() {
+        if f.rel.load(Relaxed) == REL_LAZY && !restore_lazy(f) {
+            // source gone: the body stays empty; entering it raises. The
+            // optimisers must not see an empty body as code, so no compile.
+            return false;
+        }
+    }
+    true
 }
 
 /// Functions that run at most once per load of their program: the entry
@@ -879,7 +1588,7 @@ fn on_cycle(f: &jdruby_ir::Function, s: usize) -> bool {
 #[inline(always)]
 unsafe fn run_code(f: &'static IFunc, th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
     let code = f.code();
-    let n = code.nslots;
+    let n = code.nslots + code.senv;
     if n <= 16 {
         run_n::<16>(f, code, th, self_, argc, argv, blk, data)
     } else if n <= 64 {
@@ -921,6 +1630,8 @@ unsafe fn run_n<const N: usize>(
     }
     let regs = a.as_mut_ptr() as *mut Value;
     let r = exec(f, code, regs, th, self_, argc, argv, blk, data);
+    // (yj5: clearing the registers here on exit cost +22% on tier-0
+    // method_call.rb, quiet lane 3 rounds: not done)
     // keep the register array alive (and on the stack) until here
     std::hint::black_box(&a);
     r
@@ -994,8 +1705,16 @@ static TRAMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// go back to the interpreter; when tracing ends they get their code again.
 /// (Frames already running compiled code finish there.)
 pub fn trace_changed(on: bool) {
+    // only events the interpreter fires itself need interpreted code (cg25)
+    let on = on && tracing_code();
     if TRAMPED.swap(on, Relaxed) == on {
         return;
+    }
+    if on {
+        // cg25: compiled units that inlined or call their callees directly
+        // would not reach the trampoline: invalidate them (they deopt into
+        // the interpreter at their next guard)
+        rt::assume::all_changed();
     }
     let fs: Vec<usize> = PROMOTED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
     for p in fs {
@@ -1032,7 +1751,16 @@ fn compile_job(j: &Job) -> Result<Finish, String> {
     let h = HOOKS.get().ok_or("no JIT hooks")?;
     let f = unsafe { &*j.f };
     let m = f.module();
-    let addrs: Vec<(usize, u64)> = m.funcs.iter().enumerate().map(|(k, x)| (k, &x.meta as *const FuncMeta as u64)).collect();
+    let addrs: Vec<(usize, u64)> = m
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(k, x)| match m.alias {
+            // a lazy def's method is known by its stub (cg24)
+            Some((e, a)) if e as usize == k => (k, a as u64),
+            _ => (k, &x.meta as *const FuncMeta as u64),
+        })
+        .collect();
     // the optimisers read every body of m.prog: no run-once body is
     // released meanwhile (`release_hir`)
     let _hir = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1042,7 +1770,7 @@ fn compile_job(j: &Job) -> Result<Finish, String> {
         let prog = (h.optimize_osr)(&m.prog, f.fi as usize);
         return (h.compile)(&prog, f.fi as usize, j.osr.map(|b| (b as usize, m.prog.funcs[f.fi as usize].nregs)), &addrs, &[]);
     }
-    let prog = m.opt.get_or_init(|| (h.optimize)(&m.prog));
+    let prog: &Program = m.opt.get_or_init(|| Box::new((h.optimize)(&m.prog)));
     (h.compile)(prog, f.fi as usize, None, &addrs, &j.ban)
 }
 
@@ -1060,6 +1788,16 @@ pub fn set_idle_hook(h: fn()) {
 }
 
 fn submit(job: Job) {
+    // the optimisers read every body of the module (lazy lowering, cg22)
+    let jm = unsafe { &*job.f }.module();
+    jm.jitted.store(true, std::sync::atomic::Ordering::SeqCst);
+    if !restore_dropped(jm) {
+        return;
+    }
+    restore_stubs(jm);
+    if !restore_all_lazy(jm) {
+        return;
+    }
     if jit_sync() {
         let r = compile_job(&job);
         DONE.lock().unwrap().push(Done { job, r });
@@ -1129,6 +1867,36 @@ fn submit(job: Job) {
     }
 }
 
+/// `JDRUBY_LAZY_INSTALL=0`: a tier-2 install rewrites the function's method
+/// entries by walking the heap (old). Default: entries still on the
+/// trampoline get the code when a call cache refills (yj3: the walk cost
+/// ~0.25 ms per Rails request while compiles were still landing).
+fn lazy_install() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| {
+        let on = std::env::var("JDRUBY_LAZY_INSTALL").map_or(true, |v| v != "0");
+        if on {
+            rt::set_code_hook(lazy_code_hook);
+        }
+        on
+    })
+}
+/// Code for a `Compiled` method entry when a call cache refills: the
+/// promoted code of its interpreted function if the entry is still on the
+/// trampoline (0 = leave the entry alone).
+fn lazy_code_hook(me: Value) -> usize {
+    let m = rt::rme(me);
+    if m.func as usize != tramp as usize || TRAMPED.load(Relaxed) {
+        return 0;
+    }
+    let f = m.meta as *const IFunc;
+    // FuncMeta is the first field of IFunc (resolve() reads it the same way)
+    if f.is_null() || unsafe { (*f).magic } != MAGIC {
+        return 0;
+    }
+    unsafe { (*f).compiled.load(Relaxed) }
+}
+
 /// Installs finished compilations (runs their module init here).
 #[inline]
 fn poll_jit() {
@@ -1166,11 +1934,17 @@ fn drain() {
                     // method entries of f call the compiled code directly
                     // from now on (call caches refill: the serial is bumped)
                     if is_method {
-                        rt::me_replace_code(&f.meta, tramp as JdFn, unsafe { std::mem::transmute::<usize, JdFn>(fa) });
+                        if lazy_install() {
+                            // entries get the code when a call cache refills
+                            // (lazy_code_hook); no heap walk
+                            rt::code_bump();
+                        } else {
+                            rt::me_replace_code(&f.meta, tramp as JdFn, unsafe { std::mem::transmute::<usize, JdFn>(fa) });
+                        }
                     }
                 }
                 if let Some(bb) = d.job.osr {
-                    let tab = unsafe { &mut *f.osr.get() };
+                    let tab = unsafe { f.osr_tab() };
                     if let Some(e) = tab.iter_mut().find(|e| e.0 == bb) {
                         e.1 = oa;
                     }
@@ -1189,7 +1963,7 @@ fn drain() {
             }
             Err(e) => {
                 if let Some(bb) = d.job.osr {
-                    let tab = unsafe { &mut *f.osr.get() };
+                    let tab = unsafe { f.osr_tab() };
                     if let Some(e) = tab.iter_mut().find(|e| e.0 == bb) {
                         e.1 = 0;
                     }
@@ -1202,11 +1976,25 @@ fn drain() {
     }
 }
 
+/// yj2: promote() refusals by reason (tier/hooks, tracing, deopt module, tried).
+static PROMO_REJ: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 /// Requests compilation of `f` (once). True when compiled code is installed
 /// already (synchronous mode).
 fn promote(f: &'static IFunc) -> bool {
     // no promotion while tracing (TracePoint): compiled code fires no events
-    if cur_tier() != 1 || HOOKS.get().is_none() || f.module().is_deopt() || rt::TRACE_MASK.load(Relaxed) != 0 || f.tried.swap(1, Relaxed) != 0 {
+    let rej = if cur_tier() != 1 || HOOKS.get().is_none() {
+        0
+    } else if tracing_code() {
+        1
+    } else if f.module().is_deopt() {
+        2
+    } else if f.tried.swap(1, Relaxed) != 0 {
+        3
+    } else {
+        4
+    };
+    if rej < 4 {
+        PROMO_REJ[rej].fetch_add(1, Relaxed);
         return false;
     }
     submit(Job { f, osr: None, nospec: false, ban: vec![], t0: std::time::Instant::now() });
@@ -1391,12 +2179,13 @@ impl Cx {
     }
     #[inline]
     unsafe fn env_at(&self, hops: u32) -> Value {
+        // yj7: every env pointer may be a materialised frame Env (env_live)
         if hops == NOH {
-            return self.myenv;
+            return rt::env_live(self.myenv);
         }
-        let mut e = self.outer;
+        let mut e = rt::env_live(self.outer);
         for _ in 0..hops {
-            e = *((e.0 as *const u8).add(ENV_PARENT_OFFSET) as *const Value);
+            e = rt::env_live(*((e.0 as *const u8).add(ENV_PARENT_OFFSET) as *const Value));
         }
         e
     }
@@ -1437,13 +2226,36 @@ impl Cx {
 
 #[inline]
 unsafe fn send(cx: &Cx, s: &SendOp) -> Value {
-    let th = cx.th;
     let recv = cx.g(s.recv);
-    let blk = match s.blk {
+    // yj4: a block literal lives in this native frame (stack proc) when
+    // JDRUBY_STACK_PROC=1; the callee boundary escapes it if needed
+    let mut slot = std::mem::MaybeUninit::<rt::RProc>::uninit();
+    let mut stack = false;
+    let mut blk = match s.blk {
         Blk::None => NIL,
         Blk::Pass(r) => cx.g(r),
-        Blk::Lit(f) => cx.make_proc(f, false),
+        Blk::Lit(f) => {
+            if rt::stack_proc_on() {
+                stack = true;
+                rt::stack_proc_make(slot.as_mut_ptr(), cx.fr, code_of(&*f), f as *const FuncMeta, cx.child_env())
+            } else {
+                cx.make_proc(f, false)
+            }
+        }
     };
+    if stack {
+        let r = send_with(cx, s, recv, &mut blk);
+        rt::stack_proc_exit(blk);
+        std::hint::black_box(&slot);
+        return r;
+    }
+    send_with(cx, s, recv, &mut blk)
+}
+
+#[inline(always)]
+unsafe fn send_with(cx: &Cx, s: &SendOp, recv: Value, blk: &mut Value) -> Value {
+    let th = cx.th;
+    let blk = *blk;
     let cc = s.cc.get();
     cx.with_argv(&s.args, |av| {
         if s.flags & (CALL_SPLAT | CALL_KWARGS | CALL_BLOCK_PASS) == 0 && recv.is_heap() {
@@ -1456,6 +2268,8 @@ unsafe fn send(cx: &Cx, s: &SendOp) -> Value {
                 if sp >= lim {
                     *((th as *mut u8).add(THREAD_KW_OFFSET)) = 0;
                     let func: JdFn = std::mem::transmute(w[3] as usize);
+                    let blk = if rt::is_stack_proc(blk) && !rt::blk_ok(Value(w[2])) { rt::block_escape(blk) } else { blk };
+                    let recv = rt::recv_escape(recv, Value(w[2]));
                     return func(th, recv, s.args.len(), av, blk, Value(w[2]));
                 }
             }
@@ -1543,8 +2357,15 @@ unsafe fn exec(
         }
     };
     cx.scratch = cx.nregs + pr.slot_count() as usize;
+    // yj7: frame Env after the slots (run_code sized the array for it)
+    let senv = bound && code.senv != 0 && rt::stack_env_on();
     if bound && !pf.env_slots.is_empty() {
-        cx.myenv = rt::jd_rt_env_new(th, outer, pf.env_slots.len() as _);
+        cx.myenv = if senv {
+            rt::stack_env_make(regs.add(code.nslots), outer, pf.env_slots.len())
+        } else {
+            rt::stack_env_heap_note(code.senv_why as usize);
+            rt::jd_rt_env_new(th, outer, pf.env_slots.len() as _)
+        };
         (*fr).env = cx.myenv;
         if pf.kind == FuncKind::Eval {
             m.eval_env.set(cx.myenv);
@@ -1569,6 +2390,9 @@ unsafe fn exec(
     } else {
         r
     };
+    if senv {
+        rt::stack_env_exit(Value::from_ptr(regs.add(code.nslots) as *mut Header));
+    }
     if cx.osr_done {
         std::hint::black_box(&frame);
         return r;
@@ -1637,6 +2461,11 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                 let v = rt::jd_rt_str_new(th, *p, *n as _, *fl);
                 cx.s(*d, v)
             }
+            Op::FStr(d, n, fl, p, c) => cx.s(*d, fstr_op(th, *n, *fl, *p, c)),
+            Op::ReLit(d, s, o, c) => {
+                let v = chk!(relit_op(th, cx.g(*s), *o, c));
+                cx.s(*d, v)
+            }
             Op::EnvGet(d, hops, slot) => {
                 let e = cx.env_at(*hops);
                 cx.s(*d, *((e.0 as *const u8).add(ENV_SLOTS_OFFSET + 8 * *slot as usize) as *const Value))
@@ -1683,6 +2512,19 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                 }
                 chk!(rt::jd_rt_ivar_set(th, s, *name, v, sc.get()));
             }
+            Op::ConstTop(d, name, sc) => {
+                let w = &(*sc.get()).words;
+                if w[0] == const_serial() {
+                    cx.s(*d, Value(w[1]));
+                } else {
+                    let v = chk!(ic_const::top_miss(th, *name, sc.get()));
+                    cx.s(*d, v)
+                }
+            }
+            Op::ConstScoped(d, b, name, c) => {
+                let v = chk!(ic_const::scoped_get(th, cx.g(*b), *name, c.get()));
+                cx.s(*d, v)
+            }
             Op::ConstLex(d, name, sc) => {
                 let w = &(*sc.get()).words;
                 if w[0] == const_serial() && w[1] != 0 {
@@ -1722,6 +2564,7 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                 }
             }
             Op::IsNil(d, s) => cx.s(*d, Value::from_bool(cx.g(*s).0 == NIL_BITS)),
+            Op::IsType(d, s, t) => cx.s(*d, Value::from_bool(is_type(cx.g(*s), *t))),
             Op::Line(n) => {
                 (*cx.fr).line = *n;
                 if rt::trace_on(rt::trace_ev::LINE) {
@@ -1772,7 +2615,7 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                         }
                     }
                     // baseline tier: continue this activation in its code
-                    if f.loops.load(Relaxed) == baseline::loop_threshold() && !cx.osr_done {
+                    if (f.loops.load(Relaxed) == baseline::loop_threshold() || baseline::reenter(cx)) && !cx.osr_done {
                         if let Some(b) = baseline::enter_loop(f) {
                             return b(cx, t as u64);
                         }
@@ -1788,7 +2631,7 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                             return v;
                         }
                     }
-                    if f.loops.load(Relaxed) == baseline::loop_threshold() && !cx.osr_done {
+                    if (f.loops.load(Relaxed) == baseline::loop_threshold() || baseline::reenter(cx)) && !cx.osr_done {
                         if let Some(b) = baseline::enter_loop(f) {
                             return b(cx, t as u64);
                         }
@@ -1830,18 +2673,18 @@ fn back_edge(f: &'static IFunc) -> bool {
 unsafe fn osr(f: &'static IFunc, code: &Code, cx: &mut Cx, pc: usize) -> Option<Value> {
     poll_jit();
     // tracing (TracePoint): stay in the interpreter, which fires the events
-    if f.module().is_deopt() || rt::TRACE_MASK.load(Relaxed) != 0 {
+    if f.module().is_deopt() || tracing_code() {
         return None;
     }
     let bb = code.starts.binary_search(&(pc as u32)).ok()?;
-    let tab = &mut *f.osr.get();
+    let tab = f.osr_tab();
     let addr = match tab.iter().find(|x| x.0 == bb as u32) {
         Some(x) => x.1,
         None => {
             HOOKS.get()?;
             tab.push((bb as u32, OSR_PENDING));
             submit(Job { f, osr: Some(bb as u32), nospec: false, ban: vec![], t0: std::time::Instant::now() });
-            let tab = &*f.osr.get();
+            let tab = &*f.osr_tab();
             tab.iter().find(|x| x.0 == bb as u32).map(|x| x.1).unwrap_or(0)
         }
     };
@@ -1851,6 +2694,12 @@ unsafe fn osr(f: &'static IFunc, code: &Code, cx: &mut Cx, pc: usize) -> Option<
     type OsrFn = unsafe extern "C" fn(*mut ThreadHead, Value, *mut Value, Value, Value, *mut Frame) -> Value;
     let of: OsrFn = std::mem::transmute(addr);
     let fr = cx.fr;
+    // yj7: compiled code keeps no frame Env (it reads (*fr).env without a forward check)
+    if (*fr).env == cx.myenv && rt::is_stack_env(cx.myenv) {
+        let e = rt::env_escape(cx.myenv);
+        cx.myenv = e;
+        (*fr).env = e;
+    }
     let r = of(cx.th, cx.self_, cx.regs, (*fr).blk, (*fr).data, fr);
     cx.osr_done = true;
     Some(r)
@@ -1896,7 +2745,7 @@ fn deopt_module(m: &'static Module, root: usize) -> &'static Module {
         d
     };
     if root == 0 {
-        return m.dopt.get_or_init(|| mk(m.opt.get().expect("deopt without an optimised program").clone()));
+        return m.dopt.get_or_init(|| mk(Program::clone(m.opt.get().expect("deopt without an optimised program"))));
     }
     let tab = unsafe { &mut *m.dosr.get() };
     if let Some(x) = tab.iter().find(|x| x.0 as usize == root - 1) {
@@ -2203,8 +3052,15 @@ unsafe fn gen(cx: &Cx, i: &Inst) -> Value {
             };
             // keep the block reachable from the native stack
             let bk = [b];
-            let args: Vec<Reg> = if *zsuper && args.is_empty() { zsuper_args(cx, &mut fl) } else { args.clone() };
-            let v = cx.with_argv(&args, |av| rt::jd_rt_super(th, fr, args.len() as _, av, bk[0], fl));
+            // yj2: no clone of the explicit-argument list per super
+            let zs: Vec<Reg>;
+            let args: &[Reg] = if *zsuper && args.is_empty() {
+                zs = zsuper_args(cx, &mut fl);
+                &zs
+            } else {
+                args
+            };
+            let v = cx.with_argv(args,|av| rt::jd_rt_super(th, fr, args.len() as _, av, bk[0], fl));
             std::hint::black_box(&bk);
             set!(*dst, v)
         }
@@ -2224,7 +3080,7 @@ unsafe fn gen(cx: &Cx, i: &Inst) -> Value {
         Inst::Range { dst, lo, hi, exclusive } => set!(*dst, rt::jd_rt_range_new(th, cx.g(*lo), cx.g(*hi), *exclusive as _)),
         Inst::StrConcat { dst, parts } => set!(*dst, cx.with_argv(parts, |av| rt::jd_rt_str_concat(th, parts.len() as _, av))),
         Inst::StrToSym { dst, src } => set!(*dst, rt::jd_rt_str_to_sym(th, cx.g(*src))),
-        Inst::Regexp { dst, src, opts } => set!(*dst, rt::jd_rt_regexp_new(th, cx.g(*src), *opts as _)),
+        Inst::Regexp { dst, src, opts, site } => set!(*dst, rt::assume::jd_rt_regexp_lit(th, cx.g(*src), ((*site as u64) << 32) | *opts as u64)),
         Inst::DefMethod { dst, name, func } => {
             let f = &cx.m.lits().funcs[func.0 as usize];
             set!(*dst, rt::jd_rt_def_method(th, fr, cx.sym(*name), code_of(f), &f.meta))
@@ -2379,6 +3235,12 @@ pub fn decoded_count(m: &Module) -> usize {
 /// its strings.
 fn shrink_prog(p: &mut Program) {
     p.funcs.shrink_to_fit();
+    // cg26: the per-file side tables grow by push too
+    p.lazy.shrink_to_fit();
+    p.annots.shrink_to_fit();
+    p.def_spans.shrink_to_fit();
+    p.def_starts.shrink_to_fit();
+    p.file.shrink_to_fit();
     p.symbols.shrink_to_fit();
     p.strings.shrink_to_fit();
     for s in p.strings.iter_mut() {
@@ -2450,7 +3312,8 @@ fn code_bytes(c: &Code) -> usize {
         n += match o {
             Op::Send(s) => size_of::<SendOp>() + 4 * s.args.len(),
             Op::Yield(_, a, _) | Op::Arr(_, a) => 4 * a.len(),
-            Op::IvarGet(..) | Op::IvarSet(..) | Op::ConstLex(..) => size_of::<SlotCache>(),
+            Op::IvarGet(..) | Op::IvarSet(..) | Op::ConstLex(..) | Op::ConstTop(..) => size_of::<SlotCache>(),
+            Op::ConstScoped(..) => size_of::<ic_const::ScopedIc>(),
             Op::Gen(_) => size_of::<Inst>(),
             _ => 0,
         };
@@ -2458,11 +3321,70 @@ fn code_bytes(c: &Code) -> usize {
     n
 }
 
+/// yj2 `JDRUBY_TIERSTATS=n` (with JDRUBY_MEM_STATS): the n functions with the
+/// most counted calls, their tier state.
+fn tier_report(n: usize) -> String {
+    let mods = MODS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut v: Vec<(u32, u32, String)> = vec![];
+    let (mut tot, mut nbl, mut ncomp, mut ntried) = (0u64, 0usize, 0usize, 0usize);
+    for &mp in &mods {
+        let m = unsafe { &*(mp as *const Module) };
+        if m.is_deopt() {
+            continue;
+        }
+        for f in m.funcs.iter() {
+            let c = f.calls.load(Relaxed);
+            tot += c as u64;
+            let bl = f.bl.load(Relaxed);
+            nbl += (bl > 1) as usize;
+            ncomp += (f.compiled.load(Relaxed) != 0) as usize;
+            ntried += (f.tried.load(Relaxed) != 0) as usize;
+            if c > 1000 {
+                let pf = &m.prog.funcs[f.fi as usize];
+                let st = format!(
+                    "{}{}{} {:?} {}:{} {}",
+                    if f.compiled.load(Relaxed) != 0 { "C" } else { "-" },
+                    if f.tried.load(Relaxed) != 0 { "T" } else { "-" },
+                    match bl { 0 => "-", 1 => "x", _ => "B" },
+                    pf.kind,
+                    m.prog.file.rsplit('/').next().unwrap_or(""),
+                    pf.line,
+                    pf.name
+                );
+                v.push((c, f.loops.load(Relaxed), st));
+            }
+        }
+    }
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut s = format!(
+        "tierstats: calls {tot} baseline {nbl} compiled {ncomp} tried {ntried} threshold {} trace_mask {:#x} promote_rejects tier {} trace {} deopt {} tried {}\n",
+        call_threshold(),
+        rt::TRACE_MASK.load(Relaxed),
+        PROMO_REJ[0].load(Relaxed),
+        PROMO_REJ[1].load(Relaxed),
+        PROMO_REJ[2].load(Relaxed),
+        PROMO_REJ[3].load(Relaxed)
+    );
+    for (c, l, st) in v.iter().take(n) {
+        s += &format!("tierstats {c:>9} loops {l:>8} {st}\n");
+    }
+    s
+}
+
 /// `JDRUBY_MEM_STATS`: what the interpreter keeps, one line.
 pub fn mem_report() -> String {
+    if let Some(n) = std::env::var("JDRUBY_TIERSTATS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        eprintln!("{}", tier_report(n));
+    }
     let mods = MODS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (mut ninst, mut nline, mut hir_body, mut ops_body) = (0usize, 0usize, 0usize, 0usize);
     let (mut nf, mut nd, mut hir, mut ops, mut opt, mut meta, mut deopt) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut never, mut never_n) = (0usize, 0usize);
+    // never-called HIR of methods / blocks+lambdas / other
+    let mut never_kind = [0usize; 3];
+    // JDRUBY_MEM_TOP=n: the n files with the most never-called method HIR
+    let top_n: usize = std::env::var("JDRUBY_MEM_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut top: Vec<(usize, String, usize, usize)> = vec![];
     for &mp in &mods {
         let m = unsafe { &*(mp as *const Module) };
         if m.is_deopt() {
@@ -2470,7 +3392,23 @@ pub fn mem_report() -> String {
         }
         nf += m.funcs.len();
         hir += prog_bytes(&m.prog);
+        let before = never_kind[0];
         for (fi, f) in m.prog.funcs.iter().enumerate() {
+            let i = match m.alias {
+                // a lazy def's method runs as its stub (cg24)
+                Some((e, a)) if e as usize == fi => unsafe { &*(a as *const IFunc) },
+                _ => &m.funcs[fi],
+            };
+            if i.calls.load(Relaxed) == 0 && i.code.load(Relaxed).is_null() && i.compiled.load(Relaxed) == 0 {
+                never += func_bytes(f);
+                never_n += 1;
+                let k = match f.kind {
+                    FuncKind::Method => 0,
+                    FuncKind::Block | FuncKind::Lambda => 1,
+                    _ => 2,
+                };
+                never_kind[k] += func_bytes(f);
+            }
             if matches!(f.kind, FuncKind::Top | FuncKind::ClassBody) {
                 hir_body += func_bytes(f);
                 ops_body += unsafe { m.funcs[fi].code.load(Relaxed).as_ref() }.map_or(0, code_bytes);
@@ -2480,7 +3418,10 @@ pub fn mem_report() -> String {
                 nline += b.insts.iter().filter(|i| matches!(i, Inst::Line(_))).count();
             }
         }
-        meta += m.funcs.len() * std::mem::size_of::<IFunc>() + m.syms.capacity() * 8;
+        if top_n > 0 && never_kind[0] > before {
+            top.push((never_kind[0] - before, m.prog.file.clone(), m.prog.lazy.len(), m.prog.funcs.iter().filter(|f| f.kind == FuncKind::Method).count()));
+        }
+        meta += m.funcs.len() * std::mem::size_of::<IFunc>() + m.syms.capacity() * 8 + std::mem::size_of::<Module>();
         meta += m.arrays.iter().map(|a| a.len() * 8).sum::<usize>();
         for f in m.funcs.iter() {
             if let Some(c) = unsafe { f.code.load(Relaxed).as_ref() } {
@@ -2500,8 +3441,14 @@ pub fn mem_report() -> String {
     }
     let (bn, _, bb, bm) = baseline::stats();
     let mb = |x: usize| x as f64 / 1048576.0;
+    if top_n > 0 {
+        top.sort_by(|a, b| b.0.cmp(&a.0));
+        for (b, f, l, n) in top.iter().take(top_n) {
+            eprintln!("JDMEM never-called methods {:.2} MB in {f} (stubs {l}, methods {n})", mb(*b));
+        }
+    }
     format!(
-        "JDMEM interp modules={} funcs={nf} decoded={nd} insts={ninst} (line {nline}, {}B each; op {}B, sendop {}B, ifunc {}B) hir={:.1} ops={:.1} (top/class bodies: hir {:.1} ops {:.1}) metas={:.1} opt_hir={:.1} deopt_hir={:.1} baseline_funcs={bn} baseline_code={:.1} (mapped {:.1})",
+        "JDMEM interp modules={} funcs={nf} decoded={nd} insts={ninst} (line {nline}, {}B each; op {}B, sendop {}B, ifunc {}B) hir={:.1} ops={:.1} (top/class bodies: hir {:.1} ops {:.1}) metas={:.1} opt_hir={:.1} deopt_hir={:.1} baseline_funcs={bn} baseline_code={:.1} (mapped {:.1}) never_called={never_n} never_called_hir={:.1} (methods {:.1} blocks {:.1} other {:.1}) relowered={} lazy: dropped={} restored={} file_relowers={} lazydef: stubs={} lowered={} failed={} hir_drop: dropped={} refetched={} refetch_failed={} module={}B",
         mods.len(),
         std::mem::size_of::<Inst>(),
         std::mem::size_of::<Op>(),
@@ -2515,6 +3462,36 @@ pub fn mem_report() -> String {
         mb(opt),
         mb(deopt),
         mb(bb),
-        mb(bm)
+        mb(bm),
+        mb(never),
+        mb(never_kind[0]),
+        mb(never_kind[1]),
+        mb(never_kind[2]),
+        RELOWERED.load(Relaxed),
+        LAZY_STATS[0].load(Relaxed),
+        LAZY_STATS[1].load(Relaxed),
+        LAZY_STATS[2].load(Relaxed),
+        LAZYDEF_STATS[0].load(Relaxed),
+        LAZYDEF_STATS[1].load(Relaxed),
+        LAZYDEF_STATS[2].load(Relaxed),
+        HIR_DROP_STATS[0].load(Relaxed),
+        HIR_DROP_STATS[1].load(Relaxed),
+        HIR_DROP_STATS[2].load(Relaxed),
+        std::mem::size_of::<Module>()
     )
+}
+
+/// `T === v` for a builtin `#:` signature type (`jdruby_ir::DeclTy as u8`);
+/// shared by the interpreter and the baseline JIT (`Op::IsType`).
+#[inline]
+pub(crate) fn is_type(v: Value, t: u8) -> bool {
+    use jdruby_ir::DeclTy as D;
+    match t {
+        x if x == D::Integer as u8 => rt::obj::is_integer(v),
+        x if x == D::Float as u8 => rt::obj::is_float(v),
+        x if x == D::String as u8 => rt::obj::is_string(v),
+        x if x == D::Array as u8 => rt::obj::is_array(v),
+        x if x == D::Nil as u8 => v.0 == NIL_BITS,
+        _ => true,
+    }
 }

@@ -396,8 +396,9 @@ pub unsafe extern "C" fn rb_attr_get(o: Value, id: ID) -> Value {
     ivar_get(o, id2sym(id))
 }
 fn iv_name(name: *const c_char) -> Value {
-    let n = unsafe { cstr(name) };
-    if n.starts_with('@') { intern(n) } else { intern(&format!("@{n}")) }
+    // CRuby rb_iv_get/set: rb_intern(name) as given; a name without '@' is a hidden
+    // ivar shared with rb_ivar_get(rb_intern(name)) (sqlite3 "-aggregators"). compat5
+    intern(unsafe { cstr(name) })
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_iv_get(o: Value, name: *const c_char) -> Value {

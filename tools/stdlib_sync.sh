@@ -23,12 +23,27 @@ mkdir -p "$DEST/jdruby"
 for f in pathname_builtin.rb; do
   cp "$SRCDIR/$f" "$DEST/jdruby/$f"
 done
-# Bundled gems (base64, ostruct, logger, minitest, ...): CRuby makes them
-# requireable through RubyGems at boot. jdruby does not boot RubyGems by default,
-# so their lib/ contents are merged in after the stdlib (never overwriting it).
-for g in "$REF"/lib/ruby/gems/4.0.0/gems/*/lib; do
-  rsync -a --ignore-existing --prune-empty-dirs \
-    --include='*/' --include='*.rb' --exclude='*' "$g/" "$DEST/"
+# Bundled gems (minitest, rake, test-unit, power_assert, ...): installed as real gems
+# under $DEST/gems/4.0.0 (gems/ + specifications/), as CRuby installs them, so a Gemfile
+# pinning another version activates that one without the bundled copy shadowing it
+# (compat4). lib/rubygems/defaults/operating_system.rb puts that dir on Gem.default_path;
+# a plain `require "minitest"` finds no file, boots RubyGems lazily and activates it.
+# Bundled gems with a C extension (bigdecimal, nkf, fiddle, debug, rbs, racc...) stay
+# merged into the flat dir (their extensions are built below / provided natively).
+GD="$DEST/gems/4.0.0"
+rm -rf "$GD"; mkdir -p "$GD/gems" "$GD/specifications"
+BG="$REF/lib/ruby/gems/4.0.0"
+for spec in "$BG"/specifications/*.gemspec; do
+  nv="$(basename "$spec" .gemspec)"
+  g="$BG/gems/$nv"
+  [ -d "$g/lib" ] || continue
+  if [ -d "$g/ext" ] || [ "${JDRUBY_FLAT_BUNDLED:-0}" = 1 ]; then
+    rsync -a --ignore-existing --prune-empty-dirs \
+      --include='*/' --include='*.rb' --exclude='*' "$g/lib/" "$DEST/"
+  else
+    rsync -a --exclude='*.so' --exclude='/test/' "$g/" "$GD/gems/$nv/"
+    cp "$spec" "$GD/specifications/"
+  fi
 done
 # Ruby parts of C extensions the reference was built without (psych: the
 # reference box has no libyaml headers), from the CRuby source tree.

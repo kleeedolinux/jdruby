@@ -61,8 +61,13 @@ pub fn scalar_replace(p: &Program, f: &mut Function, osr: Option<&[usize]>) -> b
     let mut exit = vec![false; nb];
     let mut any_new = false;
     for b in &f.blocks {
-        if let (Some(Inst::InlineCheck { dst, .. } | Inst::NewCheck { dst, .. }), Term::Branch { cond, els, .. }) =
-            (b.insts.last(), &b.term)
+        // ... and the raising side of a `#:` entry check (cg21): an inlined
+        // typed callee's fail path reads its self (`raise` is an fcall) and
+        // would otherwise keep the receiver allocated
+        if let (
+            Some(Inst::InlineCheck { dst, .. } | Inst::NewCheck { dst, .. } | Inst::IsType { dst, .. }),
+            Term::Branch { cond, els, .. },
+        ) = (b.insts.last(), &b.term)
         {
             if dst == cond {
                 exit[els.0 as usize] = true;

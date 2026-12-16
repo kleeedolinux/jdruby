@@ -104,9 +104,20 @@ pub fn pack(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let dirs = parse(th, &rstr(f).s.clone(), true)?;
     let items = ary_ref(s).clone();
     let idx = std::cell::Cell::new(0usize);
-    let mut out: Vec<u8> = match kw_get(th, kw, "buffer")? {
-        Some(b) if !b.is_nil() => rstr(expect_str(th, b)?).s.clone(),
-        _ => Vec::new(),
+    // buffer: packs into (and returns) that String itself
+    let buffer = match kw_get(th, kw, "buffer")? {
+        Some(b) if !b.is_nil() => {
+            if !is_string(b) {
+                return Err(th.type_error(format!("buffer must be String, not {}", class_name(obj_class(b)))));
+            }
+            crate::util::frozen_check(th, b)?;
+            Some(b)
+        }
+        _ => None,
+    };
+    let mut out: Vec<u8> = match buffer {
+        Some(b) => rstr(b).s.clone(),
+        None => Vec::new(),
     };
     let mut enc = ENC_BINARY;
     let mut first = true;
@@ -191,6 +202,12 @@ pub fn pack(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
                 }
                 if n % 8 != 0 {
                     out.push(byte);
+                }
+                // pack.c: a count beyond the string pads (len - plen + 1) / 2 zero bytes
+                // (the same formula as 'H'): [nil].pack("B") == "\0", ["1"].pack("B3") == "\x80\0"
+                let want = if d.star { b.len() } else { d.count.unwrap_or(1) };
+                for _ in 0..(want.saturating_sub(n) + 1) / 2 * usize::from(want > n) {
+                    out.push(0);
                 }
             }
             b'h' | b'H' => {
@@ -361,10 +378,18 @@ pub fn pack(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
         first = false;
     }
-    if ascii && !other && enc == ENC_BINARY {
+    // (an empty format also gives US-ASCII: pack.c starts from US-ASCII)
+    let _ = ascii;
+    if !other && enc == ENC_BINARY {
         enc = ENC_ASCII;
     }
-    let r = str_from_vec(out, enc);
+    let r = match buffer {
+        Some(b) => {
+            str_replace_bytes(b, &out);
+            b
+        }
+        None => str_from_vec(out, enc),
+    };
     if !assoc.is_empty() {
         let l = ary_new(assoc.iter().map(|&(t, v)| ary_new(vec![int_from_big(num_bigint::BigInt::from(t)), v])).collect());
         ivar_set_raw(r, intern(PTR_IVAR), l);
@@ -605,6 +630,10 @@ pub fn unpack(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
                     if line.is_empty() {
                         continue;
                     }
+                    // pack.c: data lines start with a length char in (' ', 'a'); "end" stops
+                    if line[0] <= b' ' || line[0] >= b'a' {
+                        break;
+                    }
                     let n = ((line[0] - 32) & 63) as usize;
                     let mut got = Vec::new();
                     for g in line[1..].chunks(4) {
@@ -625,6 +654,11 @@ pub fn unpack(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
                     if src[k] == b'=' {
                         if k + 1 < src.len() && src[k + 1] == b'\n' {
                             k += 2;
+                            continue;
+                        }
+                        // soft line break "=\r\n" (pack.c: `if (s[1] == '\r') s++`)
+                        if k + 2 < src.len() && src[k + 1] == b'\r' && src[k + 2] == b'\n' {
+                            k += 3;
                             continue;
                         }
                         if k + 2 < src.len() + 0 && k + 2 <= src.len() - 1 {

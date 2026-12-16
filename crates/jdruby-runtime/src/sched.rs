@@ -36,6 +36,9 @@ struct GThread {
     interrupt: Value,
     /// Deadline of the wait this thread is blocked in, if any.
     deadline: Option<Instant>,
+    /// Parked in `sched_wait` (Thread#status "sleep"); a thread that only
+    /// yielded in Thread.pass or has not started yet is runnable ("run").
+    blocked: bool,
 }
 
 static mut THREADS: Vec<GThread> = Vec::new();
@@ -72,30 +75,68 @@ fn current_thread() -> Option<Value> {
     if c.is_nil() { None } else { find(c).map(|t| t.ctx) }
 }
 
+/// The green thread the running code belongs to: the current coroutine itself, or
+/// (a Fiber running inside a thread) the thread in its resumer chain. None = main.
+fn owner_thread() -> Option<Value> {
+    if let Some(t) = current_thread() {
+        return Some(t);
+    }
+    if coro_current().is_nil() {
+        return None;
+    }
+    threads().iter().find(|t| !t.done && coro_in_chain(t.ctx)).map(|t| t.ctx)
+}
+
 /// Start a thread running `f(th, data, NIL)`; returns its context (a
 /// Kind::Fiber object of class `class`; keep it in the Thread object). It
 /// first runs when the current thread blocks.
 pub fn sched_spawn(class: Value, f: CoroFn, data: Value) -> Value {
     ONCE.call_once(|| jdruby_gc::add_root_provider(roots));
     let ctx = coro_new(class, f, data);
-    threads().push(GThread { ctx, exc: Value::NIL, value: Value::NIL, done: false, interrupt: Value::NIL, deadline: None });
+    threads().push(GThread { ctx, exc: Value::NIL, value: Value::NIL, done: false, interrupt: Value::NIL, deadline: None, blocked: false });
+    timer_start(main_thread());
+    TIMER_ALIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     ctx
 }
 /// Context of the running thread (nil = main thread).
 pub fn sched_current() -> Value {
-    current_thread().unwrap_or(Value::NIL)
+    // a Fiber running inside a green thread belongs to that thread (Thread.current)
+    owner_thread().unwrap_or(Value::NIL)
 }
 pub fn sched_alive(ctx: Value) -> bool {
     find(ctx).is_some_and(|t| !t.done)
 }
-/// "run" (running now), "sleep" (blocked or not started), false (finished
+/// "run" (running or runnable), "sleep" (blocked in a wait), false (finished
 /// normally), nil (ended by an exception) — Thread#status.
 pub fn sched_status(ctx: Value) -> Value {
     match find(ctx) {
         Some(t) if t.done => if t.exc.is_nil() { Value::FALSE } else { Value::NIL },
         Some(t) if Some(t.ctx) == current_thread() => str_from("run"),
-        Some(_) => str_from("sleep"),
+        Some(t) if t.blocked => str_from("sleep"),
+        Some(_) => str_from("run"),
         None => Value::FALSE,
+    }
+}
+/// Call in the child right after fork(2): like CRuby only the forking thread
+/// survives; every other green thread is finished (status false, value nil)
+/// without unwinding, so its `ensure` never runs in the child.
+pub fn sched_after_fork() {
+    let cur = current_thread();
+    for t in threads().iter_mut() {
+        if Some(t.ctx) != cur && !t.done {
+            t.done = true;
+            t.exc = Value::NIL;
+            t.value = Value::NIL;
+            t.interrupt = Value::NIL;
+            t.deadline = None;
+            t.blocked = false;
+        }
+    }
+    unsafe {
+        if cur.is_none() {
+            (*(&raw mut FD_WAITS)).clear();
+        }
+        MAIN_INTERRUPT = Value::NIL;
     }
 }
 /// Thread-local storage slot (a Value the caller manages, e.g. a Hash) of
@@ -136,12 +177,39 @@ pub fn sched_interrupt(ctx: Value, exc: Value) -> bool {
         _ => false,
     }
 }
+/// Signal.trap handlers run on the main thread (CRuby): the dispatcher queues the
+/// signal number here and the main thread runs TRAP_HOOK at its next interrupt check.
+static mut MAIN_TRAPS: Vec<i32> = Vec::new();
+pub static mut TRAP_HOOK: Option<fn(&mut Thread, i32) -> R<()>> = None;
+pub fn sched_queue_main_trap(sig: i32) {
+    unsafe {
+        (*(&raw mut MAIN_TRAPS)).push(sig);
+        PROGRESS = true;
+    }
+}
+/// Run the trap handlers queued for the main thread (no-op elsewhere).
+pub fn sched_run_main_traps(th: &mut Thread) -> R<()> {
+    if owner_thread().is_some() {
+        return Ok(());
+    }
+    loop {
+        let q = unsafe { &mut *(&raw mut MAIN_TRAPS) };
+        if q.is_empty() {
+            return Ok(());
+        }
+        let sig = q.remove(0);
+        if let Some(h) = unsafe { TRAP_HOOK } {
+            h(th, sig)?;
+        }
+    }
+}
 /// Take the running thread's pending interruption, as an `Err`.
 fn check_interrupt(th: &mut Thread) -> R<()> {
-    let slot: &mut Value = match current_thread() {
+    sched_run_main_traps(th)?;
+    // a Fiber takes the interruptions of the thread it runs in (main or green)
+    let slot: &mut Value = match owner_thread() {
         Some(ctx) => &mut find(ctx).unwrap().interrupt,
-        None if coro_current().is_nil() => unsafe { &mut *(&raw mut MAIN_INTERRUPT) },
-        None => return Ok(()),
+        None => unsafe { &mut *(&raw mut MAIN_INTERRUPT) },
     };
     if slot.is_nil() {
         return Ok(());
@@ -157,10 +225,20 @@ fn check_interrupt(th: &mut Thread) -> R<()> {
 /// Resume one thread from the driver; records its end.
 fn run_one(th: &mut Thread, i: usize) {
     let ctx = threads()[i].ctx;
+    // while an autoload runs, a constant cache filled by one thread must not be hit by
+    // another (the constant is only visible to the loading thread): every switch
+    // invalidates the caches (ic_const, gconst, per-site) through the serial
+    if crate::class::autoloads_active() {
+        vm().const_serial += 1;
+    }
     if coro_state(ctx) == Some(CoroState::Created) {
         unsafe { PROGRESS = true };
     }
+    unsafe { SLICE_START = Some(Instant::now()) };
     let r = coro_resume(th, ctx, Value::NIL);
+    if crate::class::autoloads_active() {
+        vm().const_serial += 1;
+    }
     if !coro_alive(ctx) {
         let t = find(ctx).unwrap();
         t.done = true;
@@ -180,6 +258,10 @@ fn run_one(th: &mut Thread, i: usize) {
 /// Block the running thread until `ready()` holds (or `deadline` passes:
 /// returns Ok(false)). Other threads run meanwhile. If nothing can make
 /// progress, raises the CRuby deadlock `fatal`.
+/// Set by core: a non-blocking Fiber under a Fiber scheduler waits by calling
+/// scheduler.block(nil, timeout) (returns None when the running fiber has none).
+pub static mut FIBER_BLOCK_HOOK: Option<fn(&mut Thread, Option<Instant>) -> Option<R<()>>> = None;
+
 pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Option<Instant>) -> R<bool> {
     loop {
         check_interrupt(th)?;
@@ -189,17 +271,25 @@ pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Op
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Ok(false);
         }
-        if current_thread().is_some() {
-            // a green thread: hand control back to the driver
+        if let Some(h) = unsafe { FIBER_BLOCK_HOOK } {
+            if let Some(r) = h(th, deadline) {
+                r?;
+                continue;
+            }
+        }
+        if let Some(owner) = owner_thread() {
+            // a green thread (or a Fiber inside one): hand control back to the driver
             if deadline.is_some() {
                 unsafe { TIMED = true };
             }
-            if let Some(t) = current_thread().and_then(find) {
+            if let Some(t) = find(owner) {
                 t.deadline = deadline;
+                t.blocked = true;
             }
-            let r = coro_yield(th, Value::NIL);
-            if let Some(t) = current_thread().and_then(find) {
+            let r = if current_thread().is_some() { coro_yield(th, Value::NIL).map(|_| ()) } else { coro_park(th, owner) };
+            if let Some(t) = find(owner) {
                 t.deadline = None;
+                t.blocked = false;
             }
             r?;
             check_interrupt(th)?;
@@ -209,7 +299,9 @@ pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Op
             }
             continue;
         }
-        // the main thread (or a Fiber on it) drives one round
+        // the main thread (or a Fiber on it) drives one round; meanwhile it is
+        // blocked (Thread.main.status == "sleep" as seen by the other threads)
+        let _blk = MainBlocked::enter();
         unsafe {
             PROGRESS = false;
             TIMED = false;
@@ -220,7 +312,7 @@ pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Op
             if i < threads().len() && !threads()[i].done && coro_state(threads()[i].ctx) != Some(CoroState::Running) {
                 let ctx = threads()[i].ctx;
                 // skip threads in the current resumer chain
-                if coro_state(ctx) == Some(CoroState::Suspended) || coro_state(ctx) == Some(CoroState::Created) {
+                if (coro_state(ctx) == Some(CoroState::Suspended) || coro_state(ctx) == Some(CoroState::Created)) && !coro_in_chain(ctx) {
                     ran = true;
                     run_one(th, i);
                 }
@@ -249,6 +341,23 @@ pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Op
             return Err(deadlock(th));
         }
     }
+}
+static mut MAIN_BLOCKED: u32 = 0;
+struct MainBlocked;
+impl MainBlocked {
+    fn enter() -> MainBlocked {
+        unsafe { MAIN_BLOCKED += 1 };
+        MainBlocked
+    }
+}
+impl Drop for MainBlocked {
+    fn drop(&mut self) {
+        unsafe { MAIN_BLOCKED -= 1 };
+    }
+}
+/// Is the main thread blocked in a scheduler wait (its status "sleep")?
+pub fn sched_main_blocked() -> bool {
+    unsafe { MAIN_BLOCKED > 0 }
 }
 #[cfg(unix)]
 #[repr(C)]
@@ -284,10 +393,19 @@ fn idle_wait(d: Option<Duration>) {
 /// Wait until `fd` has one of `events` (poll(2) bits) or `deadline` passes
 /// (Ok(0)); other threads run meanwhile, and while every thread is blocked
 /// the OS thread sleeps in poll(2). Interruptible like `sched_wait`.
+/// Set by core: a non-blocking Fiber under a Fiber scheduler waits for an fd through
+/// scheduler.io_wait(io, events, timeout); returns the ready events (0 = timeout).
+pub static mut FIBER_IO_HOOK: Option<fn(&mut Thread, i32, i16, Option<Instant>) -> Option<R<i16>>> = None;
+
 pub fn sched_wait_fd(th: &mut Thread, fd: i32, events: i16, deadline: Option<Instant>) -> R<i16> {
     let mut rev = poll_now(fd, events);
     if rev != 0 {
         return Ok(rev);
+    }
+    if let Some(h) = unsafe { FIBER_IO_HOOK } {
+        if let Some(r) = h(th, fd, events, deadline) {
+            return r;
+        }
     }
     let w = unsafe { &mut *(&raw mut FD_WAITS) };
     match w.iter_mut().find(|e| e.0 == fd && e.1 == events) {
@@ -343,6 +461,16 @@ pub fn sched_join(th: &mut Thread, ctx: Value, deadline: Option<Instant>) -> R<O
     match find(ctx) {
         Some(t) if !t.exc.is_nil() => {
             let e = t.exc;
+            // abort_on_exception also queued this exception for the joiner (the main
+            // thread): CRuby raises it once there; drop the queued copy (compat5:
+            // activerecord connection_pool_test, test/cases/helper.rb sets it)
+            let slot: &mut Value = match owner_thread() {
+                Some(c) => &mut find(c).unwrap().interrupt,
+                None => unsafe { &mut *(&raw mut MAIN_INTERRUPT) },
+            };
+            if *slot == e {
+                *slot = Value::NIL;
+            }
             Err(raise_value(th, e))
         }
         Some(t) => Ok(Some(t.value)),
@@ -351,18 +479,93 @@ pub fn sched_join(th: &mut Thread, ctx: Value, deadline: Option<Instant>) -> R<O
 }
 /// Thread.pass: let every other runnable thread run once.
 pub fn sched_pass(th: &mut Thread) -> R<()> {
-    if current_thread().is_some() {
+    if let Some(owner) = owner_thread() {
         // a voluntary switch: this thread is doing work
         unsafe { PROGRESS = true };
-        coro_yield(th, Value::NIL)?;
+        if current_thread().is_some() {
+            coro_yield(th, Value::NIL)?;
+        } else {
+            coro_park(th, owner)?;
+        }
         return check_interrupt(th);
     }
     for i in 0..threads().len() {
-        if i < threads().len() && !threads()[i].done && matches!(coro_state(threads()[i].ctx), Some(CoroState::Suspended | CoroState::Created)) {
+        if i < threads().len() && !threads()[i].done && matches!(coro_state(threads()[i].ctx), Some(CoroState::Suspended | CoroState::Created)) && !coro_in_chain(threads()[i].ctx) {
             run_one(th, i);
         }
     }
-    Ok(())
+    // the main thread's Thread.pass is an interrupt check too (trap handlers)
+    sched_run_main_traps(th)
+}
+/// Time slice (CRuby TIME_QUANTUM: 100 ms; compat4: a thread spinning in a loop starved
+/// every other green thread). Once a green thread exists, a timer OS thread sets
+/// `INTERRUPT_TIMESLICE` in the VM thread's `ThreadHead::interrupt` every quantum; the
+/// next poll (loop back edges: `Inst::Poll` -> `jd_rt_poll`) or block yield (`sched_tick`
+/// in call.rs `yield_`) sees it and switches like Thread.pass. Bit 0 belongs to JDGC.
+pub const INTERRUPT_TIMESLICE: u64 = 1 << 1;
+static mut SLICE_START: Option<Instant> = None;
+const TIME_QUANTUM: Duration = Duration::from_millis(100);
+static TIMER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Address of the VM thread's interrupt word (for the timer thread).
+static TIMER_WORD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn timer_start(th: &mut Thread) {
+    TIMER_WORD.store(&mut th.head.interrupt as *mut u64 as usize, std::sync::atomic::Ordering::SeqCst);
+    // one timer per process (a forked child has none: started again there)
+    let pid = std::process::id();
+    if TIMER_PID.swap(pid, std::sync::atomic::Ordering::SeqCst) != pid {
+        let _ = std::thread::Builder::new().name("jdruby-timeslice".into()).spawn(|| loop {
+            std::thread::sleep(TIME_QUANTUM);
+            if TIMER_ALIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                let w = TIMER_WORD.load(std::sync::atomic::Ordering::Relaxed);
+                if w != 0 {
+                    unsafe { std::sync::atomic::AtomicU64::from_ptr(w as *mut u64).fetch_or(INTERRUPT_TIMESLICE, std::sync::atomic::Ordering::SeqCst) };
+                }
+            }
+        });
+    }
+}
+/// Some green thread is alive (set by the scheduler; the timer only fires then).
+static TIMER_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[inline]
+pub fn sched_tick(th: &mut Thread) -> R<()> {
+    if th.head.interrupt & INTERRUPT_TIMESLICE == 0 {
+        return Ok(());
+    }
+    sched_tick_slow(th)
+}
+/// Set while a native callback borrowed the VM from a foreign OS thread (jdruby-native
+/// `foreign`): no time-slice switch then (coroutine stacks belong to the VM thread).
+pub static PREEMPT_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The time-slice interrupt is pending: clear it and switch if another thread can run.
+#[cold]
+pub fn sched_tick_slow(th: &mut Thread) -> R<()> {
+    unsafe { std::sync::atomic::AtomicU64::from_ptr(&mut th.head.interrupt).fetch_and(!INTERRUPT_TIMESLICE, std::sync::atomic::Ordering::SeqCst) };
+    if PREEMPT_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    // no time-slice switch while a require / autoload runs: other threads could see a
+    // half-loaded file's constants (app_flow under load: NameError for an autoloaded
+    // ActiveRecord constant from a second puma thread). Loads only switch where they block.
+    if crate::class::autoloads_active() || crate::entry::features_loading() {
+        return Ok(());
+    }
+    let alive = threads().iter().any(|t| !t.done);
+    TIMER_ALIVE.store(alive, std::sync::atomic::Ordering::Relaxed);
+    if !alive {
+        return Ok(());
+    }
+    // a thread resumed less than a quantum ago keeps running
+    if unsafe { *(&raw mut SLICE_START) }.is_some_and(|s| s.elapsed() < TIME_QUANTUM / 2) {
+        return Ok(());
+    }
+    let r = sched_pass(th);
+    unsafe { SLICE_START = Some(Instant::now()) };
+    r
+}
+/// Is any green thread other than the running one still alive?
+pub fn sched_others_alive() -> bool {
+    let cur = current_thread();
+    threads().iter().any(|t| !t.done && Some(t.ctx) != cur) || cur.is_some()
 }
 /// Kernel#sleep inside threads: other threads run while this one sleeps.
 pub fn sched_sleep(th: &mut Thread, d: Duration) -> R<()> {

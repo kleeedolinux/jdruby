@@ -21,7 +21,7 @@ pub fn unchill(th: &mut Thread, v: Value) -> R<()> {
         return Ok(());
     }
     let sym = hdr(v).flags & FL_CHILLED_SYM != 0;
-    hdr(v).flags &= !(FL_CHILLED | FL_CHILLED_SYM);
+    jdruby_gc::fl_clear(v, FL_CHILLED | FL_CHILLED_SYM);
     // the caller may not have taken its keyword-argument flag yet (encode!(**opts))
     let kw = th.kw;
     let r = if sym {
@@ -478,12 +478,25 @@ fn utf8_char_len(b: &[u8]) -> usize {
 fn s_eq(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let o = a[0];
     if !is_string(o) {
-        if o.is_heap() && respond_to(o, sym::TO_STR, false) {
+        if o.is_heap() && rb_respond_to(th, o, sym::TO_STR)? {
             return Ok(bool_v(call(th, o, sym::EQ, &[s])?.truthy()));
         }
         return Ok(Value::FALSE);
     }
     Ok(bool_v(bytes(s) == bytes(o) && str_comparable(s, o)))
+}
+/// CRuby rb_respond_to (public only): the method table, unless the object
+/// redefines respond_to? / respond_to_missing? in Ruby, which is then asked
+/// (ActiveSupport DeprecatedConstantProxy delegates respond_to?).
+fn rb_respond_to(th: &mut Thread, o: Value, name: Value) -> R<bool> {
+    if respond_to(o, name, false) {
+        return Ok(true);
+    }
+    let custom = |m: &str| find_method(class_of(o), intern(m)).map_or(false, |me| rme(me).kind != MeKind::Builtin);
+    if custom("respond_to?") || custom("respond_to_missing?") {
+        return Ok(call(th, o, intern("respond_to?"), &[name])?.truthy());
+    }
+    Ok(false)
 }
 fn s_eql(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(bool_v(is_string(a[0]) && bytes(s) == bytes(a[0]) && str_comparable(s, a[0])))
@@ -536,7 +549,9 @@ pub fn enc_compat_bytes(e1: u64, ba: &[u8], e2: u64, bb: &[u8]) -> Option<u64> {
     }
     let (c1, c2) = (enc_info(e1).ascii, enc_info(e2).ascii);
     if ba.is_empty() {
-        return Some(if c1 && bb.is_ascii() { e1 } else { e2 });
+        // is_ascii_string(str2) is never true in a non-ASCII-compatible encoding (UTF-16/32,
+        // ISO-2022-JP): "".gsub-style builds take e2 (mail value_decode of =?UTF-16?B?...?=)
+        return Some(if c1 && c2 && bb.is_ascii() { e1 } else { e2 });
     }
     if !c1 || !c2 {
         return None;
@@ -900,6 +915,43 @@ fn s_slice_bang(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
     Ok(r)
 }
+/// String#crypt: the system crypt(3) (libcrypt.so.1, dlopen'ed once like zlib.rs's libz)
+fn s_crypt(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    type CryptFn = unsafe extern "C" fn(*const libc::c_char, *const libc::c_char) -> *mut libc::c_char;
+    static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let salt = if !is_string(a[0]) && a[0].is_heap() && respond_to(a[0], sym::TO_STR, true) { let v = call(th, a[0], sym::TO_STR, &[])?; expect_str(th, v)? } else { expect_str(th, a[0])? };
+    let key = bytes(s).clone();
+    let sb = bytes(salt).clone();
+    if key.contains(&0) {
+        return Err(th.arg_error("string contains null byte"));
+    }
+    let sl = sb.iter().position(|&c| c == 0).unwrap_or(sb.len());
+    if sl < 2 {
+        return Err(th.arg_error("salt too short (need >=2 bytes)"));
+    }
+    let f = *F.get_or_init(|| unsafe {
+        for lib in [c"libcrypt.so.1", c"libcrypt.so", c"libc.so.6"] {
+            let h = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW);
+            if !h.is_null() {
+                let p = libc::dlsym(h, c"crypt".as_ptr());
+                if !p.is_null() {
+                    return p as usize;
+                }
+            }
+        }
+        0
+    });
+    if f == 0 {
+        return Err(th.raise(vm().c.not_implemented_error, "crypt() function is unimplemented on this machine"));
+    }
+    let (k, sc) = (std::ffi::CString::new(key).unwrap_or_default(), std::ffi::CString::new(sb[..sl].to_vec()).unwrap_or_default());
+    let r = unsafe { std::mem::transmute::<usize, CryptFn>(f)(k.as_ptr(), sc.as_ptr()) };
+    if r.is_null() {
+        return Err(crate::exception::raise_errno_code(th, libc::EINVAL, "crypt"));
+    }
+    let out = unsafe { std::ffi::CStr::from_ptr(r) }.to_bytes().to_vec();
+    Ok(str_from_vec(out, ENC_BINARY))
+}
 fn s_byteslice(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let b = bytes(s).clone();
     let (st, len) = if a.len() == 2 {
@@ -914,7 +966,8 @@ fn s_byteslice(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     };
     let n = b.len() as i64;
     let st = if st < 0 { st + n } else { st };
-    if st < 0 || st > n || len < 0 {
+    let single = a.len() == 1 && !is_range(a[0]);
+    if st < 0 || st > n || len < 0 || single && st == n {
         return Ok(Value::NIL);
     }
     let e = (st + len).min(n);
@@ -1124,7 +1177,7 @@ fn s_match_p(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let re = crate::regexp::get_pat(th, a[0])?;
     crate::regexp::broken_check(th, s)?;
     let Some(pos) = crate::regexp::match_pos(th, s, a.get(1).copied())? else { return Ok(Value::FALSE) };
-    Ok(bool_v(re_search(th, re, s, pos, false)?.is_some()))
+    Ok(bool_v(crate::regexp::re_test(th, re, s, pos)?))
 }
 fn s_scan(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let re = to_regexp(th, a[0])?;
@@ -1241,6 +1294,12 @@ pub fn buf_append_enc(th: &mut Thread, out: &mut Vec<u8>, enc: &mut u64, src: &[
     out.extend_from_slice(src);
     Ok(())
 }
+/// cg28 `JDRUBY_SUB_STR_MD=0`: sub/gsub as before (a Regexp compiled per call for a
+/// String pattern's $~, subject copied twice, matched String and names built per match).
+fn md_direct_on() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("JDRUBY_SUB_STR_MD").as_deref() != Ok("0"))
+}
 fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R<Option<(Vec<u8>, u64)>> {
     if a.is_empty() || a.len() > 2 {
         return Err(raise_argc(th, a.len(), 1, 2));
@@ -1254,8 +1313,17 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
         }
         None
     };
-    let src = bytes(s).clone();
-    let srcv = new_like(s, src.clone());
+    // rb_reg_prepare_enc: a Regexp never matches a broken string
+    {
+        let b: &[u8] = &bytes(s)[..];
+        if matches!(pat, Pat::Re(_)) && str_enc(s) == ENC_UTF8 && !b.is_ascii() && std::str::from_utf8(b).is_err() {
+            return Err(th.arg_error("invalid byte sequence in UTF-8"));
+        }
+    }
+    // cg28: the subject is matched as one frozen string (shared when `s` is frozen
+    // already, as make_md does) and read through its buffer, no second copy
+    let srcv = if is_frozen(s) && md_direct_on() { s } else { freeze(new_like(s, bytes(s).clone())) };
+    let src: &[u8] = &bytes(srcv)[..];
     let mut out = Vec::new();
     let se = str_enc(s);
     let mut enc = se;
@@ -1264,8 +1332,15 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
     let mut changed = false;
     // a String pattern with a block: the block sees $~ (CRuby builds a MatchData);
     // matched through an escaped Regexp at the found position
+    // cg28: the MatchData of a String pattern is built directly (md_for_str), no
+    // Regexp compiled per call (JDRUBY_SUB_STR_MD=0: old)
+    let md_direct = md_direct_on();
+    let str_md_ok = match &pat {
+        Pat::Str(p) => p.is_ascii() || utf8(s) && std::str::from_utf8(p).is_ok(),
+        _ => false,
+    };
     let str_re = match (&pat, rep) {
-        (Pat::Str(p), None) if p.is_ascii() || utf8(s) && std::str::from_utf8(p).is_ok() => Some(crate::regexp::regexp_new(th, &crate::regexp::escape(p), 0)?),
+        (Pat::Str(p), None) if str_md_ok && !md_direct => Some(crate::regexp::regexp_new(th, &crate::regexp::escape(p), 0)?),
         _ => None,
     };
     let mut last_md = Value::NIL;
@@ -1274,19 +1349,20 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
         if pos > src.len() {
             break;
         }
-        let (regs, names, md): (Vec<Option<(usize, usize)>>, Vec<(String, usize)>, Value) = match &pat {
+        let (regs, names, md): (Vec<Option<(usize, usize)>>, &[(String, usize)], Value) = match &pat {
             Pat::Str(p) => match find_bytes(&src, p, pos) {
                 Some(x) => {
                     let md = match str_re {
                         Some(r) => crate::regexp::re_match_at(th, r, srcv, x)?.unwrap_or(Value::NIL),
+                        None if md_direct && str_md_ok && rep.is_none() => crate::regexp::md_for_str(srcv, x, p),
                         None => Value::NIL,
                     };
-                    (vec![Some((x, x + p.len()))], vec![], md)
+                    (vec![Some((x, x + p.len()))], &[], md)
                 }
                 None => break,
             },
             Pat::Re(re) => match re_search(th, *re, srcv, pos, true)? {
-                Some(m) => (md_regs(m).clone(), crate::regexp::md_names(m), m),
+                Some(m) => (md_regs(m).clone(), crate::regexp::md_names_ref(m), m),
                 None => break,
             },
         };
@@ -1295,10 +1371,11 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
         last_md = md;
         last_ms = ms;
         buf_append_enc(th, &mut out, &mut enc, &src[last..ms], se)?;
-        let matched = new_like(s, src[ms..me].to_vec());
+        // the matched String only for a Hash or block replacement
+        let matched = || new_like(s, src[ms..me].to_vec());
         match rep {
             Some(h) if is_hash(h) => {
-                let v = hash_aref(th, h, matched)?;
+                let v = hash_aref(th, h, matched())?;
                 let v = to_s(th, v)?;
                 let vb = bytes(v).clone();
                 buf_append_enc(th, &mut out, &mut enc, &vb, str_enc(v))?;
@@ -1311,7 +1388,7 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
                 if md.truthy() {
                     set_last_match(th, md);
                 }
-                let v = yield1(th, b, matched)?;
+                let v = yield1(th, b, matched())?;
                 let v = to_s(th, v)?;
                 let vb = bytes(v).clone();
                 buf_append_enc(th, &mut out, &mut enc, &vb, str_enc(v))?;
@@ -1326,7 +1403,7 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
         }
         if me == ms {
             if me < src.len() {
-                let l = char_len_at(&src, me);
+                let l = char_len_at(&src, me).clamp(1, src.len() - me); // an invalid lead byte near the end
                 out.extend_from_slice(&src[me..me + l]);
                 last = me + l;
             }
@@ -1342,7 +1419,11 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
     // $~ afterwards: the last match (nil when none); a String pattern without a block
     // gets its MatchData built once here
     if let (Pat::Str(p), None, true) = (&pat, str_re, changed) {
-        if p.is_ascii() || utf8(s) && std::str::from_utf8(p).is_ok() {
+        if md_direct && str_md_ok {
+            if rep.is_some() {
+                last_md = crate::regexp::md_for_str(srcv, last_ms, p);
+            }
+        } else if str_md_ok {
             let r = crate::regexp::regexp_new(th, &crate::regexp::escape(p), 0)?;
             last_md = crate::regexp::re_match_at(th, r, srcv, last_ms)?.unwrap_or(Value::NIL);
         }
@@ -1433,6 +1514,10 @@ fn s_split(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         let e = if bad(s) { s } else { pat };
         return Err(th.arg_error(format!("invalid byte sequence in {}", enc_info(str_enc(e)).name)));
     }
+    // rb_str_split_m: a String separator must be encoding-compatible (UTF-16 vs "/")
+    if is_string(pat) && !awk && !src.is_empty() && str_enc(pat) != str_enc(s) {
+        enc_check(th, s, pat)?;
+    }
     // a non-zero limit keeps the (possibly empty) remainder after the last separator
     let keep_tail = limit != 0 && !src.is_empty();
     if src.is_empty() {
@@ -1500,7 +1585,7 @@ fn s_split(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         }
     } else {
         let re = to_regexp(th, pat)?;
-        let srcv = new_like(s, src.clone());
+        let srcv = freeze(new_like(s, src.clone()));
         let mut pos = 0;
         let mut start = 0;
         // the limit counts split pieces, not captures
@@ -1534,7 +1619,7 @@ fn s_split(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
                     break;
                 }
                 if ms == start {
-                    pos = ms + char_len_at(&src, ms);
+                    pos = ms + enc_char_len(str_enc(s), &src, ms);
                     if ms == 0 {
                         pieces -= 1;
                         continue;
@@ -1551,7 +1636,7 @@ fn s_split(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
                 }
             }
             start = me;
-            pos = if me == ms { me + char_len_at(&src, me) } else { me };
+            pos = if me == ms { me + enc_char_len(str_enc(s), &src, me) } else { me };
         }
     }
     if limit == 0 {
@@ -1676,6 +1761,30 @@ fn is_extend(c: char) -> bool {
     let u = c as u32;
     matches!(u, 0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x0610..=0x061A | 0x064B..=0x065F | 0x0E31 | 0x0E34..=0x0E3A | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200C | 0x200D | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
 }
+/// Indic_Conjunct_Break=Linker (Unicode 15.1 viramas).
+fn incb_linker(c: char) -> bool {
+    matches!(c as u32, 0x094D | 0x09CD | 0x0ACD | 0x0B4D | 0x0C4D | 0x0D4D)
+}
+/// Indic_Conjunct_Break=Consonant (Unicode 15.1).
+fn incb_consonant(c: char) -> bool {
+    matches!(c as u32, 0x0915..=0x0939 | 0x0958..=0x095F | 0x0978..=0x097F
+        | 0x0995..=0x09A8 | 0x09AA..=0x09B0 | 0x09B2 | 0x09B6..=0x09B9 | 0x09DC..=0x09DD | 0x09DF | 0x09F0..=0x09F1
+        | 0x0A95..=0x0AA8 | 0x0AAA..=0x0AB0 | 0x0AB2..=0x0AB3 | 0x0AB5..=0x0AB9 | 0x0AF9
+        | 0x0B15..=0x0B28 | 0x0B2A..=0x0B30 | 0x0B32..=0x0B33 | 0x0B35..=0x0B39 | 0x0B5C..=0x0B5D | 0x0B5F | 0x0B71
+        | 0x0C15..=0x0C28 | 0x0C2A..=0x0C39 | 0x0C58..=0x0C5A
+        | 0x0D15..=0x0D3A)
+}
+/// GB9c left side: the cluster starts with an InCB consonant and ends in
+/// Linker [Extend|Linker]* (marks after the virama; InCB=Extend approximated by
+/// combining marks and ZWJ).
+fn incb_linked(g: &str) -> bool {
+    if !g.chars().next().map_or(false, incb_consonant) { return false; }
+    for c in g.chars().rev() {
+        if incb_linker(c) { return true; }
+        if !(c == '\u{200D}' || is_extend(c) || matches!(c as u32, 0x093C | 0x09BC | 0x0ABC | 0x0B3C | 0x0C3C | 0x0D3B..=0x0D3C)) { return false; }
+    }
+    false
+}
 fn ei_min_len(name: &str) -> usize {
     if name.starts_with("UTF-32") { 4 } else if name.starts_with("UTF-16") { 2 } else { 1 }
 }
@@ -1685,6 +1794,27 @@ fn s_graphemes(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let ei = enc_info(enc);
     if !ei.name.starts_with("UTF-") || ei.dummy {
         return Ok(ary_collect(chars_vec(s).into_iter().map(|c| new_like(s, c))));
+    }
+    // valid UTF-8: Oniguruma's \X (full UAX #29 tables, as CRuby's /\X/-based
+    // rb_str_each_grapheme_cluster) plus the Unicode 15.1 GB9c conjunct rule it predates
+    if enc == ENC_UTF8 {
+        let src = bytes(s).clone();
+        if let Ok(text) = std::str::from_utf8(&src) {
+            thread_local! { static GX: onig::Regex = onig::Regex::new(r"\X").unwrap(); }
+            let mut parts: Vec<(usize, usize)> = Vec::new();
+            GX.with(|re| {
+                for (a, b) in re.find_iter(text) {
+                    let glue = parts.last().map_or(false, |&(pa, pb)| {
+                        incb_linked(&text[pa..pb]) && text[a..b].chars().next().map_or(false, incb_consonant)
+                    });
+                    if glue { parts.last_mut().unwrap().1 = b; } else { parts.push((a, b)); }
+                }
+            });
+            for (a, b) in parts {
+                ary_push(out, new_like(s, src[a..b].to_vec()));
+            }
+            return Ok(out);
+        }
     }
     let mut cur: Vec<u8> = Vec::new();
     let mut prev_zwj = false;
@@ -1902,14 +2032,25 @@ fn turkic_down(c: char) -> String {
         _ => c.to_lowercase().collect(),
     }
 }
+/// rb_str_casemap: a non-ASCII String whose bytes are invalid in its multibyte
+/// encoding raises ArgumentError (the :ascii option skips the check).
+fn casemap_check(th: &mut Thread, s: Value, ascii: bool) -> R<()> {
+    let b = bytes(s);
+    if !ascii && mb_kind(str_enc(s)) != MbKind::Single && !b.is_ascii() && !enc_valid(b, str_enc(s)) {
+        return Err(th.arg_error("input string invalid"));
+    }
+    Ok(())
+}
 bang_pair!(s_upcase, s_upcase_b, |th, s, a| {
     let (ascii, turkic) = case_flags(th, a, false)?;
+    casemap_check(th, s, ascii)?;
     if ascii { return Ok(bytes(s).to_ascii_uppercase()); }
     if turkic { return Ok(map_str(s, |x| x.chars().map(turkic_up).collect())); }
     Ok(upcase(s))
 });
 bang_pair!(s_downcase, s_downcase_b, |th, s, a| {
     let (ascii, turkic) = case_flags(th, a, true)?;
+    casemap_check(th, s, ascii)?;
     if ascii { return Ok(bytes(s).to_ascii_lowercase()); }
     if turkic { return Ok(map_str(s, |x| x.chars().map(turkic_down).collect())); }
     if a.iter().any(|v| v.is_static_sym() && sym_str(*v) == "fold") {
@@ -1919,6 +2060,7 @@ bang_pair!(s_downcase, s_downcase_b, |th, s, a| {
 });
 bang_pair!(s_capitalize, s_capitalize_b, |th, s, a| {
     let (ascii, turkic) = case_flags(th, a, false)?;
+    casemap_check(th, s, ascii)?;
     if ascii {
         let mut b = bytes(s).to_ascii_lowercase();
         if let Some(c) = b.first_mut() {
@@ -1933,6 +2075,7 @@ bang_pair!(s_capitalize, s_capitalize_b, |th, s, a| {
 });
 bang_pair!(s_swapcase, s_swapcase_b, |th, s, a| {
     let (ascii, turkic) = case_flags(th, a, false)?;
+    casemap_check(th, s, ascii)?;
     if ascii {
         return Ok(bytes(s).iter().map(|&c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() }).collect());
     }
@@ -2478,8 +2621,15 @@ fn s_ord(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     }
     Ok(Value::fixnum(char_code_enc(&b[..enc_char_len(str_enc(s), b, 0)], str_enc(s)) as i64))
 }
-fn s_sum(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    Ok(Value::fixnum(bytes(s).iter().map(|&x| x as i64).sum::<i64>() & 0xffff))
+/// String#sum(bits = 16): byte sum modulo 2**bits (no mask for bits <= 0), bits via #to_int.
+fn s_sum(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    check_args(th, a, 0, 1)?;
+    let bits = if a.is_empty() { 16 } else { expect_int(th, a[0])? };
+    let total = bytes(s).iter().map(|&x| x as i64).sum::<i64>();
+    if bits <= 0 || bits >= 63 {
+        return Ok(Value::fixnum(total));
+    }
+    Ok(Value::fixnum(total & ((1i64 << bits) - 1)))
 }
 /// String#hex: rb_str_to_inum(str, 16, FALSE), the same digit rules as #to_i(16).
 fn s_hex(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
@@ -2525,11 +2675,15 @@ fn s_unary_minus(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         }
         return Ok(freeze(new_like(s, bytes(s).clone())));
     }
-    let key = intern("__fstrings");
+    // one table per encoding: Hash#eql? equates 7-bit strings of different encodings, but
+    // -"id".encode("EUC-JP") must stay EUC-JP (compat4: ActiveRecord column names)
+    let enc = str_enc(s);
+    let key = if enc == ENC_UTF8 { intern("__fstrings") } else { intern(&format!("__fstrings{enc}")) };
     let mut tab = ivar_get(vm().c.string, key);
     if !is_hash(tab) {
         tab = hash_new();
         ivar_set_raw(vm().c.string, key, tab);
+        jdruby_runtime::hash::hash_watch(tab);
     }
     if let Some(v) = hash_get(th, tab, s)? {
         return Ok(v);
@@ -2754,7 +2908,7 @@ pub fn enc_object(enc: u64) -> Value {
 fn ei(s: Value) -> &'static EncInfo {
     enc_info(enc_obj_index(s).unwrap_or(ENC_BINARY))
 }
-fn enc_obj_index(v: Value) -> Option<u64> {
+pub fn enc_obj_index(v: Value) -> Option<u64> {
     if is_kind(v, Kind::Object) && is_a(v, vm().c.encoding) {
         let i = ivar_get(v, intern("@index"));
         if i.is_fixnum() {
@@ -2797,8 +2951,25 @@ fn enc_valid(b: &[u8], enc: u64) -> bool {
         "US-ASCII" => b.is_ascii(),
         "UTF-16LE" | "UTF-16BE" => decode_unicode(b, enc).is_ok(),
         "UTF-32LE" | "UTF-32BE" => decode_unicode(b, enc).is_ok(),
-        _ => true,
+        _ => mb_struct_valid(mb_kind(enc), b),
     }
+}
+/// Onigmo structural validity for the Shift_JIS and EUC families: every byte >= 0x80
+/// must start a complete multibyte character (Shift_JIS also has the 0xA1..0xDF kana).
+fn mb_struct_valid(k: MbKind, b: &[u8]) -> bool {
+    if !matches!(k, MbKind::Sjis | MbKind::EucJp | MbKind::Euc2) {
+        return true;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let n = kind_char_len(k, b, i);
+        if n == 1 && c >= 0x80 && !(k == MbKind::Sjis && (0xa1..=0xdf).contains(&c)) {
+            return false;
+        }
+        i += n;
+    }
+    true
 }
 fn s_valid_encoding(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     Ok(bool_v(enc_valid(bytes(s), str_enc(s))))
@@ -3261,6 +3432,8 @@ fn encode_args(th: &mut Thread, s: Value, a: &[Value]) -> R<(u64, u64, Option<Va
 }
 /// Encoding.default_internal (u64::MAX = nil).
 pub static DEF_INT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Encoding.default_external.
+pub static DEF_EXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(ENC_UTF8);
 fn s_encode(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (dst, src, kw) = encode_args(th, s, a)?;
     let b = bytes(s).clone();
@@ -3442,7 +3615,18 @@ pub fn init() {
     def_s(st, "new", -1, s_new_s);
     def_private(st, "initialize", -1, s_init);
     def_private(st, "initialize_copy", 1, s_replace);
-    def_s(st, "try_convert", 1, |th, _, a, _| Ok(if is_string(a[0]) { a[0] } else { call_opt(th, a[0], sym::TO_STR, &[])?.unwrap_or(Value::NIL) }));
+    def_s(st, "try_convert", 1, |th, _, a, _| {
+        if is_string(a[0]) {
+            return Ok(a[0]);
+        }
+        match call_opt(th, a[0], sym::TO_STR, &[])? {
+            Some(r) if !r.is_nil() && !is_string(r) => {
+                let (c, rc) = (class_name(obj_class(a[0])), class_name(obj_class(r)));
+                Err(th.type_error(format!("can't convert {c} to String ({c}#to_str gives {rc})")))
+            }
+            r => Ok(r.unwrap_or(Value::NIL)),
+        }
+    });
     for (n, ar, f) in [
         ("to_s", 0, s_to_s as RFn),
         ("to_str", 0, s_to_s),
@@ -3469,6 +3653,7 @@ pub fn init() {
         ("[]=", -1, s_aset),
         ("slice!", -1, s_slice_bang),
         ("byteslice", -1, s_byteslice),
+        ("crypt", 1, s_crypt),
         ("byteindex", -1, s_byteindex),
         ("byterindex", -1, s_byterindex),
         ("getbyte", 1, s_getbyte),
@@ -3635,13 +3820,20 @@ pub fn init() {
     def_s(ec, "name_list", 0, |_, _, _, _| Ok(ary_collect(ENCODINGS.iter().flat_map(|e| std::iter::once(e.name).chain(e.aliases.iter().copied())).map(str_from))));
     def_s(ec, "aliases", 0, |th, _, _, _| { let h = hash_new(); for e in ENCODINGS { for a in e.aliases { hash_set(th, h, str_from(*a), str_from(e.name))?; } } Ok(h) });
     def_s(ec, "locale_charmap", 0, |_, _, _, _| Ok(str_from("UTF-8")));
-    def_s(ec, "compatible?", 2, |_, _, a, _| {
-        let enc_of = |v: Value| -> Option<u64> { if is_string(v) { Some(str_enc(v)) } else if let Some(i) = enc_obj_index(v) { Some(i) } else if v.is_static_sym() || is_kind(v, Kind::Symbol) { Some(ENC_ASCII) } else if is_regexp(v) { None } else { None } };
-        let (x, y) = match (enc_of(a[0]), enc_of(a[1])) { (Some(x), Some(y)) => (x, y), _ => return Ok(Value::NIL) };
+    def_s(ec, "compatible?", 2, |th, _, a, _| {
+        let mut re_encs = [None, None];
+        for k in 0..2 {
+            if is_regexp(a[k]) {
+                let e = call_str(th, a[k], "encoding", &[])?;
+                re_encs[k] = enc_obj_index(e);
+            }
+        }
+        let enc_of = |k: usize| -> Option<u64> { let v = a[k]; if is_string(v) { Some(str_enc(v)) } else if let Some(i) = enc_obj_index(v) { Some(i) } else if v.is_static_sym() || is_kind(v, Kind::Symbol) { Some(ENC_ASCII) } else { re_encs[k] } };
+        let (x, y) = match (enc_of(0), enc_of(1)) { (Some(x), Some(y)) => (x, y), _ => return Ok(Value::NIL) };
         if x == y { return Ok(enc_object(x)); }
         let (s0, s1) = (is_string(a[0]), is_string(a[1]));
         if s1 && str_bytes(a[1]).is_empty() { return Ok(enc_object(x)); }
-        if s0 && str_bytes(a[0]).is_empty() { return Ok(enc_object(if enc_info(x).ascii && str_bytes(a[1]).is_ascii() { x } else { y })); }
+        if s0 && s1 && str_bytes(a[0]).is_empty() { return Ok(enc_object(if enc_info(x).ascii && str_bytes(a[1]).is_ascii() { x } else { y })); }
         if !enc_info(x).ascii || !enc_info(y).ascii { return Ok(Value::NIL); }
         if !s1 && y == ENC_ASCII { return Ok(enc_object(x)); }
         if !s0 && x == ENC_ASCII { return Ok(enc_object(y)); }
@@ -3655,7 +3847,7 @@ pub fn init() {
     const_set(ec, intern("UNICODE_VERSION"), freeze(str_from_vec(b"17.0.0".to_vec(), ENC_ASCII)));
     // recorded (reported back, used by Integer#chr); the IO layer still assumes UTF-8
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static DEF_EXT: AtomicU64 = AtomicU64::new(ENC_UTF8);
+    let _: &AtomicU64 = &DEF_EXT;
     def_s(ec, "default_external", 0, |_, _, _, _| Ok(enc_object(DEF_EXT.load(Relaxed))));
     def_s(ec, "default_internal", 0, |_, _, _, _| Ok(match DEF_INT.load(Relaxed) { u64::MAX => Value::NIL, e => enc_object(e) }));
     def_s(ec, "default_external=", 1, |th, _, a, _| {

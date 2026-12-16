@@ -9,9 +9,12 @@ pub type AllocFn = fn(&mut Thread, Value) -> R;
 
 #[repr(C)]
 pub struct RClass {
-    pub b: RBasic,
+    pub h: Header,
+    /// Class-level ivar spill buffer (same place as `RObject::ivars`).
+    pub ivars: Value,
     pub d: *mut ClassData,
 }
+const _: () = assert!(std::mem::offset_of!(RClass, ivars) == crate::obj::OBJ_IVARS_OFFSET);
 
 #[derive(Default)]
 pub struct ClassData {
@@ -42,6 +45,9 @@ pub struct ClassData {
     pub init_serial: u64,
     /// Modules that extended / were included into: used by `included_modules`.
     pub serial: u64,
+    /// Plain-object instances allocated while the class had no known ivars
+    /// (obj.rs `class_obj_cap`: only the first one gets the generous guess).
+    pub ivless_allocs: u32,
 }
 
 impl ClassData {
@@ -52,13 +58,43 @@ impl ClassData {
         for x in self.mtable.values().chain(self.consts.values()).chain(self.cvars.values()) {
             v.visit_value(*x);
         }
-        for x in self.includes.iter().chain(self.prepends.iter()).chain(self.anc.iter()).chain(self.subclasses.iter()) {
+        // `subclasses` is weak (as in CRuby): pruned by `subclasses_weak` after each
+        // collection, so anonymous subclasses can be collected (compat4).
+        for x in self.includes.iter().chain(self.prepends.iter()).chain(self.anc.iter()) {
             v.visit_value(*x);
         }
         for x in self.mcache.values() {
             v.visit_value(*x);
         }
         v.visit_value(self.init_me);
+    }
+}
+
+/// Every heap-allocated `ClassData` (stable Box addresses) whose `subclasses` list is
+/// pruned after each collection; entries are removed when the class is finalized.
+static CLASS_DATAS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static CLASS_WEAK_ONCE: std::sync::Once = std::sync::Once::new();
+fn lock_class_datas() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    CLASS_DATAS.lock().unwrap_or_else(|e| e.into_inner())
+}
+unsafe fn subclasses_weak(cx: &jdruby_gc::WeakCtx) {
+    let all: Vec<usize> = lock_class_datas().clone();
+    for p in all {
+        let d = &mut *(p as *mut ClassData);
+        d.subclasses.retain(|&s| cx.is_alive(s));
+        for s in d.subclasses.iter_mut() {
+            *s = cx.forwarded(*s);
+        }
+    }
+}
+pub(crate) fn register_class_data(d: *mut ClassData) {
+    CLASS_WEAK_ONCE.call_once(|| jdruby_gc::add_weak_callback(subclasses_weak));
+    lock_class_datas().push(d as usize);
+}
+pub(crate) fn unregister_class_data(d: *mut ClassData) {
+    let mut g = lock_class_datas();
+    if let Some(i) = g.iter().rposition(|&p| p == d as usize) {
+        g.swap_remove(i);
     }
 }
 
@@ -103,6 +139,7 @@ pub fn class_alloc(superclass: Value, module: bool) -> Value {
         ..Default::default()
     });
     unsafe { (*(v.as_ptr() as *mut RClass)).d = Box::into_raw(d) };
+    register_class_data(unsafe { (*(v.as_ptr() as *mut RClass)).d });
     if superclass.is_heap() {
         class_push(superclass, |d| &mut d.subclasses, v);
         // A subclass of a class with a singleton class gets its own metaclass
@@ -187,6 +224,13 @@ pub fn superclass_of(c: Value) -> Value {
 
 /// Singleton class, created on demand. `None` for immediates that cannot
 /// have one (Integer, Float, Symbol). nil/true/false return their class.
+/// `JDRUBY_SINGLETON_BUMP=1`: every new singleton class bumps the global
+/// method and hierarchy serials (the old behaviour; kill switch).
+fn singleton_bump() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_SINGLETON_BUMP").is_ok_and(|v| v == "1"))
+}
+
 pub fn singleton_class_of(obj: Value) -> Option<Value> {
     let vm = vm();
     if !obj.is_heap() {
@@ -231,10 +275,18 @@ pub fn singleton_class_of(obj: Value) -> Option<Value> {
     unsafe { (*(sc.as_ptr() as *mut RClass)).d = Box::into_raw(d) };
     let h = hdr(obj);
     h.class = sc;
-    h.flags |= FL_SINGLETON;
+    jdruby_gc::fl_set(obj, FL_SINGLETON);
     wb(obj, sc);
-    vm.hier_serial += 1;
-    vm.method_serial += 1;
+    // A new singleton class of a plain object changes no other class's
+    // ancestors or method table: caches keyed by the object's old class
+    // simply miss on the new one. Rails creates several per request, and a
+    // global bump flushed every ancestors list, per-class method cache and
+    // call cache (yj3: ~15k find_method + ~900 MRO rebuilds per request).
+    // Classes and modules keep the bump (their metaclass chain).
+    if k == Kind::Class as u8 || k == Kind::Module as u8 || singleton_bump() {
+        vm.hier_serial += 1;
+        vm.method_serial += 1;
+    }
     Some(sc)
 }
 
@@ -335,12 +387,30 @@ pub fn is_a(obj: Value, c: Value) -> bool {
     let k = class_of(obj);
     k == c || class_includes(k, c)
 }
-fn hier_changed() {
+/// `m` (and its ancestors) was inserted into an ancestor chain (include,
+/// extend, prepend): method resolution can change only for the names those
+/// modules define, so only the compiled units depending on those names are
+/// invalidated (rt18; `extend JDRuby::Annotations` used to invalidate every
+/// unit). Core-operator assumptions are keyed by redefinition bit, not by
+/// name, and an inserted module may shadow an inherited builtin operator
+/// (`!` of BasicObject): a module defining any operator invalidates all.
+fn hier_changed_for(m: Value) {
     let vm = vm();
     vm.hier_serial += 1;
     vm.method_serial += 1;
     vm.const_serial += 1;
-    crate::assume::all_changed();
+    let mut names: Vec<u64> = Vec::new();
+    for &a in ancestors(m) {
+        names.extend(cdata(a).mtable.keys().copied());
+    }
+    const OPS: &[&str] = &["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "[]", "[]=", "<<", "!"];
+    if names.iter().any(|&n| OPS.contains(&sym_str(Value(n)))) {
+        crate::assume::all_changed();
+        return;
+    }
+    for n in names {
+        crate::assume::resolution_changed(Value(n));
+    }
 }
 pub fn include_module(th: &mut Thread, c: Value, m: Value) -> R<()> {
     if !is_module(m) {
@@ -353,7 +423,7 @@ pub fn include_module(th: &mut Thread, c: Value, m: Value) -> R<()> {
         return Ok(());
     }
     class_push(c, |d| &mut d.includes, m);
-    hier_changed();
+    hier_changed_for(m);
     Ok(())
 }
 pub fn prepend_module(th: &mut Thread, c: Value, m: Value) -> R<()> {
@@ -364,7 +434,7 @@ pub fn prepend_module(th: &mut Thread, c: Value, m: Value) -> R<()> {
         return Ok(());
     }
     class_push(c, |d| &mut d.prepends, m);
-    hier_changed();
+    hier_changed_for(m);
     if vm().booted {
         crate::assume::prepended(c, m);
     }
@@ -385,6 +455,7 @@ pub fn me_new(owner: Value, name: Value, kind: MeKind, visi: Visi) -> Value {
     m.orig_name = name;
     m.kind = kind;
     m.visi = visi;
+    m.blk_ok = false;
     m.arity = -1;
     m.func = crate::call::builtin_tramp;
     m.cref = Value::NIL;
@@ -403,11 +474,15 @@ pub fn me_dup(me: Value) -> Value {
     m.meta = o.meta;
     m.cref = o.cref;
     m.extra = o.extra;
+    m.blk_ok = o.blk_ok;
     v
 }
 /// Installs a method entry in `c`'s own table.
 pub fn add_method(c: Value, name: Value, me: Value) {
     let vm = vm();
+    if dstats_on() {
+        dstats_add_method(c, name);
+    }
     cdata(c).mtable.insert(name.0, me);
     wb(c, me);
     vm.method_serial += 1;
@@ -433,16 +508,203 @@ pub fn add_method(c: Value, name: Value, me: Value) {
     }
 }
 
+// Per-class method caches (`mcache`) hold method entries, not code, so a
+// `method_serial` bump that only swaps code (a tier-2 install: call caches
+// must refill to see the new code pointer) need not flush them (yj3: ~500
+// installs per Rails server run each flushed every class's cache).
+// MT_ALIAS = newest method_serial known to have the method tables of epoch
+// MT_EPOCH; any other bump starts a new epoch at the next lookup.
+static MT_ALIAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Epoch of the method tables (key of the per-class method caches).
+#[inline]
+fn mtable_epoch() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = vm().method_serial;
+    if s != MT_ALIAS.load(Relaxed) {
+        MT_EPOCH.fetch_add(1, Relaxed);
+        MT_ALIAS.store(s, Relaxed);
+    }
+    MT_EPOCH.load(Relaxed)
+}
+
+/// Bumps `method_serial` for a change of method CODE only (no method table
+/// or hierarchy change): call caches refill, per-class method caches stay.
+/// `JDRUBY_CODE_BUMP_FLUSH=1`: flush those too (old behaviour).
+pub fn code_bump() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static FLUSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let v = vm();
+    let clean = v.method_serial == MT_ALIAS.load(Relaxed) && !*FLUSH.get_or_init(|| std::env::var("JDRUBY_CODE_BUMP_FLUSH").is_ok_and(|v| v == "1"));
+    v.method_serial += 1;
+    if clean {
+        MT_ALIAS.store(v.method_serial, Relaxed);
+    }
+}
+
+// cg27: `JDRUBY_DISPATCH_STATS=1` counters, printed at exit by the driver:
+// [0] per-class method cache misses (ancestor walks), [1] find_method
+// calls, [2] call-site cache misses in `call::dispatch`, [3] epochs.
+pub static DSTATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static DSTATS_ADD: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+#[inline]
+pub fn dstats_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_DISPATCH_STATS").is_ok_and(|v| v != "0"))
+}
+#[cold]
+fn dstats_add_method(c: Value, name: Value) {
+    let k = format!("{}#{}", class_name_opt(c).unwrap_or_else(|| "?".into()), crate::sym::sym_str(name));
+    *DSTATS_ADD.lock().unwrap().get_or_insert_with(Default::default).entry(k).or_insert(0) += 1;
+}
+static DSTATS_MISS: std::sync::Mutex<Option<std::collections::HashMap<(u8, u64), u64>>> = std::sync::Mutex::new(None);
+/// A `call::dispatch` lookup that the site cache did not answer: no cache
+/// (runtime funcall), an empty cache, or a filled one that missed.
+#[cold]
+pub fn dstats_site_miss(cls: Value, name: Value, null: bool, filled: bool, caller: &dyn Fn() -> String) {
+    DSTATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let k = if null { 0 } else if filled { 2 } else { 1 };
+    *DSTATS_MISS.lock().unwrap().get_or_insert_with(Default::default).entry((k, name.0)).or_insert(0) += 1;
+    if null {
+        // receiver class + caller (innermost frame: builtin or Ruby method)
+        let mut g = DSTATS_NC.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        let key = (cls.0, name.0, caller());
+        if let Some(e) = m.get_mut(&key) {
+            e.1 += 1;
+        } else {
+            let cn = class_name_opt(real_class_of_class(cls)).unwrap_or_else(|| "?".into());
+            m.insert(key.clone(), (cn, 1));
+        }
+    }
+}
+fn real_class_of_class(c: Value) -> Value {
+    let mut c = c;
+    while cdata(c).singleton && cdata(c).superclass.is_heap() {
+        c = cdata(c).superclass;
+    }
+    c
+}
+type NcMap = std::collections::HashMap<(u64, u64, String), (String, u64)>;
+static DSTATS_NC: std::sync::Mutex<Option<NcMap>> = std::sync::Mutex::new(None);
+/// The counters as one report (`JDRUBY_DISPATCH_STATS`).
+pub fn dispatch_stats_report() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut s = format!(
+        "jdruby dispatch: mcache misses {} find_method {} site misses {} epochs {} method_serial {}\n",
+        DSTATS[0].load(Relaxed),
+        DSTATS[1].load(Relaxed),
+        DSTATS[2].load(Relaxed),
+        MT_EPOCH.load(Relaxed),
+        vm().method_serial
+    );
+    if let Some(m) = DSTATS_MISS.lock().unwrap().as_ref() {
+        for (k, what) in [(0u8, "no cache"), (1, "empty cache"), (2, "filled cache missed")] {
+            let mut v: Vec<_> = m.iter().filter(|e| e.0 .0 == k).map(|e| (e.0 .1, *e.1)).collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            s.push_str(&format!("jdruby dispatch: site miss, {what}: {} total; top:\n", v.iter().map(|x| x.1).sum::<u64>()));
+            for (n, c) in v.iter().take(15) {
+                s.push_str(&format!("  {c:9} {}\n", crate::sym::sym_str(Value(*n))));
+            }
+        }
+    }
+    if let Some(m) = DSTATS_NC.lock().unwrap().as_ref() {
+        let mut v: Vec<_> = m.iter().map(|(k, e)| (format!("{}#{} from {}", e.0, crate::sym::sym_str(Value(k.1)), k.2), e.1)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        s.push_str("jdruby dispatch: no-cache lookups by receiver class and caller; top:\n");
+        for (k, c) in v.iter().take(50) {
+            s.push_str(&format!("  {c:9} {k}\n"));
+        }
+    }
+    if let Some(m) = DSTATS_ADD.lock().unwrap().as_ref() {
+        let mut v: Vec<_> = m.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        s.push_str(&format!("jdruby dispatch: add_method {} distinct, {} total; top:\n", v.len(), v.iter().map(|x| *x.1).sum::<u64>()));
+        for (k, n) in v.iter().take(30) {
+            s.push_str(&format!("  {n:8} {k}\n"));
+        }
+    }
+    s
+}
+
 /// Looks up `name` along the ancestors of `c`. Returns the method entry or
 /// `None` (also for undefined methods).
 pub fn find_method(c: Value, name: Value) -> Option<Value> {
-    let serial = vm().method_serial;
+    let serial = mtable_epoch();
+    if dstats_on() {
+        DSTATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let gi = gmc_index(c, name);
+    if gmc_on() {
+        let e = unsafe { &(*GMC.0.get())[gi] };
+        if e[0] == c.0 && e[1] == name.0 && e[2] == serial {
+            return Some(Value(e[3]));
+        }
+    }
+    let r = find_method_pc(c, name, serial);
+    if let Some(m) = r {
+        if gmc_on() {
+            gmc_fill(gi, c, name, serial, m);
+        }
+    }
+    r
+}
+
+// cg27: global method cache in front of the per-class caches: a
+// direct-mapped table of [class, name, method-table epoch, method entry].
+// Runtime funcalls, operator slow paths and polymorphic sites (75% of the
+// lookups that miss a call-site cache on the Rails server) look up here
+// first. Weak: a GC callback drops entries whose class or entry died and
+// forwards moved ones. `JDRUBY_GMC=0` disables it.
+const GMC_N: usize = 4096;
+struct Gmc(std::cell::UnsafeCell<[[u64; 4]; GMC_N]>);
+unsafe impl Sync for Gmc {}
+static GMC: Gmc = Gmc(std::cell::UnsafeCell::new([[0; 4]; GMC_N]));
+static GMC_ONCE: std::sync::Once = std::sync::Once::new();
+#[inline]
+fn gmc_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| !std::env::var("JDRUBY_GMC").is_ok_and(|v| v == "0"))
+}
+#[inline]
+fn gmc_index(c: Value, name: Value) -> usize {
+    let h = (c.0 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (name.0.wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
+    (h >> 52) as usize & (GMC_N - 1)
+}
+#[inline]
+fn gmc_fill(i: usize, c: Value, name: Value, serial: u64, m: Value) {
+    GMC_ONCE.call_once(|| jdruby_gc::add_weak_callback(gmc_weak));
+    unsafe { (*GMC.0.get())[i] = [c.0, name.0, serial, m.0] };
+}
+unsafe fn gmc_weak(cx: &jdruby_gc::WeakCtx) {
+    for e in (*GMC.0.get()).iter_mut() {
+        if e[0] == 0 {
+            continue;
+        }
+        let (c, n, m) = (Value(e[0]), Value(e[1]), Value(e[3]));
+        if !cx.is_alive(c) || !cx.is_alive(n) || !cx.is_alive(m) {
+            *e = [0; 4];
+        } else {
+            e[0] = cx.forwarded(c).0;
+            e[1] = cx.forwarded(n).0;
+            e[3] = cx.forwarded(m).0;
+        }
+    }
+}
+
+/// `find_method` below the global cache: the per-class cache, then the
+/// ancestor walk.
+fn find_method_pc(c: Value, name: Value, serial: u64) -> Option<Value> {
     let d = cdata(c);
     if d.mcache_serial != serial {
         d.mcache.clear();
         d.mcache_serial = serial;
     } else if let Some(&m) = d.mcache.get(&name.0) {
         return if m == Value::FALSE { None } else { Some(m) };
+    }
+    if dstats_on() {
+        DSTATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let mut found = Value::FALSE;
     for &a in ancestors(c) {
@@ -590,18 +852,39 @@ pub fn autoload_in_progress_elsewhere(owner: Value, name: Value) -> bool {
 /// its feature neither provided nor being required (CRuby autoload_defined_p).
 pub fn autoload_pending(owner: Value, name: Value) -> bool {
     match cdata(owner).autoload.get(&name.0) {
+        // being loaded by ANOTHER thread: defined (it will be once that require ends;
+        // CRuby defined?(A::B) is "constant" there; compat5_autoload_race_paths.rb)
+        Some(_) if autoload_in_progress_elsewhere(owner, name) => true,
         Some(path) => !autoload_in_progress(owner, name) && !resolve_feature(path).is_some_and(|f| feature_provided(&f)),
         None => false,
     }
 }
+/// Number of autoloads running (fast check for the constant-lookup paths).
+pub static AUTOLOADS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn autoloads_active() -> bool {
+    AUTOLOADS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
 pub fn autoload_begin(owner: Value, name: Value) {
     AUTOLOADING.lock().unwrap().push((owner.0, name.0, crate::sched::sched_current().0));
+    AUTOLOADS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 pub fn autoload_end(owner: Value, name: Value) {
     let mut v = AUTOLOADING.lock().unwrap();
     if let Some(i) = v.iter().rposition(|&e| (e.0, e.1) == (owner.0, name.0)) {
         v.remove(i);
+        AUTOLOADS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
+    drop(v);
+    // constant caches filled while the file was loading are dropped
+    vm().const_serial += 1;
+}
+/// CRuby: while thread T runs the autoload of owner::name, the constant is visible only
+/// to T; other threads wait until the require finished, then read it again.
+pub fn autoload_wait_visible(th: &mut Thread, owner: Value, name: Value) -> R<()> {
+    if autoloads_active() && autoload_in_progress_elsewhere(owner, name) {
+        crate::sched::sched_wait(th, &mut || !autoload_in_progress_elsewhere(owner, name), None)?;
+    }
+    Ok(())
 }
 /// `Module#const_added(name)` after a Ruby-level constant definition (X = v, class X,
 /// module X, const_set, autoload). Called before `inherited` for `class X < S` (CRuby).
@@ -684,8 +967,20 @@ fn set_module_name_d(val: Value, full: String, parent: Value, depth: u32) {
     }
 }
 /// Constant along the ancestors of `c` (then Object for modules).
+/// Ancestors in constant-search order: the class's own constant table comes before its
+/// prepended modules (CRuby keeps the const table on the class, the methods on the origin).
+pub fn const_chain(c: Value) -> Vec<Value> {
+    let mut a = ancestors(c).to_vec();
+    if a.first() != Some(&c) {
+        if let Some(i) = a.iter().position(|&x| x == c) {
+            let k = a.remove(i);
+            a.insert(0, k);
+        }
+    }
+    a
+}
 pub fn const_lookup(c: Value, name: Value) -> Option<Value> {
-    for &a in ancestors(c) {
+    for a in const_chain(c) {
         if let Some(v) = const_get_own(a, name) {
             return Some(v);
         }
@@ -799,14 +1094,14 @@ pub fn ivar_slot(v: Value, i: usize) -> Option<&'static mut Value> {
     if i < cap {
         return Some(unsafe { &mut *obj_slots(v).add(i) });
     }
-    let b = rbasic(v).ivars;
+    let b = ivbuf_of(v);
     if !b.is_heap() || i - cap >= ivbuf_len(b) {
         return None;
     }
     Some(unsafe { &mut *ivbuf_slots(b).add(i - cap) })
 }
 fn ivar_count(v: Value) -> usize {
-    let b = rbasic(v).ivars;
+    let b = ivbuf_of(v);
     obj_inline_cap(v) + if b.is_heap() { ivbuf_len(b) } else { 0 }
 }
 fn has_ivars(v: Value) -> bool {
@@ -816,13 +1111,18 @@ pub fn ivar_get(v: Value, name: Value) -> Value {
     if !has_ivars(v) {
         return Value::NIL;
     }
-    match cdata(iv_table_class(v)).iv_index.get(&name.0) {
+    let x = match cdata(iv_table_class(v)).iv_index.get(&name.0) {
         Some(&i) => match ivar_slot(v, i as usize) {
             Some(x) if !x.is_undef() => *x,
             _ => Value::NIL,
         },
         None => Value::NIL,
+    };
+    if name == sym::IV_BT && x.is_heap() {
+        // unrendered backtrace of a raise (exc.rs `bt_capture`)
+        return crate::exc::bt_materialize(v, x);
     }
+    x
 }
 pub fn ivar_defined(v: Value, name: Value) -> bool {
     if !has_ivars(v) {
@@ -846,12 +1146,11 @@ pub fn ivar_set_idx(v: Value, i: usize, val: Value) {
         unsafe { *obj_slots(v).add(i) = val };
     } else {
         let j = i - cap;
-        let mut b = rbasic(v).ivars;
+        let mut b = ivbuf_of(v);
         if !b.is_heap() || ivbuf_len(b) <= j {
             let n = if b.is_heap() { ivbuf_len(b) } else { 0 };
             b = ivbuf_grow(b, (j + 1).max(n * 2).max(4));
-            rbasic(v).ivars = b;
-            wb(v, b);
+            set_ivbuf(v, b);
         }
         unsafe { *ivbuf_slots(b).add(j) = val };
         // the spill buffer is its own GC object: barrier on it, not on `v`

@@ -1,0 +1,43 @@
+# yj3: lazy tier-2 install (method entries get compiled code when a call cache
+# refills). Results must equal CRuby in all tiers, across promotion, redefinition,
+# aliasing, tracing on/off and super chains.
+class A
+  def f(x) = x + 1
+  def g(x) = f(x) * 2
+end
+class B < A
+  def f(x) = super + 10
+end
+alias_target = A.instance_method(:f)
+
+def drive(o, n)
+  s = 0
+  n.times { |i| s += o.g(i) }
+  s
+end
+
+a = A.new
+b = B.new
+r = []
+3.times { r << drive(a, 3000) << drive(b, 3000) }
+p r
+class A
+  alias_method :f_old, :f
+  def f(x) = x + 2
+end
+p [drive(a, 3000), drive(b, 3000), a.f_old(1), alias_target.bind(a).call(5)]
+events = []
+tp = TracePoint.new(:call, :return) { |t| events << [t.event, t.method_id] if t.method_id == :f }
+tp.enable
+p [a.g(1), b.g(1)]
+tp.disable
+# (event counts are not printed: JDRUBY_TIER=2 fires no :call events, a known
+# pre-existing gap, cg25 24864)
+p [drive(a, 3000), drive(b, 3000)]
+class B
+  remove_method :f
+end
+p [drive(b, 3000), b.f(1)]
+o = A.new
+def o.f(x) = -x
+p [drive(o, 2000), drive(a, 2000)]

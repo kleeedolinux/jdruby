@@ -79,8 +79,16 @@ module Zlib
   end
 
   class Deflate < ZStream
-    def self.deflate(src, level = DEFAULT_COMPRESSION)
-      Native.deflate(src.to_s, level, MAX_WBITS, DEFAULT_STRATEGY)
+    # with a block, the output is yielded in 16 KB chunks (zlib.c's output buffer) -> nil
+    def self.deflate(src, level = DEFAULT_COMPRESSION, &blk)
+      out = Native.deflate(src.to_s, level, MAX_WBITS, DEFAULT_STRATEGY)
+      return out unless blk
+      i = 0
+      while i < out.bytesize
+        blk.call(out.byteslice(i, 16384))
+        i += 16384
+      end
+      nil
     end
 
     def initialize(level = DEFAULT_COMPRESSION, wbits = MAX_WBITS, memlevel = DEF_MEM_LEVEL, strategy = DEFAULT_STRATEGY)
@@ -90,29 +98,70 @@ module Zlib
       @strategy = strategy || DEFAULT_STRATEGY
     end
 
-    def deflate(src, flush = NO_FLUSH)
-      @in << src.to_s.b if src
-      @total_in += src.to_s.bytesize if src
-      return "".b unless flush == FINISH
-      finish
+    # A real libz stream (Native.deflate_*): output comes out as zlib produces it, so
+    # #flush(SYNC_FLUSH) returns everything compressed so far (rack Deflater streams parts).
+    def deflate(src, flush = NO_FLUSH, &blk)
+      s = src.nil? ? "".b : src.to_s.b
+      return flush_next_out if @finished && s.empty?
+      @total_in += s.bytesize
+      out = flush_next_out + __step(s, flush)
+      @finished = true if flush == FINISH
+      return out unless blk
+      # block form: every full 16 KB of output is yielded (taken out first, so a `break`
+      # leaves the rest buffered for #finish); a FINISH yields the tail too
+      @out = out
+      while @out.bytesize >= 16384 || (flush == FINISH && !@out.empty?)
+        c = @out.byteslice(0, 16384)
+        @out = @out.byteslice(c.bytesize..)
+        blk.call(c)
+      end
+      nil
     end
 
+    # output of << stays buffered until the next #deflate / #flush / #finish (as zlib's)
     def <<(src)
-      deflate(src)
+      s = src.to_s.b
+      @total_in += s.bytesize
+      @out << __step(s, NO_FLUSH)
       self
     end
 
     def finish
-      out = Native.deflate(@in, @level, @wbits, @strategy)
-      @in = "".b
+      return flush_next_out if @finished
+      out = flush_next_out + __step("".b, FINISH)
       @finished = true
-      @total_out += out.bytesize
       out
     end
 
     def flush(flush = SYNC_FLUSH)
-      flush == FINISH ? finish : "".b
+      return "".b if flush == NO_FLUSH
+      flush_next_out + __step("".b, flush)
     end
+
+    def close
+      Native.deflate_end(@h) if @h
+      @h = nil
+      super
+    end
+    alias end close
+
+    def reset
+      Native.deflate_end(@h) if @h
+      @h = nil
+      super
+    end
+
+    def __step(s, flush)
+      @h ||= Native.deflate_new(@level, @wbits, @strategy)
+      o = Native.deflate_step(@h, s, flush)
+      if flush == FINISH
+        Native.deflate_end(@h)
+        @h = nil
+      end
+      @total_out += o.bytesize
+      o
+    end
+    private :__step
 
     def params(level, strategy)
       @level = level
@@ -143,21 +192,23 @@ module Zlib
         blk.call(o) unless o.empty?
         return nil
       end
-      @in << src.to_s.b if src
+      # a real libz stream (Native.inflate_*): every call returns what the input so far
+      # decompresses to (rack's tests inflate a streamed gzip body part by part)
+      s = src.nil? ? "".b : src.to_s.b
       out = "".b
-      unless @in.empty? || @finished
-        begin
-          data, used = Native.inflate(@in, @wbits)
-        rescue BufError
-          # incomplete input: wait for more
-          return buffer ? buffer.replace("") : "".b
+      if @finished
+        @unused = (@unused || "".b) + s unless s.empty?
+      elsif !s.empty? || @h
+        @h ||= Native.inflate_new(@wbits)
+        out, ended, rest = Native.inflate_step(@h, s)
+        @total_in += s.bytesize - rest
+        @total_out += out.bytesize
+        if ended
+          @finished = true
+          @unused = rest > 0 ? s.byteslice(s.bytesize - rest, rest) : nil
+          Native.inflate_end(@h)
+          @h = nil
         end
-        @total_in += used
-        @unused = @in.byteslice(used..)
-        @in = "".b
-        @finished = true
-        @total_out += data.bytesize
-        out = data
       end
       if buffer
         buffer.replace(out)
@@ -186,6 +237,20 @@ module Zlib
     def sync(_src); false; end
     def sync_point?; false; end
     def set_dictionary(dict); dict; end
+
+    def close
+      Native.inflate_end(@h) if @h
+      @h = nil
+      super
+    end
+    alias end close
+
+    def reset
+      Native.inflate_end(@h) if @h
+      @h = nil
+      @unused = nil
+      super
+    end
   end
 
   def self.deflate(src, level = DEFAULT_COMPRESSION)
@@ -389,21 +454,50 @@ module Zlib
       @io = io
       @level = level || DEFAULT_COMPRESSION
       @strategy = strategy || DEFAULT_STRATEGY
-      @buf = "".b
       @closed = false
       @mtime = nil
       @os_code = OS_CODE
+      # streamed: raw deflate data goes to the IO as zlib emits it (header first), so
+      # #flush hands everything written so far to the IO (rack Deflater)
+      @zs = Deflate.new(@level, -MAX_WBITS, DEF_MEM_LEVEL, @strategy)
+      @crc = 0
+      @size = 0
+      @header = false
     end
 
     def write(*strs)
       n = 0
       strs.each do |s|
-        s = s.to_s
-        @buf << s.b
+        s = s.to_s.b
+        @crc = Zlib.crc32(s, @crc)
+        @size += s.bytesize
+        __out(@zs.deflate(s, NO_FLUSH))
         n += s.bytesize
       end
       n
     end
+
+    # the gzip header ("" once written): it goes out in the same io.write as the first
+    # compressed bytes, as CRuby's gzfile buffer does (rack's writer may raise per call)
+    def __header
+      return "".b if @header
+      @header = true
+      flg = 0
+      flg |= 8 if @orig_name
+      flg |= 16 if @comment
+      mtime = (@mtime || Time.now).to_i
+      xfl = @level == BEST_COMPRESSION ? 2 : (@level == BEST_SPEED ? 4 : 0)
+      h = [0x1f, 0x8b, 8, flg, mtime, xfl, @os_code].pack("CCCCVCC")
+      h << @orig_name.b << "\0" if @orig_name
+      h << @comment.b << "\0" if @comment
+      h
+    end
+
+    def __out(data)
+      return if data.empty?
+      @io.write(__header + data)
+    end
+    private :__header, :__out
 
     def <<(s)
       write(s)
@@ -433,22 +527,21 @@ module Zlib
       c
     end
 
-    def flush(_flush = SYNC_FLUSH); self; end
-    def pos; @buf.bytesize; end
+    def flush(flush = SYNC_FLUSH)
+      __out(@zs.flush(flush)) unless flush == NO_FLUSH || @zdone
+      # flush(FINISH) ends the deflate stream: #finish then adds only the footer
+      # (compat5: msgpack packer_spec, a 2nd final block was read as the CRC)
+      @zdone = true if flush == FINISH
+      @io.flush if @io.respond_to?(:flush)
+      self
+    end
+    def pos; @size; end
     alias tell pos
 
     def finish
-      flg = 0
-      flg |= 8 if @orig_name
-      flg |= 16 if @comment
-      mtime = (@mtime || Time.now).to_i
-      xfl = @level == BEST_COMPRESSION ? 2 : (@level == BEST_SPEED ? 4 : 0)
-      header = [0x1f, 0x8b, 8, flg, mtime, xfl, @os_code].pack("CCCCVCC")
-      header << @orig_name.b << "\0" if @orig_name
-      header << @comment.b << "\0" if @comment
-      body = Native.deflate(@buf, @level, -MAX_WBITS, @strategy)
-      trailer = [Zlib.crc32(@buf), @buf.bytesize & 0xffffffff].pack("VV")
-      @io.write(header + body + trailer)
+      body = @zdone ? "".b : @zs.finish
+      @zs.close
+      @io.write(__header + body + [@crc, @size & 0xffffffff].pack("VV"))
       @closed = true
       @io
     end

@@ -67,6 +67,15 @@ pub struct Heap {
     /// The pending sweep follows a full cycle (pacing + page release at its end).
     pub sweep_full: bool,
     pub sweep_live_lines: usize,
+    /// Bytes of large objects marked by the last full cycle (at its end).
+    /// The cycle's live size uses this, not `large_bytes` at the end of the
+    /// lazy sweep, which also holds every large object allocated meanwhile
+    /// (array_ops: "live" 63-78 MB for ~25 MB marked, so the next cycle
+    /// started only at 2x that).
+    pub cycle_live_large: usize,
+    /// `young_large_alloc` as of the last full-cycle slice (large-allocation
+    /// assist, collect.rs `on_slow_path`).
+    pub assist_large0: usize,
     /// A sweep list was set up since the last `trim_free` (collect.rs).
     pub trim_pending: bool,
     /// Sum of used lines over all blocks as of their last sweep.
@@ -116,6 +125,20 @@ pub struct Heap {
     /// it found (`promoted_garbage`: per finished full cycle, bytes).
     pub old_at_cycle: usize,
     pub promoted_garbage: Vec<usize>,
+    /// Bytes freed so far by the running full sweep (blocks + large).
+    pub full_freed: usize,
+    /// Objects promoted by young collections (traced and not aged).
+    pub promoted_objs: u64,
+    /// The last full cycle found much promoted garbage: adaptive tenuring
+    /// (`tenure_all`) stays off until a cycle finds little (collect.rs
+    /// `adapt_tenure`, `sweep_done_full`).
+    pub tenure_block: bool,
+    /// The world is stopped by this heap's holder (`pause_begin`..`pause_end`).
+    pub in_pause: bool,
+    /// Pause time of young pauses since the last young collection ended, and
+    /// when it ended (collect.rs `adapt_young_limit`: young GC CPU share).
+    pub young_gc_acc_ns: u64,
+    pub young_end: Option<std::time::Instant>,
 }
 unsafe impl Send for Heap {}
 
@@ -148,6 +171,8 @@ impl Heap {
             sweep_large: Vec::new(),
             sweep_full: false,
             sweep_live_lines: 0,
+            cycle_live_large: 0,
+            assist_large0: 0,
             trim_pending: false,
             used_lines: 0,
             cycle: crate::collect::Cycle::Idle,
@@ -168,6 +193,12 @@ impl Heap {
             card_tag: 2,
             old_at_cycle: 0,
             promoted_garbage: Vec::new(),
+            full_freed: 0,
+            promoted_objs: 0,
+            tenure_block: false,
+            in_pause: false,
+            young_gc_acc_ns: 0,
+            young_end: None,
             cfg,
         }
     }
@@ -197,12 +228,138 @@ pub const fn young_limit_for(cfg: &Config) -> usize {
 pub struct Index {
     /// Sorted chunk start addresses.
     pub chunks: Vec<usize>,
-    /// Large object start -> size.
+    /// Large object start -> size. Insert/remove through `add_large` /
+    /// `remove_large` (they keep `pages` in step).
     pub large: BTreeMap<usize, usize>,
+    /// 1 MB address granules overlapped by a chunk or a large object.
+    pub pages: PageSet,
+}
+
+/// Prefilter for `Index::find` (conservative stack words: most are small
+/// integers, code and stack addresses): an open-addressing set of 1 MB
+/// granule numbers with a use count each, so a word outside the heap costs
+/// one multiply and one probe instead of a binary search over the chunks
+/// plus a `BTreeMap` range lookup (perf1: `Index::find` 19% self + BTreeMap
+/// 5.4% of the Rails server). Keys are never deleted (count 0 = absent):
+/// the set stays bounded by the address range the heap ever used.
+pub struct PageSet {
+    keys: Vec<usize>,
+    counts: Vec<u32>,
+    used: usize,
+    /// Smallest / largest granule ever added: a word outside is rejected
+    /// with two compares (most stack words: small integers, PIE code and
+    /// stack addresses lie outside the heap's address span).
+    pub(crate) lo: usize,
+    pub(crate) hi: usize,
+}
+
+pub const PAGE_SHIFT: usize = 20;
+
+impl PageSet {
+    pub const fn new() -> PageSet {
+        PageSet { keys: Vec::new(), counts: Vec::new(), used: 0, lo: usize::MAX, hi: 0 }
+    }
+    #[inline(always)]
+    fn slot(k: usize, mask: usize) -> usize {
+        ((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask
+    }
+    /// Is granule `k` (address >> PAGE_SHIFT) in use?
+    #[inline(always)]
+    pub fn contains(&self, k: usize) -> bool {
+        if k < self.lo || k > self.hi {
+            return false;
+        }
+        let n = self.keys.len();
+        if n == 0 {
+            return false;
+        }
+        let mask = n - 1;
+        let mut i = Self::slot(k, mask);
+        loop {
+            let e = self.keys[i];
+            if e == k + 1 {
+                return self.counts[i] != 0;
+            }
+            if e == 0 {
+                return false;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    fn find_slot(&self, k: usize) -> usize {
+        let mask = self.keys.len() - 1;
+        let mut i = Self::slot(k, mask);
+        while self.keys[i] != 0 && self.keys[i] != k + 1 {
+            i = (i + 1) & mask;
+        }
+        i
+    }
+    fn add(&mut self, k: usize) {
+        if (self.used + 1) * 2 > self.keys.len() {
+            let old_k = core::mem::take(&mut self.keys);
+            let old_c = core::mem::take(&mut self.counts);
+            let n = (old_k.len() * 2).max(256);
+            self.keys = vec![0; n];
+            self.counts = vec![0; n];
+            for (j, &e) in old_k.iter().enumerate() {
+                if e != 0 {
+                    let i = self.find_slot(e - 1);
+                    self.keys[i] = e;
+                    self.counts[i] = old_c[j];
+                }
+            }
+        }
+        let i = self.find_slot(k);
+        if self.keys[i] == 0 {
+            self.keys[i] = k + 1;
+            self.used += 1;
+        }
+        self.lo = self.lo.min(k);
+        self.hi = self.hi.max(k);
+        self.counts[i] += 1;
+    }
+    fn remove(&mut self, k: usize) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let i = self.find_slot(k);
+        if self.keys[i] == k + 1 && self.counts[i] != 0 {
+            self.counts[i] -= 1;
+        }
+    }
+    fn add_range(&mut self, a: usize, len: usize) {
+        for k in (a >> PAGE_SHIFT)..=((a + len.max(1) - 1) >> PAGE_SHIFT) {
+            self.add(k);
+        }
+    }
+    fn remove_range(&mut self, a: usize, len: usize) {
+        for k in (a >> PAGE_SHIFT)..=((a + len.max(1) - 1) >> PAGE_SHIFT) {
+            self.remove(k);
+        }
+    }
 }
 
 pub static HEAP: Mutex<Heap> = Mutex::new(Heap::new());
-pub static INDEX: RwLock<Index> = RwLock::new(Index { chunks: Vec::new(), large: BTreeMap::new() });
+pub static INDEX: RwLock<Index> = RwLock::new(Index { chunks: Vec::new(), large: BTreeMap::new(), pages: PageSet::new() });
+/// Writers waiting for `INDEX` (rt24): a concurrent marker holding the read
+/// lock checks this every 64 traced objects and lets the writer in (before:
+/// every 2048, and binary_trees' mutator waited ~100 ms in `grow`).
+pub static INDEX_WRITERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn index_write() -> std::sync::RwLockWriteGuard<'static, Index> {
+    if let Ok(g) = INDEX.try_write() {
+        return g;
+    }
+    INDEX_WRITERS.fetch_add(1, Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    let g = INDEX.write().unwrap_or_else(|e| e.into_inner());
+    INDEX_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    INDEX_WAITS.fetch_add(1, Ordering::Relaxed);
+    INDEX_WRITERS.fetch_sub(1, Ordering::SeqCst);
+    g
+}
+/// Diagnostics: contended `index_write` calls and their wait (census line).
+pub static INDEX_WAIT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static INDEX_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static EXTERNAL: AtomicIsize = AtomicIsize::new(0);
 pub static FLUSHED_OBJECTS: AtomicU64 = AtomicU64::new(0);
 pub static GLOBAL_REMSET: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -235,8 +392,25 @@ impl Index {
         let c = self.chunks[i - 1];
         if a < c + CHUNK_SIZE { Some(c) } else { None }
     }
+    pub fn add_chunk(&mut self, at: usize, c: usize) {
+        self.chunks.insert(at, c);
+        self.pages.add_range(c, CHUNK_SIZE);
+    }
+    pub fn add_large(&mut self, p: usize, size: usize) {
+        self.large.insert(p, size);
+        self.pages.add_range(p, size);
+    }
+    pub fn remove_large(&mut self, p: usize) -> Option<usize> {
+        let sz = self.large.remove(&p)?;
+        self.pages.remove_range(p, sz);
+        Some(sz)
+    }
     /// Object containing `a` (exact start only unless `interior`).
+    #[inline]
     pub unsafe fn find(&self, a: usize, interior: bool) -> Option<*mut Header> {
+        if !self.pages.contains(a >> PAGE_SHIFT) {
+            return None;
+        }
         if self.chunk_of(a).is_some() {
             let b = block_of(a);
             if a - b < DATA_START {
@@ -372,9 +546,9 @@ pub(crate) unsafe fn grow(h: &mut Heap) -> bool {
         h.free.push(b);
     }
     h.stats.peak_heap_bytes = h.stats.peak_heap_bytes.max(h.heap_bytes() as u64);
-    let mut idx = INDEX.write().unwrap_or_else(|e| e.into_inner());
+    let mut idx = index_write();
     let at = idx.chunks.partition_point(|&x| x < c);
-    idx.chunks.insert(at, c);
+    idx.add_chunk(at, c);
     true
 }
 
@@ -533,7 +707,7 @@ pub fn retire(h: &mut Heap, t: *mut Tlab) {
     unsafe {
         close_tlab(t);
         let t = &mut *t;
-        h.stats.allocated_bytes += (t.cursor - t.hole_start) as u64 + (t.ov_cursor - t.ov_start) as u64;
+        h.stats.allocated_bytes += (t.cursor - t.hole_start) as u64 + (t.ov_cursor - t.ov_start) as u64 + t.acc_bytes as u64;
         h.stats.allocated_objects += t.count;
         *t = Tlab::default();
     }
@@ -547,12 +721,46 @@ pub unsafe fn init_obj(p: usize, size: usize, flags: u64, class: Value) -> *mut 
     bm_set(b, OFF_START_BM, granule(p));
     if crate::FINALIZE[(flags & 0xff) as usize].load(Ordering::Relaxed) != 0 {
         *fin_flag(b) = 1;
+        fin_line_set(b, p);
     }
     let h = p as *mut Header;
     (*h).flags = flags & !GC_BITS_MASK;
     (*h).class = class;
     h
 }
+
+/// Line mark of a line handed to a TLAB during concurrent marking (conc.rs
+/// FRESH): nonzero = in use for the allocator, recomputed by the sweep.
+pub(crate) const LM_FRESH: u8 = 2;
+
+/// Tag the lines of `[s, e)` fresh (concurrent marking).
+pub(crate) unsafe fn tag_fresh(s: usize, e: usize) {
+    if e <= s {
+        return;
+    }
+    let b = block_of(s);
+    let lm = line_marks(b);
+    for l in (s - b) / LINE_SIZE..((e - 1 - b) / LINE_SIZE + 1).min(LINES) {
+        *lm.add(l) = LM_FRESH;
+    }
+}
+
+/// Marking starts: what an open TLAB region still hands out is fresh (the
+/// line holding the cursor too: its objects so far are marked by pauses).
+pub(crate) unsafe fn tag_fresh_tlab(t: &Tlab) {
+    if t.limit != 0 && t.cursor < t.limit {
+        tag_fresh(t.cursor, t.limit);
+    }
+    if t.ov_limit != 0 && t.ov_cursor < t.ov_limit {
+        tag_fresh(t.ov_cursor, t.ov_limit);
+    }
+}
+
+/// Lock-free in-block hole switch in `alloc_slow` (set by `init`: off under
+/// stress). Default OFF (JDRUBY_GC_LOCAL_HOLES=1 on): Rails lane A/B 3
+/// rounds was neutral (req/s 51.4/52.0/52.0 vs 52.2/51.4/52.9) and lazy
+/// sweep time rose ~8%.
+pub static LOCAL_HOLES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 #[cold]
 #[inline(never)]
@@ -580,8 +788,27 @@ pub unsafe fn alloc_slow(size: usize, flags: u64, class: Value) -> *mut Header {
             return init_obj(p, size, flags, class);
         }
     }
+    // rt24: the next hole of the TLAB's own block needs no heap lock (only
+    // the owner touches the block; young_alloc was charged when the block
+    // was acquired). The unlock of the heap mutex was 70% of alloc_slow on
+    // Rails. Not during concurrent marking (FRESH tagging) or stress.
+    if size <= MEDIUM_MIN && (*t).block != 0 && LOCAL_HOLES.load(Ordering::Relaxed) && !crate::conc::FRESH.load(Ordering::Relaxed) {
+        (*t).acc_bytes += (*t).cursor - (*t).hole_start;
+        close_tlab(t);
+        (*t).cursor = 0;
+        (*t).limit = 0;
+        (*t).hole_start = 0;
+        if next_hole(t, size, false) {
+            let p = (*t).cursor;
+            (*t).cursor += size;
+            return init_obj(p, size, flags, class);
+        }
+    }
     drain_unmaps(rec);
     let mut g = lock_heap(rec);
+    if (*t).acc_bytes != 0 {
+        g.stats.allocated_bytes += core::mem::take(&mut (*t).acc_bytes) as u64;
+    }
     let h = &mut *g;
     crate::collect::on_slow_path(h);
     if size >= LARGE_MIN {
@@ -593,6 +820,9 @@ pub unsafe fn alloc_slow(size: usize, flags: u64, class: Value) -> *mut Header {
         let b = acquire_block(h, true);
         let (s, e) = (b + DATA_START, b + BLOCK_SIZE);
         prepare_hole(s, e);
+        if crate::conc::FRESH.load(Ordering::Relaxed) {
+            tag_fresh(s, e);
+        }
         (*t).ov_cursor = s + size;
         (*t).ov_limit = e;
         (*t).ov_start = s;
@@ -606,6 +836,9 @@ pub unsafe fn alloc_slow(size: usize, flags: u64, class: Value) -> *mut Header {
         (*t).limit = 0;
         (*t).hole_start = 0;
         if next_hole(t, size, h.cfg.stress) {
+            if crate::conc::FRESH.load(Ordering::Relaxed) {
+                tag_fresh((*t).cursor, (*t).limit);
+            }
             let p = (*t).cursor;
             (*t).cursor += size;
             return init_obj(p, size, flags, class);
@@ -624,13 +857,35 @@ unsafe fn alloc_large(h: &mut Heap, size: usize, flags: u64, class: Value) -> *m
             oom(h, size);
         }
     }
-    let pre = card_prefix(size);
-    let base = large_map(pre + size);
+    // Mapped large objects reserve address space for in-place growth
+    // (`grow_large`): untouched pages cost no memory.
+    let mut reserve = large_reserve(size);
+    let mut pre = card_prefix(reserve);
+    let mut base = if reserve > size { large_map_reserved(pre + reserve, pre + size) } else { core::ptr::null_mut() };
+    if base.is_null() {
+        // no reservation (off, small, or refused: RLIMIT_AS, overcommit
+        // policy): plain mapping, growth copies
+        reserve = size;
+        pre = card_prefix(size);
+        base = large_map(pre + size);
+        if base.is_null() {
+            // address space or commit limit: give back freed mappings still
+            // queued for unmapping, then collect, before failing
+            unmap_pending_now();
+            base = large_map(pre + size);
+            if base.is_null() {
+                crate::collect::collect_locked(h, true);
+                unmap_pending_now();
+                base = large_map(pre + size);
+            }
+        }
+    }
     if base.is_null() {
         oom(h, size);
     }
     let p = base.add(pre) as *mut Header;
     *(base.add(pre - 8) as *mut u64) = pre as u64;
+    *(base.add(pre - 16) as *mut u64) = reserve as u64;
     (*p).flags = (flags & !GC_BITS_MASK) | GC_LARGE;
     (*p).class = class;
     h.large_bytes += size;
@@ -639,13 +894,84 @@ unsafe fn alloc_large(h: &mut Heap, size: usize, flags: u64, class: Value) -> *m
     h.young_large_alloc += size;
     h.stats.allocated_bytes += size as u64;
     h.young_large.push(p as usize);
-    INDEX.write().unwrap_or_else(|e| e.into_inner()).large.insert(p as usize, size);
+    if crate::conc::FRESH.load(Ordering::Relaxed) {
+        crate::conc::fresh_large_add(p as usize);
+    }
+    crate::heap::index_write().add_large(p as usize, size);
     p
 }
 
 pub unsafe fn free_large(p: usize, size: usize) {
     let pre = *((p - 8) as *const u64) as usize;
-    large_unmap((p - pre) as *mut u8, pre + size);
+    let reserve = (*((p - 16) as *const u64) as usize).max(size);
+    large_unmap((p - pre) as *mut u8, pre + reserve);
+}
+
+/// Address space reserved for a large object of `size` bytes: mapped ones
+/// (>= `large_map_min`) get `JDRUBY_GC_LARGE_RESERVE` x their size (default
+/// 16, 1 = off) so `grow_large` can extend them in place (interleaved x3,
+/// box: hash_ops peak 103-105 MB at 4, 88-89 at 8, 87-88 at 16; array_ops
+/// 112-118 at 4, 138-150 at 8 (cycle timing), 94-95 at 16).
+fn large_reserve(size: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let f = *F.get_or_init(|| {
+            if !crate::collect::mem_switch("GROW_IN_PLACE", true) {
+                return 1;
+            }
+            // a finite address-space limit (`ulimit -v`): 16x reservations
+            // would eat it and make unrelated mappings fail (box: libLLVM
+            // could not be loaded under 1.2 GB) -> no reservations
+            if as_limited() {
+                return 1;
+            }
+            std::env::var("JDRUBY_GC_LARGE_RESERVE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(16).clamp(1, 64)
+        });
+        let total = card_prefix(size) + size;
+        if f > 1 && total >= large_map_min() {
+            return (size.saturating_mul(f) + 4095) & !4095;
+        }
+    }
+    size
+}
+
+/// Grow large object `p` to `new_size` bytes in place, inside the address
+/// space reserved at allocation (`large_reserve`). The new bytes read as
+/// zero (never touched), the card bytes of the new part are clean. Same
+/// address, so nothing that refers to `p` changes; false if there is no
+/// room (the caller copies into a new buffer as before).
+pub unsafe fn grow_large(h: &mut Heap, p: usize, new_size: usize) -> bool {
+    let o = p as *mut Header;
+    if (*o).flags & GC_LARGE == 0 {
+        return false;
+    }
+    let reserve = *((p - 16) as *const u64) as usize;
+    let mut idx = crate::heap::index_write();
+    let Some(&size) = idx.large.get(&p) else { return false };
+    if new_size <= size {
+        return new_size == size;
+    }
+    if new_size > reserve || reserve <= size || h.heap_bytes() + (new_size - size) > h.cfg.max_heap {
+        return false;
+    }
+    // the reservation beyond the used part is PROT_NONE (not committed:
+    // `large_map_reserved`): make the new part accessible first
+    let pre = *((p - 8) as *const u64) as usize;
+    if !large_commit(p - pre, pre + size, pre + new_size) {
+        return false;
+    }
+    idx.remove_large(p);
+    idx.add_large(p, new_size);
+    drop(idx);
+    let d = new_size - size;
+    h.large_bytes += d;
+    h.young_alloc += d;
+    h.young_large_alloc += d;
+    h.stats.allocated_bytes += d as u64;
+    h.stats.grown_in_place += 1;
+    h.stats.peak_heap_bytes = h.stats.peak_heap_bytes.max(h.heap_bytes() as u64);
+    true
 }
 
 /// Large objects of at least this many bytes (prefix included) are mapped
@@ -672,12 +998,89 @@ extern "C" {
     fn os_munmap(addr: *mut u8, len: usize) -> i32;
 }
 
+#[cfg(target_os = "linux")]
+extern "C" {
+    #[link_name = "mprotect"]
+    fn os_mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    #[link_name = "getrlimit"]
+    fn os_getrlimit(res: i32, rl: *mut [u64; 2]) -> i32;
+}
+
+/// RLIMIT_AS is finite (`JDRUBY_GC_RESERVE_ULIMIT=1` reserves anyway).
+#[cfg(target_os = "linux")]
+fn as_limited() -> bool {
+    if std::env::var("JDRUBY_GC_RESERVE_ULIMIT").as_deref() == Ok("1") {
+        return false;
+    }
+    let mut rl = [0u64; 2];
+    // RLIMIT_AS = 9; RLIM_INFINITY = u64::MAX
+    unsafe { os_getrlimit(9, &mut rl) == 0 && rl[0] != u64::MAX }
+}
+
+/// Reservations refused once (RLIMIT_AS, container limit): stop trying.
+static RESERVE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reservations made / refused (tests, `JDRUBY_GC_MEMLOG`).
+pub(crate) static RESERVE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Address space for a large object that may grow in place: `total` bytes
+/// reserved PROT_NONE (not committed, so it counts neither against
+/// `vm.overcommit_memory=2`'s commit limit nor as memory), the first `used`
+/// bytes made read-write. Null if the reservation or the commit is refused
+/// (RLIMIT_AS / `ulimit -v`, commit limit): the caller maps `used` plainly.
+unsafe fn large_map_reserved(total: usize, used: usize) -> *mut u8 {
+    #[cfg(target_os = "linux")]
+    {
+        if RESERVE_REFUSED.load(Ordering::Relaxed) || std::env::var_os("JDRUBY_GC_TEST_REFUSE_RESERVE").is_some() {
+            return core::ptr::null_mut();
+        }
+        // PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+        let p = os_mmap(core::ptr::null_mut(), total, 0, 0x02 | 0x20 | 0x4000, -1, 0);
+        if p as isize == -1 {
+            RESERVE_REFUSED.store(true, Ordering::Relaxed);
+            RESERVE_STATS[1].fetch_add(1, Ordering::Relaxed);
+            return core::ptr::null_mut();
+        }
+        if !large_commit(p as usize, 0, used) {
+            os_munmap(p, total);
+            RESERVE_STATS[1].fetch_add(1, Ordering::Relaxed);
+            return core::ptr::null_mut();
+        }
+        RESERVE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        return p;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (total, used);
+        core::ptr::null_mut()
+    }
+}
+
+/// Make bytes `[from, to)` of the reservation at `base` read-write (page
+/// rounded; the page holding `from` is already accessible when `from` > 0).
+unsafe fn large_commit(base: usize, from: usize, to: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let a = (from + 4095) & !4095;
+        let e = (to + 4095) & !4095;
+        return e <= a || os_mprotect((base + a) as *mut u8, e - a, 3) == 0;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (base, from, to);
+        true
+    }
+}
+
 /// Zeroed memory for a large object of `total` bytes (null on failure).
 unsafe fn large_map(total: usize) -> *mut u8 {
     #[cfg(target_os = "linux")]
     if total >= large_map_min() {
         // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
-        let p = os_mmap(core::ptr::null_mut(), total, 3, 0x02 | 0x20, -1, 0);
+        let p = os_mmap(core::ptr::null_mut(), total, 3, 0x02 | 0x20 | 0x4000 /* MAP_NORESERVE */, -1, 0);
         return if p as isize == -1 { core::ptr::null_mut() } else { p };
     }
     std::alloc::alloc_zeroed(large_layout(total))
@@ -703,6 +1106,18 @@ static UNMAP_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// Unmap the queued large objects. Called by a registered mutator thread on
 /// its allocation slow path, without the heap lock and inside a blocking
 /// region, so a pause requested meanwhile does not wait for the syscalls.
+/// Unmap every queued mapping now (allocation failure path: may run inside
+/// the heap lock, so no blocking-state transition).
+fn unmap_pending_now() {
+    #[cfg(target_os = "linux")]
+    {
+        let v = core::mem::take(&mut *lock(&UNMAP));
+        for (b, n) in v {
+            unsafe { os_munmap(b as *mut u8, n) };
+        }
+    }
+}
+
 pub fn drain_unmaps(rec: *mut ThreadRec) {
     #[cfg(target_os = "linux")]
     {
@@ -731,10 +1146,10 @@ pub fn drain_unmaps(rec: *mut ThreadRec) {
 pub const CARD_SHIFT: usize = 9;
 /// Bytes in front of a large object: one card byte per `1 << CARD_SHIFT`
 /// bytes of the object, then the prefix length (u64) right before the
-/// header. Layout: `[cards ...][pad][prefix: u64][object]`.
+/// header. Layout: `[cards ...][pad][reserve: u64][prefix: u64][object]` (reserve = bytes of address space for the object, `grow_large`).
 pub const fn card_prefix(size: usize) -> usize {
     let ncards = (size + (1 << CARD_SHIFT) - 1) >> CARD_SHIFT;
-    (ncards + 8 + 15) & !15
+    (ncards + 16 + 15) & !15
 }
 /// Card byte table of large object `p` (index = (addr - p) >> CARD_SHIFT).
 #[inline(always)]

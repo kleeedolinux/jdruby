@@ -64,6 +64,9 @@ rt_fns! {
     // ---- environments (captured locals) ------------------------------------
     /// (th, parent_env, nslots) -> Env with every slot nil.
     jd_rt_env_new(P, V, I) -> V;
+    /// yj7 (th, buf, parent_env, nslots) -> Env in `buf` (a frame alloca of
+    /// ENV_SLOTS_OFFSET/8 + nslots + 1 words) or on the heap (switch off).
+    jd_rt_env_frame(P, P, V, I) -> V;
 
     // ---- variables ---------------------------------------------------------
     /// (th, self, name, cache: *mut SlotCache)
@@ -138,6 +141,9 @@ rt_fns! {
     jd_rt_range_new(P, V, V, I) -> V;
     /// (th, source: String, options) -> Regexp.
     jd_rt_regexp_new(P, V, I) -> V;
+    /// (th, source, options with jdruby_ir::RE_STATIC) -> the shared frozen
+    /// Regexp of a constant literal (cg23, runtime assume.rs).
+    jd_rt_regexp_lit(P, V, I) -> V;
     /// (th, fr) -> Proc | nil. The block of the current method as an object
     /// (`&blk` parameter, `block_given?`, `proc {}` without block).
     jd_rt_block_proc(P, P) -> V;
@@ -227,7 +233,22 @@ rt_fns! {
     /// else calls `jd_rt_const_get` (which fills the cache). Called once at
     /// module init. Provided by the driver (`jdruby_aot::jd_rt_const_serial`).
     jd_rt_const_serial(P) -> P;
+
+    // ---- yj4/yj5 frame-allocated block literals (JDRUBY_STACK_PROC=1) -------
+    /// (th, fr, code, meta, env, slot: *mut [u8; STACK_PROC_SLOT]) -> Proc
+    /// built in the caller's frame slot (FL_STACK); valid until the call
+    /// it is passed to returns. Never raises.
+    jd_rt_stack_proc_make(P, P, P, P, V, P) -> V;
+    /// (blk) — end of the call a stack proc was made for (CHECK mode).
+    jd_rt_stack_proc_exit(V) -> Void;
+    /// (me, blk) -> blk, or its heap copy unless method entry `me` may
+    /// receive a frame block (call.rs `blk_ok`). Never raises.
+    jd_rt_blk_pass(V, V) -> V;
 }
+
+/// Bytes of the frame slot compiled code reserves per stack-proc literal
+/// (>= size_of RProc, checked by the runtime).
+pub const STACK_PROC_SLOT: usize = 256;
 
 /// Indices into the `jd_rt_core_classes` table.
 pub const CC_INTEGER: usize = 0;

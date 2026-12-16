@@ -41,8 +41,27 @@ impl SymTable {
 
 /// Interns `name`, returning the Symbol value.
 pub fn intern_bytes(b: &[u8]) -> Value {
-    Value::static_sym(table().add(b))
+    // cg27: most runtime interns are `intern("literal")` from builtins on hot
+    // paths (1.7% of Rails CPU in SymTable::add). A direct-mapped cache keyed
+    // by the caller's (pointer, length) skips the hash; the bytes are always
+    // compared, so a reused heap address with other content just misses.
+    let key = b.as_ptr() as usize;
+    let i = ((key >> 3) ^ (key >> 12) ^ b.len()) & (ICACHE_N - 1);
+    let c = unsafe { &mut (*ICACHE.0.get())[i] };
+    if c.0 == key && c.1 == b.len() {
+        let id = c.2;
+        if table().names.get(id as usize).is_some_and(|n| *n == b) {
+            return Value::static_sym(id);
+        }
+    }
+    let id = table().add(b);
+    *c = (key, b.len(), id);
+    Value::static_sym(id)
 }
+const ICACHE_N: usize = 1024;
+struct ICache(std::cell::UnsafeCell<[(usize, usize, u64); ICACHE_N]>);
+unsafe impl Sync for ICache {}
+static ICACHE: ICache = ICache(std::cell::UnsafeCell::new([(0, 0, 0); ICACHE_N]));
 /// Interns `b` in encoding `enc` (an encoding index; 0 = UTF-8). ASCII-only and UTF-8
 /// names share the plain symbol; other non-ASCII names are distinct per encoding.
 pub fn intern_bytes_enc(b: &[u8], enc: u64) -> Value {

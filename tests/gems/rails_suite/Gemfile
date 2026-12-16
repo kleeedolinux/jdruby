@@ -19,6 +19,9 @@ gem "launchy", require: false
 gem "rack-cache", "~> 1.2", require: false
 gem "websocket-client-simple", require: false
 gem "sqlite3", require: false
+# PostgreSQL 16 + libpq installed on the box (compat1; role ubuntu, dbs activerecord_unittest{,2}):
+# actioncable postgresql adapter tests, AR multi_db, railties `-d postgresql` app:update
+gem "pg", "~> 1.1", require: false
 gem "listen", require: false
 # activestorage's test/dummy app has config/initializers/assets.rb (config.assets)
 gem "propshaft"
@@ -35,3 +38,17 @@ gem "connection_pool", "< 3", require: false
 gem "msgpack", ">= 1.7.0", require: false
 gem "bcrypt", "~> 3.1.11", require: false
 gem "json", ">= 2.0.0", "!=2.7.0"
+# activesupport cache behaviors `require "dalli"` (file/memory store tests; memcached itself
+# is absent, so mem_cache_store_test skips)
+gem "dalli", require: false
+# upstream Gemfile has it: activesupport cache_store_setting_test looks up redis_cache_store
+gem "redis", ">= 4.0.1", require: false
+# upstream Gemfile.lock pins 0.8.0; 0.9.x rejects the handshake of actioncable's test
+# connections (no Sec-WebSocket-Version header) -> stream/connection tests fail on any Ruby
+gem "websocket-driver", "0.8.0"
+# upstream Gemfile group :rubocop: railties generator tests run the generated app's
+# bin/rubocop (Gem.bin_path "rubocop" must be in the bundle; compat1)
+gem "rubocop", require: false
+gem "rubocop-rails-omakase", require: false
+# upstream Gemfile: activestorage GCS service tests (gcs_service_test 5 E without it)
+gem "google-cloud-storage", "~> 1.11", require: false

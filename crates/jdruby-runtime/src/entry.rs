@@ -59,8 +59,14 @@ pub unsafe extern "C" fn jd_rt_arity_error(th: *mut ThreadHead, _fr: *mut Frame,
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_poll(th: *mut ThreadHead) -> Value {
-    // bit 0 (INTERRUPT_GC) is owned by JDGC; other bits are ours (none used yet)
+    // bit 0 (INTERRUPT_GC) is owned by JDGC; bit 1 is the green-thread time slice
     jdruby_gc::safepoint(th);
+    if (*th).interrupt & crate::sched::INTERRUPT_TIMESLICE != 0 {
+        let t = Thread::from_head(th);
+        if crate::sched::sched_tick_slow(t).is_err() {
+            return Value::UNDEF;
+        }
+    }
     Value::NIL
 }
 /// Stable pointer to the global method serial (CallCache words[1] check).
@@ -95,6 +101,19 @@ pub unsafe extern "C" fn jd_rt_write_barrier_slot(obj: *mut Header, slot: *mut V
 // ---- environments --------------------------------------------------------------
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_env_new(_th: *mut ThreadHead, parent: Value, n: u64) -> Value {
+    // yj7: a heap Env never has a frame Env parent
+    let parent = crate::call::env_escape(parent);
+    env_heap(parent, n)
+}
+/// yj7: Env for compiled code: in the frame buffer `buf` when stack Envs are on.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_env_frame(th: *mut ThreadHead, buf: *mut Value, parent: Value, n: u64) -> Value {
+    if crate::call::stack_env_on() {
+        return crate::call::stack_env_make(buf, parent, n as usize);
+    }
+    jd_rt_env_new(th, parent, n)
+}
+unsafe fn env_heap(parent: Value, n: u64) -> Value {
     let v = alloc_raw(ENV_SLOTS_OFFSET + 8 * n as usize, Kind::Env, Value::FALSE);
     let e = &mut *(v.as_ptr() as *mut EnvHead);
     e.parent = parent;
@@ -235,10 +254,28 @@ pub fn const_get_lexical(th: &mut Thread, fr: *mut Frame, name: Value) -> R {
         let k = rcref(c).klass;
         if !rcref(c).eval_block {
             if let Some(v) = const_get_own(k, name) {
+                if autoloads_active() && autoload_in_progress_elsewhere(k, name) {
+                    autoload_wait_visible(th, k, name)?;
+                    return const_get_lexical(th, fr, name);
+                }
                 return Ok(v);
             }
+            // another thread runs this autoload: wait for it, then look up again (CRuby's
+            // autoload lock; the check used to sit under `!autoload_in_progress`, which is
+            // false then, so other threads went on outward and got NameError: compat4,
+            // bench/cg27_autoload_race.rb, app_flow StatementCache)
+            if cdata(k).autoload.contains_key(&name.0) && autoload_in_progress_elsewhere(k, name) {
+                autoload_wait_visible(th, k, name)?;
+                return const_get_lexical(th, fr, name);
+            }
             if cdata(k).autoload.contains_key(&name.0) && !autoload_in_progress(k, name) {
-                return const_get_in(th, k, name, true);
+                // CRuby rb_const_lookup: an autoload that did not define the constant in
+                // this scope leaves it undefined here; the lookup goes on (outer scopes,
+                // then the ancestors of the cref class: "declared in parent, defined in
+                // current")
+                if let Some(v) = autoload_load(th, k, name)? {
+                    return Ok(v);
+                }
             }
         }
         c = rcref(c).parent;
@@ -289,7 +326,7 @@ pub fn const_get_in(th: &mut Thread, k: Value, name: Value, exclude_object: bool
     // pending autoload (so Engine's `autoload :Configuration` beats an already loaded
     // Railtie::Configuration further up); scoped lookups (`K::X`) stop at Object.
     let obj = vm().c.object;
-    let mut chain: Vec<Value> = ancestors(k).to_vec();
+    let mut chain: Vec<Value> = crate::class::const_chain(k);
     if !exclude_object && (cdata(k).is_module || cdata(k).singleton) {
         chain.extend(ancestors(obj).iter().copied());
     }
@@ -317,7 +354,15 @@ pub fn const_get_in(th: &mut Thread, k: Value, name: Value, exclude_object: bool
             continue;
         }
         if let Some(v) = const_get_own(a, name) {
+            if autoloads_active() && autoload_in_progress_elsewhere(a, name) {
+                autoload_wait_visible(th, a, name)?;
+                return const_get_in(th, k, name, exclude_object);
+            }
             return Ok(v);
+        }
+        if cdata(a).autoload.contains_key(&name.0) && autoload_in_progress_elsewhere(a, name) {
+            autoload_wait_visible(th, a, name)?;
+            return const_get_in(th, k, name, exclude_object);
         }
         if cdata(a).autoload.contains_key(&name.0) && !autoload_in_progress(a, name) {
             if let Some(v) = autoload_load(th, a, name)? {
@@ -350,13 +395,102 @@ pub unsafe extern "C" fn jd_rt_const_get(th: *mut ThreadHead, fr: *mut Frame, na
         }
     }
     let r = unr(const_get_lexical(t(th), fr, name));
-    if !cache.is_null() && !r.is_undef() && !rcref(cref_of(fr)).dynamic && vm().const_serial == serial {
+    if !cache.is_null() && !r.is_undef() && !rcref(cref_of(fr)).dynamic && vm().const_serial == serial && !autoloads_active() {
         (*cache).words = [serial, r.0];
     }
     r
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_const_get_from(th: *mut ThreadHead, base: Value, name: Value) -> Value {
+    if let Some(v) = gconst_hit(base, name, 1) {
+        return v;
+    }
+    let s0 = vm().const_serial;
+    let v = const_get_from_slow(th, base, name);
+    gconst_fill(base, name, 1, s0, v);
+    v
+}
+// yj3: global constant cache for the uncached `base::Name` / `::Name` reads of
+// tier-2 code (jd_rt_const_get_from/_top: 1.2% of the Rails request path,
+// every read walked const_private_owner + deprecation + the lookup chain).
+// Entry (base, name|kind, const_serial, gc epoch, value). Filled only for a
+// plain hit (the same rule as yj2's per-site ICs in interp ic_const.rs: found
+// in a constant table on the lookup path, no autoload ahead, not private, not
+// deprecated, no const_missing, serial unchanged by the lookup). Any GC bumps
+// the epoch (a dead base can not match after its address is reused); constant
+// set/remove/include/private_constant/deprecate_constant bump const_serial.
+// Kill switch JDRUBY_GCONST_CACHE=0.
+const GCONST_N: usize = 2048;
+struct GConst(std::cell::UnsafeCell<[[u64; 5]; GCONST_N]>);
+unsafe impl Sync for GConst {}
+static GCONST: GConst = GConst(std::cell::UnsafeCell::new([[0; 5]; GCONST_N]));
+static GCONST_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+unsafe fn gconst_weak(_cx: &jdruby_gc::WeakCtx) {
+    GCONST_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+fn gconst_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| {
+        let on = std::env::var("JDRUBY_GCONST_CACHE").map_or(true, |v| v != "0");
+        if on {
+            jdruby_gc::add_weak_callback(gconst_weak);
+        }
+        on
+    })
+}
+#[inline]
+fn gconst_slot(base: Value, name: Value, kind: u64) -> usize {
+    (((base.0 >> 3) ^ (name.0 >> 2) ^ (name.0 >> 13) ^ kind) as usize) & (GCONST_N - 1)
+}
+#[inline]
+fn gconst_hit(base: Value, name: Value, kind: u64) -> Option<Value> {
+    if !gconst_on() {
+        return None;
+    }
+    // Ruby code runs on one OS thread at a time; the GC only bumps the epoch
+    let e = unsafe { &(*GCONST.0.get())[gconst_slot(base, name, kind)] };
+    let ep = GCONST_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    (e[0] == base.0 && e[1] == (name.0 ^ kind) && e[2] == vm().const_serial && e[3] == ep && e[4] != 0).then_some(Value(e[4]))
+}
+fn gconst_fill(base: Value, name: Value, kind: u64, s0: u64, v: Value) {
+    if !gconst_on() || v.is_undef() || v.0 == 0 || vm().const_serial != s0 || !is_class_or_module(base) || autoloads_active() {
+        return;
+    }
+    if const_private_owner(base, name).is_some() || DEPRECATED_CONSTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&(base.0, name.0))) {
+        return;
+    }
+    if !gconst_plain(base, name, kind == 1).is_some_and(|p| p.0 == v.0) {
+        return;
+    }
+    let ep = GCONST_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let e = unsafe { &mut (*GCONST.0.get())[gconst_slot(base, name, kind)] };
+    *e = [base.0, name.0 ^ kind, s0, ep, v.0];
+}
+/// The value a side-effect-free lookup of `k::name` finds (None: it would
+/// need an autoload or const_missing). Same walk as interp ic_const.rs plain().
+fn gconst_plain(k: Value, name: Value, exclude_object: bool) -> Option<Value> {
+    let obj = vm().c.object;
+    let mut chain = const_chain(k);
+    if !exclude_object && (cdata(k).is_module || cdata(k).singleton) {
+        chain.extend(ancestors(obj).iter().copied());
+    }
+    for &a in chain.iter() {
+        if exclude_object && a == obj && k != obj {
+            if const_get_own(obj, name).is_some() || cdata(obj).autoload.contains_key(&name.0) {
+                return None;
+            }
+            continue;
+        }
+        if let Some(v) = const_get_own(a, name) {
+            return Some(v);
+        }
+        if cdata(a).autoload.contains_key(&name.0) {
+            return None;
+        }
+    }
+    None
+}
+unsafe fn const_get_from_slow(th: *mut ThreadHead, base: Value, name: Value) -> Value {
     let th = t(th);
     if !is_class_or_module(base) {
         let s = inspect_str(th, base).unwrap_or_default();
@@ -369,10 +503,26 @@ pub unsafe extern "C" fn jd_rt_const_get_from(th: *mut ThreadHead, base: Value, 
     if const_warn_if_deprecated(th, base, name).is_err() {
         return Value::UNDEF;
     }
-    unr(const_get_in(th, base, name, true))
+    let had_autoload = cdata(base).autoload.contains_key(&name.0);
+    let r = const_get_in(th, base, name, true);
+    // the autoloaded file made the constant private (zeitwerk; compat4)
+    if had_autoload && r.is_ok() && const_private_owner(base, name).is_some() {
+        return unr(private_const_ref(th, base, name));
+    }
+    unr(r)
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_const_get_top(th: *mut ThreadHead, name: Value) -> Value {
+    let obj = vm().c.object;
+    if let Some(v) = gconst_hit(obj, name, 2) {
+        return v;
+    }
+    let s0 = vm().const_serial;
+    let v = const_get_top_slow(th, name);
+    gconst_fill(obj, name, 2, s0, v);
+    v
+}
+unsafe fn const_get_top_slow(th: *mut ThreadHead, name: Value) -> Value {
     let th = t(th);
     if const_private_owner(vm().c.object, name).is_some() {
         return unr(private_const_ref(th, vm().c.object, name));
@@ -492,9 +642,9 @@ pub fn special_frame(th: &Thread, fr: *mut Frame) -> *mut Frame {
     if f.is_null() {
         return f;
     }
-    let fd = unsafe { (*f).data };
-    if is_proc(fd) && !unsafe { (*f).meta.is_null() } && matches!(unsafe { (*(*f).meta).kind }, FuncKind::Block) {
-        let home = rproc(fd).home;
+    // yj8: also binding-eval frames (binding.rs svar_home_of)
+    let home = crate::binding::svar_home_of(f);
+    if home != f {
         let mut g = th.head.frame;
         while !g.is_null() {
             if g == home {
@@ -791,19 +941,24 @@ pub unsafe extern "C" fn jd_rt_str_new(_th: *mut ThreadHead, ptr: *const u8, len
     }
     let v = str_new_class(sl8(ptr, len), enc, vm().c.string);
     // Ruby 3.4+ chilled literal: not frozen, the first mutation warns (deprecated)
-    hdr(v).flags |= FL_CHILLED;
+    if !NO_CHILL.load(std::sync::atomic::Ordering::Relaxed) {
+        jdruby_gc::fl_set(v, FL_CHILLED);
+    }
     v
 }
+/// `--disable-frozen-string-literal` (set by the driver): String literals are
+/// plain mutable Strings, not chilled.
+pub static NO_CHILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Header bits of chilled Strings (literal / Symbol#to_s result), see core string.rs.
 pub const FL_CHILLED: u64 = 1 << 21;
 pub const FL_CHILLED_SYM: u64 = 1 << 22;
 static mut FSTRINGS: Option<crate::fx::FxHashMap<(Vec<u8>, u64), Value>> = None;
+/// The table's values in insertion order: entries are never removed, so a
+/// young collection visits only the ones after the old prefix (rt20: the
+/// 11.6k Rails fstrings cost 0.3-0.5 ms in every young pause).
+static mut FSTRING_ROOTS: jdruby_gc::GenRoots = jdruby_gc::GenRoots::new();
 unsafe fn fstring_roots(v: &mut jdruby_gc::Visitor) {
-    if let Some(m) = (*(&raw const FSTRINGS)).as_ref() {
-        for &x in m.values() {
-            v.visit_value(x);
-        }
-    }
+    (*(&raw mut FSTRING_ROOTS)).visit(v);
 }
 /// Interned frozen String for a `frozen_string_literal` literal: the same
 /// object for equal content and encoding (CRuby fstring table).
@@ -818,7 +973,11 @@ pub fn fstring(b: &[u8], enc: u64) -> Value {
         return v;
     }
     let s = freeze(str_new_class(b, enc, vm().c.string));
+    // compiled literal sites cache this address outside the heap (cg22):
+    // never moved by evacuation; the table root keeps it alive
+    jdruby_gc::pin_permanent(s);
     m.insert((b.to_vec(), enc), s);
+    unsafe { (*(&raw mut FSTRING_ROOTS)).push(s) };
     s
 }
 /// Installed by jdruby-core (string.rs interp_concat): interpolation with encoding
@@ -953,7 +1112,53 @@ pub unsafe extern "C" fn jd_rt_regexp_new(th: *mut ThreadHead, src: Value, opts:
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_block_proc(_th: *mut ThreadHead, fr: *mut Frame) -> Value {
-    frame_block(fr)
+    block_escape(frame_block(fr))
+}
+/// yj4 stack procs, ABI for compiled code (tier 2): with
+/// `jd_rt_stack_proc_on() != 0`, a block literal passed to a call may be
+/// built in an alloca of `size_of::<RProc>()` bytes (8-aligned) by
+/// `jd_rt_stack_proc_make` instead of `jd_rt_make_proc`, passed as `blk`, and
+/// must be closed by `jd_rt_stack_proc_exit` after the call returns (also on
+/// the exception path). A direct (inline-cached) call must pass
+/// `jd_rt_block_escape(blk)` unless `jd_rt_blk_ok(me) != 0`.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_stack_proc_on() -> u64 {
+    stack_proc_on() as u64
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_stack_proc_make(_th: *mut ThreadHead, fr: *mut Frame, code: JdFn, meta: *const FuncMeta, env: Value, slot: *mut RProc) -> Value {
+    const _: () = assert!(std::mem::size_of::<RProc>() <= jdruby_abi::rtfns::STACK_PROC_SLOT);
+    // compiled code may emit stack procs (emit-time switch) while the
+    // runtime switch was never queried: initialise CHECK/whitelist state
+    let _ = stack_proc_on();
+    stack_proc_make(slot, fr, code, meta, env)
+}
+/// (me, blk): `blk` if `me` may receive it as a frame block, else its heap
+/// copy (compiled code calls it when the entry's `blk_ok` byte is clear).
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_blk_pass(me: Value, blk: Value) -> Value {
+    if !is_stack_proc(blk) {
+        return blk;
+    }
+    // (not cached in the byte for compiled entries: a lazy stub's meta is
+    // replaced by the real one, and `&blk` methods depend on Proc#call)
+    if blk_ok(me) {
+        return blk;
+    }
+    note_escape(me);
+    block_escape(blk)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_stack_proc_exit(blk: Value) {
+    stack_proc_exit(blk)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_block_escape(blk: Value) -> Value {
+    block_escape(blk)
+}
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_blk_ok(me: Value) -> u64 {
+    blk_ok(me) as u64
 }
 
 // ---- exceptions ----------------------------------------------------------------------
@@ -1107,13 +1312,18 @@ fn op_call(th: &mut Thread, a: Value, name: Value, args: &[Value]) -> Value {
 fn arith(th: *mut ThreadHead, a: Value, b: Value, op: IntOp, name: Value) -> Value {
     let th = t(th);
     let red = vm().redef;
-    if red & REDEF_INT_ARITH == 0 && is_integer(a) && is_integer(b) {
+    // a zero Integer divisor goes to the method so the backtrace has the
+    // 'Integer#/' frame as in CRuby (compat5)
+    let div0 = matches!(op, IntOp::Div | IntOp::Mod) && int_is_zero(b);
+    if red & REDEF_INT_ARITH == 0 && is_integer(a) && is_integer(b) && !div0 {
         return unr(int_binop(th, op, a, b));
     }
-    if red & REDEF_FLOAT_ARITH == 0 && is_float(a) && (is_float(b) || is_integer(b)) {
+    // a zero divisor of % goes to the method (ZeroDivisionError, CRuby 4.0 flo_mod)
+    let mod0 = op == IntOp::Mod && num_to_f64(b) == Some(0.0);
+    if red & REDEF_FLOAT_ARITH == 0 && is_float(a) && (is_float(b) || is_integer(b)) && !mod0 {
         return float_new(float_binop(op, float_val(a), num_to_f64(b).unwrap()));
     }
-    if red & REDEF_INT_ARITH == 0 && is_integer(a) && is_float(b) {
+    if red & REDEF_INT_ARITH == 0 && is_integer(a) && is_float(b) && !mod0 {
         return float_new(float_binop(op, int_to_f64(a), float_val(b)));
     }
     op_call(th, a, name, &[b])
@@ -1178,6 +1388,15 @@ pub unsafe extern "C" fn jd_rt_op_eq(th: *mut ThreadHead, a: Value, b: Value) ->
     if red & REDEF_FLOAT_CMP == 0 && is_float(a) && is_float(b) {
         return Value::from_bool(float_val(a) == float_val(b));
     }
+    // cg27: String#== of two Strings of the same encoding (the builtin s_eq:
+    // bytes equal; comparable is trivially true) without a method lookup.
+    // REDEF_STRING = String#== redefined; a subclass receiver goes the slow way.
+    if red & REDEF_STRING == 0 && a.is_heap() && b.is_heap() && is_string(a) && is_string(b) && class_of(a) == vm().c.string && str_enc(a) == str_enc(b) {
+        return Value::from_bool(a == b || rstr(a).s == rstr(b).s);
+    }
+    if ident_op(a, sym::EQ) {
+        return Value::from_bool(a == b);
+    }
     op_call(t(th), a, sym::EQ, &[b])
 }
 #[no_mangle]
@@ -1186,7 +1405,41 @@ pub unsafe extern "C" fn jd_rt_op_neq(th: *mut ThreadHead, a: Value, b: Value) -
     if red & REDEF_INT_CMP == 0 && a.is_fixnum() && b.is_fixnum() {
         return Value::from_bool(a != b);
     }
+    if ident_op(a, sym::NEQ) && ident_op(a, sym::EQ) {
+        return Value::from_bool(a != b);
+    }
     op_call(t(th), a, sym::NEQ, &[b])
+}
+
+// cg27: `==` / `!=` whose receiver's method is a builtin with identity
+// semantics (BasicObject#==, Module#==, BasicObject#!= over such an ==):
+// nil, Symbol, Class/Module, plain objects. One (globally cached) lookup, no
+// frame, no invoke (Rails: ~1.5M such calls per server run went through the
+// full dispatch). Off while c_call/c_return are traced. `JDRUBY_IDENT_OP=0`
+// disables.
+static IDENT_FNS: std::sync::OnceLock<[usize; 3]> = std::sync::OnceLock::new();
+pub(crate) fn ident_op(a: Value, name: Value) -> bool {
+    let v = vm();
+    if !v.booted || trace_on(trace_ev::C_CALL | trace_ev::C_RETURN) {
+        return false;
+    }
+    let fns = IDENT_FNS.get_or_init(|| {
+        if std::env::var("JDRUBY_IDENT_OP").is_ok_and(|s| s == "0") {
+            return [0; 3];
+        }
+        let f = |c: Value, n: Value| find_method(c, n).and_then(|m| rme(m).rfn).map_or(0, |f| f as usize);
+        [f(v.c.basic_object, sym::EQ), f(v.c.module, sym::EQ), f(v.c.basic_object, sym::NEQ)]
+    });
+    if fns[0] == 0 {
+        return false;
+    }
+    let Some(me) = find_method(class_of(a), name) else { return false };
+    let m = rme(me);
+    if m.kind != MeKind::Builtin || m.visi != Visi::Public {
+        return false;
+    }
+    let f = m.rfn.map_or(0, |f| f as usize);
+    if name == sym::NEQ { f == fns[2] } else { f == fns[0] || f == fns[1] }
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_op_not(th: *mut ThreadHead, a: Value) -> Value {
@@ -1272,7 +1525,7 @@ macro_rules! syms {
 }
 syms! {
     jd_rt_intern, jd_rt_send, jd_rt_super, jd_rt_yield, jd_rt_make_proc, jd_rt_bind_args, jd_rt_arity_error,
-    jd_rt_poll, jd_rt_env_new, jd_rt_ivar_get, jd_rt_ivar_set, jd_rt_gvar_get, jd_rt_gvar_set, jd_rt_cvar_get,
+    jd_rt_poll, jd_rt_env_new, jd_rt_env_frame, jd_rt_ivar_get, jd_rt_ivar_set, jd_rt_gvar_get, jd_rt_gvar_set, jd_rt_cvar_get,
     jd_rt_cvar_set, jd_rt_const_get, jd_rt_const_get_from, jd_rt_const_get_top, jd_rt_const_set,
     jd_rt_special_get, jd_rt_special_set, jd_rt_def_method, jd_rt_def_smethod, jd_rt_def_class,
     jd_rt_def_module, jd_rt_singleton_class, jd_rt_exec_body, jd_rt_alias, jd_rt_gvar_alias, jd_rt_undef,
@@ -1283,8 +1536,10 @@ syms! {
     jd_rt_op_add, jd_rt_op_sub, jd_rt_op_mul, jd_rt_op_div, jd_rt_op_mod, jd_rt_op_lt, jd_rt_op_le,
     jd_rt_op_gt, jd_rt_op_ge, jd_rt_op_eq, jd_rt_op_neq, jd_rt_op_aref, jd_rt_op_aset, jd_rt_op_lshift,
     jd_rt_op_not, jd_rt_not_implemented, jd_rt_write_barrier, jd_rt_write_barrier_slot, jd_rt_obj_new_c, jd_rt_method_serial,
-    jd_rt_core_classes, jd_rt_const_serial,
+    jd_rt_core_classes, jd_rt_const_serial, jd_rt_regexp_lit,
+    jd_rt_stack_proc_make, jd_rt_stack_proc_exit, jd_rt_blk_pass,
 }
+use crate::assume::jd_rt_regexp_lit;
 
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_not_implemented(th: *mut ThreadHead, ptr: *const u8, len: usize) -> Value {
@@ -1349,6 +1604,11 @@ pub fn shutdown(th: &mut Thread) {
     }
     if std::env::var_os("JDRUBY_MEM_STATS").is_some() {
         eprintln!("{}", jdruby_gc::mem_report());
+    }
+    if std::env::var_os("JDRUBY_ALLOC_STATS").is_some() {
+        // JDRUBY_ALLOC_STATS_TOP=n: number of sites listed (default 30)
+        let top = std::env::var("JDRUBY_ALLOC_STATS_TOP").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        eprint!("{}", jdruby_gc::alloc_stats_report(top));
     }
     if std::env::var_os("JDRUBY_GC_STATS").is_some() {
         let s = jdruby_gc::stats();
@@ -1509,11 +1769,39 @@ pub fn require(th: &mut Thread, name: &str) -> R<bool> {
     };
     wait_feature_lock(th, &path)?;
     circular_warn(th, &path)?;
-    if feature_loaded(&path) {
+    // loaded, or being loaded by this thread (circular require: false, as CRuby)
+    if feature_loaded(&path) || feature_loading(&path) {
         return Ok(false);
     }
-    load_feature(th, &path)?;
+    // CRuby: an absolute (or ./, ../) name is recorded in $LOADED_FEATURES expanded but
+    // not realpath'ed (symlinks kept: zeitwerk); the realpath stays the dedup key
+    let shown = shown_path(name, &path);
+    load_feature_as(th, &path, shown.as_deref().unwrap_or(&path))?;
     Ok(true)
+}
+/// The expanded (lexically normalized, symlinks kept) path of an absolute / `./` / `../`
+/// require name whose file resolved to `real`, when it differs from `real`.
+fn shown_path(name: &str, real: &str) -> Option<String> {
+    use std::path::{Component, Path, PathBuf};
+    let rel = name.starts_with("./") || name.starts_with("../");
+    if !(Path::new(name).is_absolute() || rel) {
+        return None;
+    }
+    let ext = [".rb", ".so", ".bundle"].into_iter().find(|e| real.ends_with(e) && !name.ends_with(e)).unwrap_or("");
+    let given = format!("{name}{ext}");
+    let base = if rel { std::env::current_dir().ok()?.join(&given) } else { PathBuf::from(&given) };
+    let mut out = PathBuf::new();
+    for c in base.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            c => out.push(c.as_os_str()),
+        }
+    }
+    let s = out.to_string_lossy().into_owned();
+    (s != real).then_some(s)
 }
 /// CRuby's verbose-mode warning for requiring a feature this thread is loading.
 fn circular_warn(th: &mut Thread, path: &str) -> R<()> {
@@ -1594,6 +1882,10 @@ static LOADING: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec
 pub fn feature_provided(p: &str) -> bool {
     feature_loading(p) || feature_loaded(p)
 }
+/// Some file is being required right now (by any thread).
+pub fn features_loading() -> bool {
+    !LOADING.lock().unwrap().is_empty()
+}
 pub fn feature_loading(p: &str) -> bool {
     LOADING.lock().unwrap().iter().any(|x| x.0 == p)
 }
@@ -1611,24 +1903,34 @@ fn wait_feature_lock(th: &mut Thread, path: &str) -> R<bool> {
     crate::sched::sched_wait(th, &mut || !feature_loading_elsewhere(path), None)?;
     Ok(true)
 }
-/// Provides `path` and loads it; a failed load un-provides it again (CRuby).
+/// Loads `path` and provides it once the file ran (CRuby: a feature enters
+/// $LOADED_FEATURES after its load; while it runs the loading table marks it, so a file is
+/// not in $LOADED_FEATURES during its own load and its nested requires come first:
+/// zeitwerk reads $LOADED_FEATURES.last after a require). compat3.
 fn load_feature(th: &mut Thread, path: &str) -> R<()> {
-    add_feature(path);
+    load_feature_as(th, path, path)
+}
+/// `load_feature` of the file `path` (realpath: the loading-table / dedup key) recorded in
+/// $LOADED_FEATURES and run as `shown` (compat4).
+fn load_feature_as(th: &mut Thread, path: &str, shown: &str) -> R<()> {
     LOADING.lock().unwrap().push((path.to_string(), crate::sched::sched_current().0));
-    let r = load_file(th, path);
+    let r = load_file(th, shown);
     {
         let mut l = LOADING.lock().unwrap();
         if let Some(i) = l.iter().rposition(|x| x.0 == path) {
             l.remove(i);
         }
     }
-    if r.is_err() {
-        let f = feature_list();
-        let keep: Vec<Value> = ary(f).iter().copied().filter(|&x| !(is_string(x) && rstr(x).s == path.as_bytes())).collect();
-        ary_replace(f, keep);
+    if r.is_ok() && !feature_loaded(path) {
+        add_feature(shown);
+        if shown != path {
+            SHOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(path.to_string(), shown.to_string());
+        }
     }
     r
 }
+/// realpath -> the different path it was recorded under in $LOADED_FEATURES (`load_feature_as`).
+static SHOWN: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
 fn feature_list() -> Value {
     let f = gvar_raw("$LOADED_FEATURES");
     if is_array(f) {
@@ -1641,7 +1943,14 @@ fn feature_list() -> Value {
     }
 }
 fn feature_loaded(p: &str) -> bool {
-    ary(feature_list()).iter().any(|&x| is_string(x) && rstr(x).s == p.as_bytes())
+    let has = |p: &str| ary(feature_list()).iter().any(|&x| is_string(x) && rstr(x).s == p.as_bytes());
+    if has(p) {
+        return true;
+    }
+    // recorded under its non-realpath name, and that entry is still there (code that
+    // deletes it from $LOADED_FEATURES makes the file loadable again, as in CRuby)
+    let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(p).cloned());
+    shown.is_some_and(|s| has(&s))
 }
 fn add_feature(p: &str) {
     ary_push(feature_list(), str_from(p));
@@ -1657,7 +1966,12 @@ pub fn resolve_feature(name: &str) -> Option<String> {
             Some(d) => d.join(&f),
             None => Path::new(&f).to_path_buf(),
         };
-        p.exists().then(|| canon(&p))
+        if let Some(d) = dir {
+            if !lp_may_exist(d, &f) {
+                return None;
+            }
+        }
+        (crate::vfs::exists(&p) || p.exists()).then(|| canon(&p))
     };
     if Path::new(name).is_absolute() || name.starts_with("./") || name.starts_with("../") {
         return exts.iter().find_map(|e| found(None, e));
@@ -1687,7 +2001,7 @@ pub fn resolve_load_path(name: &str) -> Option<String> {
     if is_array(lp) {
         for d in ary(lp).iter().filter(|d| is_string(**d)).map(|&d| str_lossy(d)) {
             let f = Path::new(&d).join(name);
-            if f.is_file() {
+            if crate::vfs::kind(&f.to_string_lossy()) == Some(false) || f.is_file() {
                 return Some(canon(&f));
             }
         }
@@ -1695,7 +2009,81 @@ pub fn resolve_load_path(name: &str) -> Option<String> {
     None
 }
 pub fn canon(p: &std::path::Path) -> String {
+    if let Some(c) = p.to_str().and_then(crate::vfs::canon) {
+        return c;
+    }
+    // cg25: realpath of the directory once per directory (glibc realpath
+    // does one readlink per path component: 38k readlinks per Rails boot),
+    // then only an lstat of the file itself
+    if lp_cache_on() {
+        if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+            // only installed directories (the lp_may_exist rule): app / tmp directories may
+            // be removed and re-created as symlinks while running, which made a cached
+            // realpath stale (compat3's $LOADED_FEATURES attempt broke zeitwerk on it)
+            let ds = dir.to_string_lossy();
+            let installed = ds.contains("/gems/") || ds.contains("/stdlib") || ds.contains("/lib/ruby/");
+            if installed && dir.is_absolute() && name != ".." && name != "." {
+                if let Ok(m) = std::fs::symlink_metadata(p) {
+                    if !m.file_type().is_symlink() {
+                        let mut g = CANON_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+                        let c = g.get_or_insert_with(Default::default).entry(dir.to_path_buf()).or_insert_with(|| std::fs::canonicalize(dir).ok()).clone();
+                        drop(g);
+                        if let Some(c) = c {
+                            return c.join(name).to_string_lossy().into_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
     std::fs::canonicalize(p).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string_lossy().into_owned())
+}
+
+// ---- load-path lookup cache (cg25) ------------------------------------------
+//
+// A Rails boot resolved ~1,700 features with ~30k failed stats: every
+// `require "active_record/x"` stats `<dir>/active_record/x.rb` in each of the
+// ~50 $LOAD_PATH entries before the right one. For INSTALLED directories
+// (paths with /gems/, /stdlib or /lib/ruby/: the same rule as the lazy-def
+// source re-read, crates/jdruby driver.rs `LazySrc::for_file`), the first
+// component of the feature is looked up in a one-time listing of the
+// directory, so a load-path entry without it costs no syscall. App and other
+// directories are stat'ed as before (files may appear while running).
+// Directory realpaths are cached for `canon` (directories are not renamed
+// while a program runs). `JDRUBY_LP_CACHE=0` turns both off.
+
+fn lp_cache_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_LP_CACHE").as_deref() != Ok("0"))
+}
+
+static CANON_DIRS: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>>>> = std::sync::Mutex::new(None);
+#[allow(clippy::type_complexity)]
+static LP_LISTS: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, Option<std::collections::HashSet<std::ffi::OsString>>>>> = std::sync::Mutex::new(None);
+
+/// False when `dir/rel` certainly does not exist (installed `dir` whose
+/// listing lacks the first component of `rel`).
+fn lp_may_exist(dir: &std::path::Path, rel: &str) -> bool {
+    if !lp_cache_on() || crate::vfs::get(&dir.to_string_lossy()).is_some() {
+        return true;
+    }
+    let ds = dir.to_string_lossy();
+    if !(dir.is_absolute() && (ds.contains("/gems/") || ds.contains("/stdlib") || ds.contains("/lib/ruby/"))) {
+        return true;
+    }
+    let first = rel.split('/').next().unwrap_or(rel);
+    if first.is_empty() || first == "." || first == ".." {
+        return true;
+    }
+    let mut g = LP_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let l = g.get_or_insert_with(Default::default).entry(dir.to_path_buf()).or_insert_with(|| {
+        std::fs::read_dir(dir).ok().map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect())
+    });
+    match l {
+        Some(s) => s.contains(std::ffi::OsStr::new(first)),
+        // unreadable / missing: let the stat decide, as before
+        None => true,
+    }
 }
 /// `require_relative`: relative to the file of the calling frame.
 pub fn require_relative(th: &mut Thread, name: &str) -> R<bool> {
@@ -1704,7 +2092,7 @@ pub fn require_relative(th: &mut Thread, name: &str) -> R<bool> {
     let full = base.join(name);
     let s = full.to_string_lossy().into_owned();
     let s = if s.ends_with(".rb") { s } else { format!("{}.rb", s) };
-    if !std::path::Path::new(&s).exists() {
+    if !crate::vfs::exists(std::path::Path::new(&s)) && !std::path::Path::new(&s).exists() {
         // CRuby reports the lexically expanded path (File.expand_path) and sets #path
         let fs = full.to_string_lossy().into_owned();
         let mut parts: Vec<&str> = Vec::new();
@@ -1725,7 +2113,7 @@ pub fn require_relative(th: &mut Thread, name: &str) -> R<bool> {
     let p = canon(std::path::Path::new(&s));
     wait_feature_lock(th, &p)?;
     circular_warn(th, &p)?;
-    if feature_loaded(&p) {
+    if feature_loaded(&p) || feature_loading(&p) {
         return Ok(false);
     }
     load_feature(th, &p)?;
@@ -1782,7 +2170,11 @@ pub fn trace_set(mask: u32, dispatcher: Value) {
         vm().roots[i] = dispatcher;
     }
     let old = TRACE_MASK.swap(mask, SeqCst);
-    if (old == 0) != (mask == 0) {
+    // cg25: on every change, not only 0 <-> non-0: with a tier-neutral
+    // TracePoint already on (Rails dev keeps a :raise one), enabling :line
+    // must still send compiled code back to the interpreter (the hook
+    // decides from the mask which events need that)
+    if old != mask {
         if let Some(h) = TRACE_HOOK.get() {
             h(mask != 0);
         }

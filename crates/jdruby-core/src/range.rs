@@ -22,7 +22,7 @@ fn r_alloc(_th: &mut Thread, c: Value) -> R {
     let o = range_new(Value::NIL, Value::NIL, false);
     hdr(o).class = c;
     wb(o, c);
-    hdr(o).flags &= !FL_FROZEN;
+    jdruby_gc::fl_clear(o, FL_FROZEN);
     Ok(o)
 }
 /// Range#initialize (private): only on an allocated, not yet initialized Range.
@@ -37,7 +37,7 @@ fn r_initialize(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     wb(s, x.beg);
     wb(s, x.end);
     if class_of(s) == vm().c.range {
-        hdr(s).flags |= FL_FROZEN;
+        jdruby_gc::fl_set(s, FL_FROZEN);
     }
     Ok(Value::NIL)
 }
@@ -788,7 +788,7 @@ pub fn init() {
             }
         }),
         ("size", 0, r_size),
-        ("count", -1, |th, s, a, b| if a.is_empty() && b.is_nil() && (is_integer(rr(s).beg) || rr(s).end.is_nil()) { r_size(th, s, a, b) } else { let m = find_method(vm().c.enumerable, intern("count")).unwrap(); invoke(th, s, m, a, b, false) }),
+        ("count", -1, |th, s, a, b| if a.is_empty() && b.is_nil() && (rr(s).beg.is_nil() || rr(s).end.is_nil()) { Ok(float_new(f64::INFINITY)) } else if a.is_empty() && b.is_nil() && (is_integer(rr(s).beg) || rr(s).end.is_nil()) { r_size(th, s, a, b) } else { let m = find_method(vm().c.enumerable, intern("count")).unwrap(); invoke(th, s, m, a, b, false) }),
         ("step", -1, r_step),
         ("%", 1, r_pct),
         ("==", 1, r_eq),

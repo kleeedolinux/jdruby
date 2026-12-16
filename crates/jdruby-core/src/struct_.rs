@@ -56,7 +56,9 @@ fn st_alloc(_th: &mut Thread, c: Value) -> R {
     Ok(typed_new(c, Kind::Struct, Box::new(StructData { vals: vec![Value::NIL; n] })))
 }
 fn current_name(th: &Thread) -> Value {
-    rme(frame_me(th.frame())).name
+    // the defining name: an alias (alias_method :secret?, :secret) keeps the member
+    let me = rme(frame_me(th.frame()));
+    if me.orig_name.is_nil() { me.name } else { me.orig_name }
 }
 fn st_get(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let n = current_name(th);
@@ -187,7 +189,8 @@ fn st_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     with_recursion_guard(th, s, "#<struct #<Class>:...>", |th| {
         let cls = obj_class(s);
         let mut out = String::from("#<struct ");
-        if let Some(n) = class_name_opt(cls) {
+        // rb_struct_inspect: no name for a struct class nested in an anonymous one
+        if let Some(n) = class_name_opt(cls).filter(|n| !n.starts_with('#')) {
             out.push_str(&n);
             out.push(' ');
         }
@@ -517,7 +520,8 @@ pub fn init() {
     def(st, "members", 0, |_, s, _, _| Ok(ary_new(members_of(obj_class(s)))));
     def(st, "==", 1, st_eq);
     def(st, "eql?", 1, d_eql);
-    def(st, "hash", 0, |th, s, _, _| { let a = ary_new(sd(s).vals.clone()); let h = key_hash(th, a, false)?; Ok(Value::fixnum((h >> 2) as i64)) });
+    // rb_struct_hash mixes in the class: equal values of different Struct classes differ
+    def(st, "hash", 0, |th, s, _, _| { let a = ary_new(sd(s).vals.clone()); let h = key_hash(th, a, false)?; Ok(Value::fixnum(((h >> 2) ^ (obj_class(s).0 >> 4)) as i64 & 0x3fff_ffff_ffff_ffff)) });
     def(st, "[]", 1, |th, s, a, _| { let i = idx(th, s, a[0])?; Ok(sd(s).vals[i]) });
     def(st, "[]=", 2, |th, s, a, _| { check_frozen(th, s)?; let i = idx(th, s, a[0])?; sd(s).vals[i] = a[1]; wb(s, a[1]); Ok(a[1]) });
     def(st, "each", 0, |th, s, _, b| { need_block!(th, b, s, "each", &[]); for v in sd(s).vals.clone() { yield1(th, b, v)?; } Ok(s) });

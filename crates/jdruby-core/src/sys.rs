@@ -216,6 +216,16 @@ pub fn cstr_b(s: &[u8]) -> CString {
 pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
     // let other green threads run while this fd has nothing to read
     // (a nonblocking fd, as used by read_nonblock, must not wait)
+    // A socket that can never become readable (listening or unconnected) fails at once
+    // with ENOTCONN in CRuby; poll(2) would wait forever (net-ftp's
+    // `sock.read rescue nil` on its data-port listener).
+    if !buf.is_empty() && wait_fd(fd, POLLIN, 0) == 0 {
+        let mut b = 0u8;
+        let r = unsafe { recv(fd, &mut b, 1, 0x2 /* MSG_PEEK */ | 0x40 /* MSG_DONTWAIT */) };
+        if r < 0 && errno() == 107 {
+            return -1;
+        }
+    }
     if !buf.is_empty() && unsafe { fcntl(fd, F_GETFL) } & O_NONBLOCK == 0 && wait_fd_sched_r(fd, POLLIN, -1).is_err() {
         set_errno(E_SCHED);
         return -1;
@@ -230,8 +240,23 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
 }
 /// Writes everything (loops on partial writes / EINTR). Err(errno) on failure.
 pub fn write_all_fd(fd: i32, mut b: &[u8]) -> Result<(), i32> {
+    // A blocking pipe/socket/tty whose buffer is full would block the OS thread, i.e.
+    // every green thread (a writer thread feeding a reader in the main thread deadlocked:
+    // rack spec_multipart). Wait for POLLOUT in the scheduler and write at most PIPE_BUF
+    // bytes per call (atomic, cannot block once POLLOUT is reported). Regular files and
+    // small writes go straight through. Only FIFOs: a datagram socket must get the whole
+    // message in one call (EMSGSIZE), and regular files never block.
+    let stream = b.len() > 4096 && unsafe { fcntl(fd, F_GETFL) } & O_NONBLOCK == 0 && stat_fd(fd).is_ok_and(|s| s.mode & 0o170000 == 0o010000);
     while !b.is_empty() {
-        let n = unsafe { write(fd, b.as_ptr(), b.len()) };
+        let len = if stream {
+            if wait_fd_sched_r(fd, POLLOUT, -1).is_err() {
+                return Err(E_SCHED);
+            }
+            b.len().min(4096)
+        } else {
+            b.len()
+        };
+        let n = unsafe { write(fd, b.as_ptr(), len) };
         if n < 0 {
             let e = errno();
             if e == 4 {
@@ -311,6 +336,21 @@ pub fn set_cloexec(fd: i32, on: bool) {
     }
 }
 pub fn stat_path(p: &str, follow: bool) -> Result<stat_t, i32> {
+    // embedded files of an AOT executable (jdruby_runtime::vfs, cg18)
+    if jdruby_runtime::vfs::active() && p.starts_with(jdruby_runtime::vfs::PREFIX.trim_end_matches('/')) {
+        let mut st = stat_t::default();
+        match jdruby_runtime::vfs::kind(p) {
+            Some(true) => st.mode = 0o040555,
+            Some(false) => {
+                st.mode = 0o100444;
+                st.size = jdruby_runtime::vfs::get(p).map_or(0, |d| d.len() as i64);
+            }
+            None => return Err(2), // ENOENT
+        }
+        st.nlink = 1;
+        st.blksize = 4096;
+        return Ok(st);
+    }
     let c = cstr(p);
     let mut st = stat_t::default();
     let r = unsafe { if follow { stat(c.as_ptr(), &mut st) } else { lstat(c.as_ptr(), &mut st) } };

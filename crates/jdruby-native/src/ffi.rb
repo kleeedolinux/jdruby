@@ -22,6 +22,25 @@ module ::FFI
   class Pointer < Native::Pointer
     SIZE = 8
     def self.size = 8
+    # ffi: Pointer.new(address) and Pointer.new(type, address) (type = Symbol, Struct
+    # class or FFI::Type: sets #type_size, ruby-vips GValue.alloc); Native's own
+    # (address, size) form keeps working.
+    def self.new(*a)
+      # Pointer.new(other_pointer) keeps the other's size (ruby-vips new_from_memory)
+      if a.length == 1 && a[0].is_a?(Native::Pointer) && (n = a[0].size)
+        return super(a[0], n)
+      end
+      return super unless a.length == 2 && (a[0].is_a?(Symbol) || a[0].is_a?(Class) || a[0].is_a?(FFI::Type))
+      a[0] = a[0].name if a[0].is_a?(FFI::Type)
+      t, addr = a
+      sz = t.is_a?(Class) ? t.size : Native.sizeof(FFI.native_type(t))
+      n = addr.is_a?(Native::Pointer) ? addr.size : nil
+      p = n ? super(addr, n) : super(addr)
+      p.instance_variable_set(:@type_size, sz)
+      p
+    end
+    def type_size = @type_size || 1
+    def [](i) = self + i * type_size
     def read_pointer = FFI::Pointer.new(get(:pointer, 0).to_i)
     def get_pointer(off) = FFI::Pointer.new(get(:pointer, off).to_i)
     def read_array_of_pointer(n) = get_array(:pointer, 0, n).map { |p| FFI::Pointer.new(p.to_i) }
@@ -29,13 +48,29 @@ module ::FFI
     def write_int(v) = put(:int, 0, v)
     def read_string_length(n) = get_bytes(0, n)
     def get_string(off, len = nil) = read_string(len, off)
-    def type_size = 1
     def order(*) = self
+    # ffi's typed accessors for every scalar type: get_T(off), put_T(off, v), read_T,
+    # write_T(v), get_array_of_T(off, n), put_array_of_T(off, a), read_array_of_T(n),
+    # write_array_of_T(a) (ruby-vips GValue#get: get_array_of_double). Existing ones win.
+    %i[int8 uint8 int16 uint16 int32 uint32 int64 uint64 char uchar short ushort int uint
+       long ulong long_long ulong_long float double pointer].each do |t|
+      {
+        "get_#{t}" => ->(off) { get(FFI.native_type(t), off) },
+        "put_#{t}" => ->(off, v) { put(FFI.native_type(t), off, v); self },
+        "read_#{t}" => -> { get(FFI.native_type(t), 0) },
+        "write_#{t}" => ->(v) { put(FFI.native_type(t), 0, v); self },
+        "get_array_of_#{t}" => ->(off, n) { get_array(FFI.native_type(t), off, n) },
+        "put_array_of_#{t}" => ->(off, a) { put_array(FFI.native_type(t), off, a); self },
+        "read_array_of_#{t}" => ->(n) { get_array(FFI.native_type(t), 0, n) },
+        "write_array_of_#{t}" => ->(a) { put_array(FFI.native_type(t), 0, a); self },
+      }.each { |m, body| define_method(m, &body) unless method_defined?(m) }
+    end
   end
   Pointer::NULL = Pointer.new(0)
 
   class MemoryPointer < Pointer
     def self.new(type = :uint8, count = 1, clear = true)
+      type = type.name if type.is_a?(FFI::Type)
       sz = type.is_a?(Integer) ? type : (type.is_a?(Class) && type <= Native::Struct ? type.size : Native.sizeof(FFI.native_type(type)))
       p = alloc(sz * count)
       p.instance_variable_set(:@type_size, sz)
@@ -113,26 +148,47 @@ module ::FFI
     def autorelease? = @autorelease
   end
 
-  module Type
+  # ffi's type objects (FFI::Type::POINTER.size == 8: ruby-vips walks a char** with
+  # `p += FFI::Type::POINTER.size`). Wherever a type is accepted they stand for their
+  # symbol (FFI.native_type, layouts, Native.resolve_type via #__native_type).
+  class Type
+    attr_reader :name
+    def initialize(name)
+      @name = name
+    end
+    def size
+      return 8 if @name == :string || @name == :pointer
+      return 1 if @name == :void
+      Native.sizeof(FFI.types.fetch(@name, @name))
+    rescue StandardError
+      8
+    end
+    def alignment = size
+    def to_sym = @name
+    def __native_type = @name
+    def ==(o) = o.is_a?(Type) ? o.name == @name : o == @name
+    alias eql? ==
+    def hash = @name.hash
+    def inspect = "#<FFI::Type::Builtin::#{@name.to_s.upcase} size=#{size} alignment=#{alignment}>"
+    class Builtin < Type; end
     %i[void bool char uchar short ushort int uint long ulong long_long ulong_long
        int8 uint8 int16 uint16 int32 uint32 int64 uint64 float double pointer string size_t].each do |t|
-      const_set(t.to_s.upcase, t)
+      const_set(t.to_s.upcase, Builtin.new(t))
     end
-    FLOAT32 = :float
-    FLOAT64 = :double
+    FLOAT32 = FLOAT
+    FLOAT64 = DOUBLE
     BUFFER_IN = BUFFER_OUT = BUFFER_INOUT = :buffer
     VARARGS = :varargs
-    module Builtin
-      %i[void bool char uchar short ushort int uint long ulong int8 uint8 int16 uint16 int32 uint32 int64 uint64
-         float double pointer string].each { |t| const_set(t.to_s.upcase, t) }
-    end
+    %i[void bool char uchar short ushort int uint long ulong int8 uint8 int16 uint16 int32 uint32 int64 uint64
+       float double pointer string].each { |t| Builtin.const_set(t.to_s.upcase, const_get(t.to_s.upcase)) }
   end
   %i[void bool char uchar short ushort int uint long ulong long_long ulong_long
      int8 uint8 int16 uint16 int32 uint32 int64 uint64 float double pointer string].each do |t|
-    const_set("TYPE_#{t.to_s.upcase}", t)
+    const_set("TYPE_#{t.to_s.upcase}", Type.const_get(t.to_s.upcase))
   end
 
   def self.native_type(t)
+    t = t.name if t.is_a?(FFI::Type)
     case t
     when :pointer then [:pointer, FFI::Pointer]
     when :strptr then :pointer
@@ -166,6 +222,7 @@ module ::FFI
     while i < spec.length
       out << spec[i]
       t = spec[i + 1]
+      t = t.name if t.is_a?(FFI::Type)
       out << (t.is_a?(Symbol) ? struct_type(t, owner) : t)
       i += 2
       if spec[i].is_a?(Integer)
@@ -324,6 +381,7 @@ module ::FFI
         i = nfixed
         while i < a.length
           t, v = a[i], a[i + 1]
+          t = t.name if t.is_a?(FFI::Type)
           rt = t.is_a?(Symbol) ? lib.__send__(:__types)[t] : nil
           if rt.is_a?(Array) && rt[0] == :callback
             if v.is_a?(Proc) || v.is_a?(Method)

@@ -1,19 +1,27 @@
-fn0 Top "<main>" line=1 env=[r] nregs=4
+fn0 Top "<main>" line=1 env=[r] nregs=8
 bb0:
-  line 1
-  %0 = 1
-  %1 = 2
-  %2 = [%0, %1]
-  jump bb2
+  %0 = gvar :$VERBOSE
+  br %0, bb1, bb2
 bb1:
-  %3 = catchbreak
-  jump bb3
-bb2: handler=bb1
-  %3 = send %2.each() &fn1
-  jump bb3
+  %1 = str "t.rb:1: warning: assigned but unused variable - r"
+  %2 = self
+  %3 = send %2.warn(%1) [fcall]
+  jump bb2
+bb2:
+  line 1
+  %4 = 1
+  %5 = 2
+  %6 = [%4, %5]
+  jump bb4
 bb3:
-  env[0][0] = %3
-  ret %3
+  %7 = catchbreak
+  jump bb5
+bb4: handler=bb3
+  %7 = send %6.each() &fn1
+  jump bb5
+bb5:
+  env[0][0] = %7
+  ret %7
 
 fn1 Block "block in <main>" line=1 parent=fn0 (req=1) nregs=8
 bb0:

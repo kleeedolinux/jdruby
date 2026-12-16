@@ -1,54 +1,86 @@
-fn0 Top "<main>" line=1 nregs=25
+fn0 Top "<main>" line=1 nregs=41
 bb0:
   %3 = nil
   %2 = nil
   %1 = nil
   %0 = nil
-  line 1
-  %4 = self
-  %5 = send %4.x() [fcall,vcall]
-  %6 = const ::Array
-  %7 = send %6.try_convert(%5)
-  br %7, bb1, bb2
+  %4 = gvar :$VERBOSE
+  br %4, bb1, bb2
 bb1:
-  %8 = %7
-  jump bb3
+  %5 = str "t.rb:1: warning: assigned but unused variable - a"
+  %6 = self
+  %7 = send %6.warn(%5) [fcall]
+  jump bb2
 bb2:
-  %8 = [%5]
-  jump bb3
+  %8 = gvar :$VERBOSE
+  br %8, bb3, bb4
 bb3:
-  %9 = 0
-  %10 = send %8.[](%9)
-  %0 = %10
-  %11 = 1
-  %12 = send %8.[](%11)
-  %13 = const ::Array
-  %14 = send %13.try_convert(%12)
-  br %14, bb4, bb5
+  %9 = str "t.rb:1: warning: assigned but unused variable - b"
+  %10 = self
+  %11 = send %10.warn(%9) [fcall]
+  jump bb4
 bb4:
-  %15 = %14
-  jump bb6
+  %12 = gvar :$VERBOSE
+  br %12, bb5, bb6
 bb5:
-  %15 = [%12]
+  %13 = str "t.rb:1: warning: assigned but unused variable - c"
+  %14 = self
+  %15 = send %14.warn(%13) [fcall]
   jump bb6
 bb6:
-  %16 = 0
-  %17 = send %15.[](%16)
-  %1 = %17
-  %18 = 1
-  %19 = -1
-  %20 = %18..%19
-  %21 = send %15.[](%20)
-  br %21, bb7, bb8
+  %16 = gvar :$VERBOSE
+  br %16, bb7, bb8
 bb7:
-  %22 = %21
-  jump bb9
+  %17 = str "t.rb:1: warning: assigned but unused variable - d"
+  %18 = self
+  %19 = send %18.warn(%17) [fcall]
+  jump bb8
 bb8:
-  %22 = []
-  jump bb9
+  line 1
+  %20 = self
+  %21 = send %20.x() [fcall,vcall]
+  %22 = const ::Array
+  %23 = send %22.try_convert(%21)
+  br %23, bb9, bb10
 bb9:
-  %2 = %22
-  %23 = 2
-  %24 = send %8.[](%23)
-  %3 = %24
-  ret %5
+  %24 = %23
+  jump bb11
+bb10:
+  %24 = [%21]
+  jump bb11
+bb11:
+  %25 = 0
+  %26 = send %24.[](%25)
+  %0 = %26
+  %27 = 1
+  %28 = send %24.[](%27)
+  %29 = const ::Array
+  %30 = send %29.try_convert(%28)
+  br %30, bb12, bb13
+bb12:
+  %31 = %30
+  jump bb14
+bb13:
+  %31 = [%28]
+  jump bb14
+bb14:
+  %32 = 0
+  %33 = send %31.[](%32)
+  %1 = %33
+  %34 = 1
+  %35 = -1
+  %36 = %34..%35
+  %37 = send %31.[](%36)
+  br %37, bb15, bb16
+bb15:
+  %38 = %37
+  jump bb17
+bb16:
+  %38 = []
+  jump bb17
+bb17:
+  %2 = %38
+  %39 = 2
+  %40 = send %24.[](%39)
+  %3 = %40
+  ret %21

@@ -1,0 +1,39 @@
+# yj3: caches stay correct when singleton classes appear without a global
+# serial bump (class.rs singleton_class_of). Output must equal CRuby in all tiers.
+class C
+  def m; :c; end
+  def go(n)
+    r = []
+    n.times do |i|
+      r << m
+      singleton_class if i == 3                      # bare singleton class: same answers
+      define_singleton_method(:m) { :s } if i == 5   # now the override
+      extend(Mod) if i == 7                           # module in front of the singleton
+    end
+    r
+  end
+end
+module Mod; def m; :mod; end; end
+
+def call_m(o) = o.m
+
+5.times do |round|
+  a = C.new
+  b = C.new
+  p a.go(10)
+  p [call_m(a), call_m(b)]
+  x = C.new
+  x.singleton_class
+  p [call_m(x), x.singleton_class.ancestors.take(3).map(&:to_s).map { |s| s.sub(/0x\h+/, "X") }]
+  def x.m = :x
+  p [call_m(x), call_m(b), x.is_a?(C), x.singleton_class.instance_methods(false)]
+  s = +"str"
+  s.singleton_class
+  p [s.upcase, s + "!", s.frozen?]
+  def s.upcase = "UP"
+  p [s.upcase, "t".upcase]
+end
+# hot loop: many singleton classes, call caches on C must keep working
+k = 0
+2000.times { |i| o = C.new; o.singleton_class; k += 1 if call_m(o) == :c; def o.m = :o if i.odd?; k += 10 if call_m(o) == :o }
+p k

@@ -23,6 +23,15 @@ pub const FL_SINGLETON: u64 = 1 << 17;
 pub const FL_EXIVAR: u64 = 1 << 18;
 /// Has a finalizer registered (`ObjectSpace.define_finalizer` / native free).
 pub const FL_FINALIZE: u64 = 1 << 19;
+/// yj4: a frame-allocated object (stack Proc): never a heap object; the GC
+/// must not mark, trace, move or remember it (its fields are covered by the
+/// conservative scan of the stack it lives on).
+pub const FL_STACK: u64 = 1 << 23;
+/// Bits 24..25 belong to JDGC (young-generation age, `jdruby_gc::GC_AGE_MASK`;
+/// main 25104): runtime code must not use them. Change header flags of a heap
+/// object only with `jdruby_gc::fl_set` / `fl_clear` / `set_kind_bits` (they
+/// never rewrite the GC byte, bits 8..16, which concurrent markers set).
+pub const GC_AGE_BITS: u64 = 3 << 24;
 pub const FL_KIND_SHIFT: u32 = 32;
 
 /// Built-in layouts. The runtime owns the struct behind each kind; JDGC only

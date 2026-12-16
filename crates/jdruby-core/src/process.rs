@@ -68,9 +68,19 @@ fn status_desc(pid: i32, st: i32) -> String {
 pub fn waitpid(th: &mut Thread, pid: i32, flags: i32) -> R<Option<Value>> {
     crate::io::flush_stdout(th);
     let mut st = 0;
+    // A blocking wait polls with WNOHANG and sleeps in the scheduler between tries, so the
+    // other green threads keep running (Rails' test Parallelization: the parent waits for
+    // its workers while its DRb server thread must answer them; it hung forever).
+    let blocking = flags & sys::WNOHANG == 0;
+    let mut nap = std::time::Duration::from_micros(200);
     let r = loop {
-        let r = unsafe { sys::waitpid(pid, &mut st, flags) };
+        let r = unsafe { sys::waitpid(pid, &mut st, flags | if blocking { sys::WNOHANG } else { 0 }) };
         if r < 0 && sys::errno() == 4 {
+            continue;
+        }
+        if r == 0 && blocking {
+            jdruby_runtime::sched_sleep(th, nap)?;
+            nap = (nap * 2).min(std::time::Duration::from_millis(20));
             continue;
         }
         break r;
@@ -358,6 +368,15 @@ unsafe fn child_setup(sp: &Spec) -> i32 {
             }
         }
     }
+    if sp.close_others {
+        // close_others: true: every fd >= 3 that is not a redirect target closes at
+        // exec (set close-on-exec so the exec-error pipe still works until then)
+        for fd in 3..4096 {
+            if !sp.redirs.iter().any(|(t, _)| *t == fd) {
+                sys::set_cloexec(fd, true);
+            }
+        }
+    }
     if let Some(d) = &sp.chdir {
         if sys::chdir(d.as_ptr()) < 0 {
             return sys::errno();
@@ -523,6 +542,10 @@ fn p_raw_fork(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
     let pid = unsafe { sys::fork() };
     if pid < 0 {
         return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "fork(2)"));
+    }
+    if pid == 0 {
+        jdruby_runtime::sched_after_fork();
+        crate::misc::signals_after_fork(th)?;
     }
     Ok(fix(pid as i64))
 }
@@ -942,6 +965,24 @@ pub fn init() {
 /// handling: run the Signal.trap handler, or raise SignalException/Interrupt in
 /// the current thread (default action). Returns false for other signals.
 fn self_signal(th: &mut Thread, sig: i32) -> R<bool> {
+    let r = self_signal_here(th, sig);
+    // CRuby handles signals on the main thread: an exception from the handler (or the
+    // default Interrupt/SignalException) raised by Process.kill on another thread goes there
+    if r.is_err() {
+        let cur = call(th, vm().c.thread, intern("current"), &[])?;
+        let main = call(th, vm().c.thread, intern("main"), &[])?;
+        if cur != main {
+            let exc = th.head.pending;
+            if exc.is_heap() && is_a(exc, vm().c.exception) {
+                th.clear_pending();
+                call(th, main, intern("raise"), &[exc])?;
+                return Ok(true);
+            }
+        }
+    }
+    r
+}
+fn self_signal_here(th: &mut Thread, sig: i32) -> R<bool> {
     let name = match sig {
         1 => "HUP",
         2 => "INT",
@@ -954,15 +995,31 @@ fn self_signal(th: &mut Thread, sig: i32) -> R<bool> {
     };
     let traps = ivar_get(vm().c.signal, intern("__traps"));
     let mut h = Value::NIL;
+    let mut found = false;
     if is_hash(traps) {
         for k in [str_from(name), str_from(sig.to_string())] {
             if let Some(v) = hash_get(th, traps, k)? {
                 h = v;
+                found = true;
             }
         }
     }
-    if is_proc(h) {
-        call_proc(th, h, &[fix(sig as i64)], Value::NIL)?;
+    // a Proc, a Method or any object answering #call (NoMethodError when it does not)
+    if !h.is_nil() && !is_string(h) {
+        if !jdruby_runtime::sched_current().is_nil() {
+            // sent from another thread: the handler runs later on the main thread
+            jdruby_runtime::sched::sched_queue_main_trap(sig);
+            return Ok(true);
+        }
+        if is_proc(h) {
+            call_proc(th, h, &[fix(sig as i64)], Value::NIL)?;
+        } else {
+            call(th, h, intern("call"), &[fix(sig as i64)])?;
+        }
+        return Ok(true);
+    }
+    if h.is_nil() && found {
+        // trap(sig, nil): ignored
         return Ok(true);
     }
     if is_string(h) {

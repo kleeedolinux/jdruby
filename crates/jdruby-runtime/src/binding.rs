@@ -19,25 +19,47 @@ pub struct Bind {
     pub cref: Value,
     /// Meta per env of the chain, innermost first (see module doc).
     pub metas: Vec<*const FuncMeta>,
+    /// Block of the method lexically enclosing the creating frame (target of
+    /// `yield` in code evaluated on this binding; nil = none).
+    pub blk: Value,
+    /// yj8: frame holding $~/$_ for code evaluated on this binding (CRuby:
+    /// the svar of the binding's local EP): the lexical method frame of the
+    /// creator (null = none). Not traced; may be dead: checked against the
+    /// live frame chain before use (`binding_svar_home`).
+    pub svar: *mut Frame,
 }
 impl Payload for Bind {
     fn trace(&mut self, v: &mut Visitor) {
         v.visit_slot(&mut self.self_);
         v.visit_slot(&mut self.env);
         v.visit_slot(&mut self.cref);
+        v.visit_slot(&mut self.blk);
     }
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(Bind { self_: self.self_, env: self.env, meta: self.meta, cref: self.cref, metas: self.metas.clone() }))
+        Some(Box::new(Bind { self_: self.self_, env: self.env, meta: self.meta, cref: self.cref, metas: self.metas.clone(), blk: self.blk, svar: self.svar }))
     }
+}
+/// Block that `yield` inside code evaluated on binding `b` targets (nil if
+/// none or `b` is not a Binding). Eval hooks pass it as the entry's block.
+pub fn binding_block(b: Value) -> Value {
+    binding_payload(b).map_or(Value::NIL, |p| p.blk)
 }
 
 fn metas_for(env: Value, meta: *const FuncMeta) -> Vec<*const FuncMeta> {
     let mut out = Vec::new();
-    let (mut e, mut m) = (env, meta);
+    // yj7: functions without env slots own no Env (skip them, e.g. a
+    // block that only calls `binding`)
+    let skip = |mut m: *const FuncMeta| unsafe {
+        while !m.is_null() && (*m).env_slots == 0 && !(*m).parent.is_null() {
+            m = (*m).parent;
+        }
+        m
+    };
+    let (mut e, mut m) = (env, skip(meta));
     while e.is_heap() && out.len() < 100_000 {
         out.push(m);
         e = unsafe { (*(e.as_ptr() as *const EnvHead)).parent };
-        m = if m.is_null() { m } else { unsafe { (*m).parent } };
+        m = if m.is_null() { m } else { skip(unsafe { (*m).parent }) };
     }
     out
 }
@@ -45,7 +67,7 @@ fn metas_for(env: Value, meta: *const FuncMeta) -> Vec<*const FuncMeta> {
 /// New Binding for `self_`, innermost `env` owned by the function `meta`.
 pub fn binding_new(self_: Value, env: Value, meta: *const FuncMeta, cref: Value) -> Value {
     let metas = metas_for(env, meta);
-    typed_new(vm().c.binding, Kind::Binding, Box::new(Bind { self_, env, meta, cref, metas }))
+    typed_new(vm().c.binding, Kind::Binding, Box::new(Bind { self_, env, meta, cref, metas, blk: Value::NIL, svar: std::ptr::null_mut() }))
 }
 /// Binding of frame `fr` (null = top level of the main object).
 pub fn binding_of_frame(fr: *mut Frame) -> Value {
@@ -53,7 +75,60 @@ pub fn binding_of_frame(fr: *mut Frame) -> Value {
         return binding_new(vm().main_obj, Value::NIL, std::ptr::null(), Value::NIL);
     }
     let (s, env, meta) = unsafe { ((*fr).self_, (*fr).env, (*fr).meta) };
-    binding_new(s, env, meta, cref_of(fr))
+    // yj7: a block frame without own Env: the binding starts at the
+    // block's captured Env (was nil: outer locals invisible)
+    let env = if !env.is_heap() && crate::call::is_block_frame(unsafe { &*fr }) { rproc(unsafe { (*fr).data }).env } else { env };
+    // yj7: a Binding never points at a frame Env
+    let env = crate::call::env_escape(env);
+    let blk = crate::call::block_escape(crate::call::frame_block(fr));
+    let b = binding_new(s, env, meta, cref_of(fr));
+    binding_payload(b).unwrap().svar = svar_home_of(fr);
+    if blk.is_heap() {
+        // b is fresh (young): a plain store needs no barrier beyond wb
+        binding_payload(b).unwrap().blk = blk;
+        wb(b, blk);
+    }
+    b
+}
+/// yj8: the frame whose $~/$_ code running in frame `fr` uses, as recorded
+/// at creation time (a block's or binding-eval's home; else `fr`). Not
+/// checked for liveness.
+pub fn svar_home_of(fr: *mut Frame) -> *mut Frame {
+    if fr.is_null() {
+        return fr;
+    }
+    let f = unsafe { &*fr };
+    if !f.meta.is_null() && is_proc(f.data) {
+        let k = unsafe { (*f.meta).kind };
+        let p = rproc(f.data);
+        if matches!(k, FuncKind::Block) || (matches!(k, FuncKind::Eval) && p.home != p.creator && !p.home.is_null()) {
+            return p.home;
+        }
+    }
+    fr
+}
+/// yj8: eval on `binding`: the eval's data proc takes the binding's $~
+/// frame as home when that frame is still live (CRuby: svar on the
+/// binding's local EP), so `binding.eval("$~ = m")` sets the creator's $~.
+/// Off with `JDRUBY_BINDING_SVAR=0`.
+pub fn binding_svar_home(th: &Thread, binding: Value, data: Value) {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("JDRUBY_BINDING_SVAR").as_deref() == Ok("0")) || !is_proc(data) {
+        return;
+    }
+    let Some(b) = binding_payload(binding) else { return };
+    let h = b.svar;
+    if h.is_null() || h == rproc(data).home {
+        return;
+    }
+    let mut g = th.head.frame;
+    while !g.is_null() {
+        if g == h {
+            rproc(data).home = h;
+            return;
+        }
+        g = unsafe { (*g).prev };
+    }
 }
 pub fn binding_payload(b: Value) -> Option<&'static mut Bind> {
     if is_kind(b, Kind::Binding) { typed::<Bind>(b) } else { None }

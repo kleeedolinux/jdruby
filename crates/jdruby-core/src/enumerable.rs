@@ -187,7 +187,13 @@ fn e_count(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     Ok(fix(n))
 }
 fn minmax_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, want_max: bool, by: bool) -> R {
-    let n = if a.is_empty() || a[0].is_nil() { None } else { Some(expect_int(th, a[0])? as usize) };
+    let n = if a.is_empty() || a[0].is_nil() { None } else {
+        let k = expect_int(th, a[0])?;
+        if k < 0 {
+            return Err(th.arg_error(format!("negative size ({k})")));
+        }
+        Some(k as usize)
+    };
     let vals = to_vec(th, s)?;
     let mut keyed: Vec<(Value, Value)> = Vec::new();
     // block results (allocated by compiled code, not on the temps net) are
@@ -371,6 +377,35 @@ fn pred(th: &mut Thread, s: Value, a: &[Value], b: Value, mode: u8) -> R {
         crate::kernel::warn_at_caller(th, "given block not used", false)?;
     }
     let mut count = 0;
+    // cg27: an Array walks its elements directly, as CRuby's Array#any?/
+    // all?/none?/one? do (they ignore an overridden #each): no native block,
+    // no each dispatch, no break-by-throw (Rails ~650k calls per server run).
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if is_array(s) && *ON.get_or_init(|| !std::env::var("JDRUBY_ARRAY_PRED").is_ok_and(|v| v == "0")) {
+        let mut i = 0;
+        while i < ary(s).len() {
+            let v = ary(s)[i];
+            let t = if !a.is_empty() { rb_eqq(th, a[0], v)? } else if b.truthy() { yield_(th, b, &[v])?.truthy() } else { v.truthy() };
+            match mode {
+                0 if t => return Ok(Value::TRUE),
+                1 if !t => return Ok(Value::FALSE),
+                2 if t => return Ok(Value::FALSE),
+                3 if t => {
+                    count += 1;
+                    if count > 1 {
+                        return Ok(Value::FALSE);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        return Ok(match mode {
+            0 => Value::FALSE,
+            1 | 2 => Value::TRUE,
+            _ => bool_v(count == 1),
+        });
+    }
     // the block gets the values #each yielded (several when it yields several)
     let r = iterate(th, s, sym::EACH, &[], &mut |th, args| {
         let t = if !a.is_empty() { let v = pack_args(args); rb_eqq(th, a[0], v)? } else if b.truthy() { yield_(th, b, args)?.truthy() } else { pack_args(args).truthy() };
@@ -486,9 +521,26 @@ fn e_uniq(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     let v = to_vec(th, s)?;
     call_blk(th, ary_new(v), intern("uniq"), &[], b)
 }
-fn e_to_h(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
-    let v = to_vec(th, s)?;
-    call_blk(th, ary_new(v), intern("to_h"), &[], b)
+/// enum.c enum_to_h: arguments go to #each; each element (or block result) must be a pair
+fn e_to_h(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    let h = hash_new();
+    let _g = root_scope();
+    root(h);
+    iterate(th, s, sym::EACH, a, &mut |th, args| {
+        let v = pack_args(args);
+        let p = if b.truthy() { yield1(th, b, v)? } else { v };
+        let Some(pr) = check_ary(th, p)? else {
+            let cn = match p { Value::NIL => "nil".to_string(), Value::TRUE => "true".to_string(), Value::FALSE => "false".to_string(), _ => class_name(obj_class(p)) };
+            return Err(th.type_error(format!("wrong element type {cn} (expected array)")));
+        };
+        if ary_ref(pr).len() != 2 {
+            return Err(th.arg_error(format!("element has wrong array length (expected 2, was {})", ary_ref(pr).len())));
+        }
+        let (k, v) = (ary_ref(pr)[0], ary_ref(pr)[1]);
+        hash_set(th, h, k, v)?;
+        Ok(Value::NIL)
+    })?;
+    Ok(h)
 }
 /// Argument checks of slice_before/slice_after (pattern xor block) and chunk_while/slice_when/chunk
 /// (block), then the streaming Enumerator (crate::enumerator::make_slicer).
@@ -574,6 +626,12 @@ fn e_reverse_each(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
 fn e_grep(th: &mut Thread, s: Value, a: &[Value], b: Value, keep: bool) -> R {
     let out = ary_new(vec![]);
     let pat = a[0];
+    // without a block a Regexp pattern matches with match? semantics: $~ is left alone
+    let keep_md = b.is_nil() && crate::regexp::is_regexp(pat);
+    let saved = if keep_md { last_match(th) } else { Value::NIL };
+    let _g = root_scope();
+    root(saved);
+    root(out);
     each_val(th, s, &mut |th, v| {
         if rb_eqq(th, pat, v)? == keep {
             let r = if b.truthy() { yv(th, b, v)? } else { v };
@@ -581,6 +639,9 @@ fn e_grep(th: &mut Thread, s: Value, a: &[Value], b: Value, keep: bool) -> R {
         }
         Ok(())
     })?;
+    if keep_md {
+        set_last_match(th, saved);
+    }
     Ok(out)
 }
 fn e_each_entry(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
@@ -639,7 +700,7 @@ pub fn init() {
         ("each_cons", 1, e_each_cons),
         ("zip", -1, e_zip),
         ("uniq", 0, e_uniq),
-        ("to_h", 0, e_to_h),
+        ("to_h", -1, e_to_h),
         ("slice_before", -1, |th, s, a, b| slicer_for(th, s, a, b, 0)),
         ("slice_after", -1, |th, s, a, b| slicer_for(th, s, a, b, 1)),
         ("chunk_while", -1, |th, s, a, b| slicer_for(th, s, a, b, 2)),

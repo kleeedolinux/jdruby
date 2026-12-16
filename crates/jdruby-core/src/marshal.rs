@@ -148,9 +148,22 @@ fn class_path(th: &mut Thread, c: Value) -> R<Value> {
         Some(n) if !n.starts_with("#<") => Ok(intern(&n)),
         _ => {
             let s = inspect_str(th, c)?;
-            Err(th.type_error(format!("can't dump anonymous class {}", s)))
+            let kind = if is_module(c) { "module" } else { "class" };
+            Err(th.type_error(format!("can't dump anonymous {} {}", kind, s)))
         }
     }
+}
+/// The ivar list after the body of an "I" record (count, then name/value pairs).
+fn dump_ivars(th: &mut Thread, d: &mut Dumper, ivs: Vec<(Value, Value)>) -> R<()> {
+    if ivs.is_empty() {
+        return Ok(());
+    }
+    d.long(ivs.len() as i64);
+    for (k, x) in ivs {
+        d.symbol(k);
+        dump(th, d, x)?;
+    }
+    Ok(())
 }
 fn user_ivars(v: Value) -> Vec<(Value, Value)> {
     ivar_list(v).into_iter().filter(|(k, _)| sym_bytes(*k).first() == Some(&b'@')).collect()
@@ -251,7 +264,9 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
     if !is_class_or_module(v) && respond_to(v, intern("_dump"), true) {
         let s = call_str(th, v, "_dump", &[Value::fixnum(-1)])?;
         let s = expect_str(th, s)?;
-        let n = enc_ivar(d, s);
+        // the returned String's encoding and instance variables travel with it
+        let sivs = user_ivars(s);
+        let n = enc_ivar(d, s) + sivs.len();
         if n > 0 {
             d.byte(b'I');
         }
@@ -260,8 +275,18 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         d.symbol(cp);
         d.bytes(&rstr(s).s.clone());
         if n > 0 {
-            d.long(1);
+            d.long(n as i64);
             write_enc(d, s);
+            // marshal.c: the ivar values are entered in the object table before the
+            // object itself (its _load result is registered after reading them)
+            let me = d.objs.pop();
+            for (k, x) in sivs {
+                d.symbol(k);
+                dump(th, d, x)?;
+            }
+            if let Some(me) = me {
+                d.objs.push(me);
+            }
         }
         return Ok(());
     }
@@ -297,14 +322,40 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         let src = call_str(th, v, "source", &[])?;
         let ov = call_str(th, v, "options", &[])?;
         let opts = expect_int(th, ov)?;
-        d.byte(b'I');
+        // marshal.c w_encoding with the Regexp's own encoding: binary -> none,
+        // UTF-8 -> E true, US-ASCII -> E false, others -> encoding "<name>"
+        let ev = call_str(th, v, "encoding", &[])?;
+        let en = call_str(th, ev, "name", &[])?;
+        let en = str_lossy(en);
+        let nenc = usize::from(en != "ASCII-8BIT");
+        let n = nenc + ivs.len();
+        if n > 0 {
+            d.byte(b'I');
+        }
         uclass(th, d, vm().c.regexp)?;
         d.byte(b'/');
         d.bytes(&rstr(src).s.clone());
         d.byte((opts & 0xff) as u8);
-        d.long(1);
-        d.symbol(intern("E"));
-        d.byte(if rstr(src).s.is_ascii() { b'F' } else { b'T' });
+        if n > 0 {
+            d.long(n as i64);
+            match en.as_str() {
+                "ASCII-8BIT" => {}
+                "UTF-8" | "US-ASCII" => {
+                    d.symbol(intern("E"));
+                    d.byte(if en == "UTF-8" { b'T' } else { b'F' });
+                }
+                _ => {
+                    d.symbol(intern("encoding"));
+                    d.byte(b'"');
+                    d.bytes(en.as_bytes());
+                    d.objs.push(Value::UNDEF); // the name String counts as an object
+                }
+            }
+            for (k, x) in ivs {
+                d.symbol(k);
+                dump(th, d, x)?;
+            }
+        }
         return Ok(());
     }
     if is_array(v) {
@@ -331,7 +382,16 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         if rhash(v).h.default_proc.truthy() {
             return Err(th.type_error("can't dump hash with default proc"));
         }
+        if !ivs.is_empty() {
+            d.byte(b'I');
+        }
         uclass(th, d, vm().c.hash)?;
+        // marshal.c w_object: a compare_by_identity Hash is wrapped in "C:Hash"
+        // (after the subclass wrapper, if any)
+        if rhash(v).h.cmp_id {
+            d.byte(b'C');
+            d.symbol(intern("Hash"));
+        }
         let def = rhash(v).h.default;
         d.byte(if def.is_nil() { b'{' } else { b'}' });
         let pairs = hash_pairs(v);
@@ -343,18 +403,24 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         if !def.is_nil() {
             dump(th, d, def)?;
         }
+        dump_ivars(th, d, ivs)?;
         return Ok(());
     }
-    if is_class(v) && !cdata(v).singleton {
-        d.byte(b'c');
+    if is_class(v) && !cdata(v).singleton || is_module(v) {
         let n = class_path(th, v)?;
-        d.bytes(sym_bytes(n));
-        return Ok(());
-    }
-    if is_module(v) {
-        d.byte(b'm');
-        let n = class_path(th, v)?;
-        d.bytes(sym_bytes(n));
+        let nb = sym_bytes(n).to_vec();
+        // a non-ASCII name is written as an "I" String with its encoding (E true)
+        let wide = !nb.is_ascii();
+        if wide {
+            d.byte(b'I');
+        }
+        d.byte(if is_module(v) { b'm' } else { b'c' });
+        d.bytes(&nb);
+        if wide {
+            d.long(1);
+            d.symbol(intern("E"));
+            d.byte(b'T');
+        }
         return Ok(());
     }
     if is_range(v) {
@@ -383,6 +449,10 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         return dump(th, d, ary_new(pair));
     }
     if is_a(v, vm().c.struct_) || is_a(v, crate::struct_::data_class()) {
+        let sivs = user_ivars(v);
+        if !sivs.is_empty() {
+            d.byte(b'I');
+        }
         extended(th, d, v, true)?;
         d.byte(b'S');
         let cp = class_path(th, cls)?;
@@ -396,6 +466,7 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
             d.symbol(m);
             dump(th, d, x)?;
         }
+        dump_ivars(th, d, sivs)?;
         return Ok(());
     }
     if is_kind(v, Kind::Object) || is_exception(v) {
@@ -440,6 +511,53 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
     Err(th.type_error(format!("no _dump_data is defined for class {}", s)))
 }
 
+/// marshal.c load_mantissa: `buf` = "\0" + big-endian 32-bit groups of extra mantissa
+/// bits that old dumps append after the decimal text (DECIMAL_MANT 37, MANT_BITS 32).
+fn load_mantissa(d: f64, buf: &[u8]) -> f64 {
+    const DECIMAL_MANT: i32 = 53 - 16;
+    const MANT_BITS: i64 = 32;
+    if buf.len() < 2 || buf[0] != 0 {
+        return d;
+    }
+    let mut p = &buf[1..];
+    let mut len = p.len() as i64;
+    let neg = d < 0.0;
+    let (fr, e) = frexp(d.abs());
+    let mut x = (fr * 2f64.powi(DECIMAL_MANT)).trunc();
+    let mut dig: i64 = 0;
+    loop {
+        let take = len.clamp(1, 4) as usize;
+        let mut m: u64 = 0;
+        for &c in &p[..take.min(p.len())] {
+            m = (m << 8) | c as u64;
+        }
+        p = &p[take.min(p.len())..];
+        dig -= if len < MANT_BITS / 8 { 8 * len } else { MANT_BITS };
+        x += m as f64 * 2f64.powi(dig as i32);
+        len -= MANT_BITS / 8;
+        if len <= 0 {
+            break;
+        }
+    }
+    let r = x * 2f64.powi(e - DECIMAL_MANT);
+    if neg { -r } else { r }
+}
+fn frexp(x: f64) -> (f64, i32) {
+    if x == 0.0 || !x.is_finite() {
+        return (x, 0);
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    if exp == 0 {
+        // subnormal: scale up first
+        let (f, e) = frexp(x * 2f64.powi(64));
+        return (f, e - 64);
+    }
+    let e = exp - 1022;
+    let f = f64::from_bits((bits & !(0x7ff << 52)) | (1022u64 << 52));
+    (f, e)
+}
+
 struct Loader {
     b: Vec<u8>,
     pos: usize,
@@ -447,16 +565,33 @@ struct Loader {
     objs: Vec<Value>,
     proc_: Value,
     freeze: bool,
+    /// The stream being read (nil for a String source): bytes are pulled from it only as
+    /// they are needed, like marshal.c r_byte/r_bytes (getbyte / read(n)), so one object
+    /// can be read from a pipe that stays open (parallel gem workers, rubocop).
+    io: Value,
 }
 impl Loader {
-    fn byte(&mut self, th: &mut Thread) -> R<u8> {
-        match self.b.get(self.pos) {
-            Some(&c) => {
-                self.pos += 1;
-                Ok(c)
+    /// Makes `n` more bytes available at `pos` (from the stream, if any).
+    fn need(&mut self, th: &mut Thread, n: usize) -> R<()> {
+        while self.b.len() < self.pos + n {
+            if self.io.is_nil() {
+                return Err(th.arg_error("marshal data too short"));
             }
-            None => Err(th.arg_error("marshal data too short")),
+            let want = self.pos + n - self.b.len();
+            let chunk = call_str(th, self.io, "read", &[Value::fixnum(want as i64)])?;
+            if !is_string(chunk) || rstr(chunk).s.is_empty() {
+                return Err(th.raise(vm().c.eof_error, "end of file reached"));
+            }
+            let c = rstr(chunk).s.clone();
+            self.b.extend_from_slice(&c);
         }
+        Ok(())
+    }
+    fn byte(&mut self, th: &mut Thread) -> R<u8> {
+        self.need(th, 1)?;
+        let c = self.b[self.pos];
+        self.pos += 1;
+        Ok(c)
     }
     fn long(&mut self, th: &mut Thread) -> R<i64> {
         let c = self.byte(th)? as i8 as i64;
@@ -481,9 +616,7 @@ impl Loader {
     }
     fn bytes(&mut self, th: &mut Thread) -> R<Vec<u8>> {
         let n = self.long(th)? as usize;
-        if self.pos + n > self.b.len() {
-            return Err(th.arg_error("marshal data too short"));
-        }
+        self.need(th, n)?;
         let v = self.b[self.pos..self.pos + n].to_vec();
         self.pos += n;
         Ok(v)
@@ -612,9 +745,7 @@ impl Loader {
             b'l' => {
                 let sign = self.byte(th)?;
                 let n = self.long(th)? as usize * 2;
-                if self.pos + n > self.b.len() {
-                    return Err(th.arg_error("marshal data too short"));
-                }
+                self.need(th, n)?;
                 let x = BigInt::from_bytes_le(if sign == b'-' { Sign::Minus } else { Sign::Plus }, &self.b[self.pos..self.pos + n]);
                 self.pos += n;
                 let v = int_from_big(x);
@@ -623,12 +754,18 @@ impl Loader {
             }
             b'f' => {
                 let b = self.bytes(th)?;
-                let s = String::from_utf8_lossy(&b).into_owned();
+                // old dumps (1.8) append "\0" + mantissa bytes after the decimal text:
+                // marshal.c r_object TYPE_FLOAT reads with strtod, which stops there
+                let (txt, tail) = match b.iter().position(|&c| c == 0) {
+                    Some(i) => (&b[..i], &b[i..]),
+                    None => (&b[..], &b[b.len()..]),
+                };
+                let s = String::from_utf8_lossy(txt).into_owned();
                 let f = match s.as_str() {
                     "nan" => f64::NAN,
                     "inf" => f64::INFINITY,
                     "-inf" => f64::NEG_INFINITY,
-                    _ => s.parse::<f64>().unwrap_or(0.0),
+                    _ => load_mantissa(s.parse::<f64>().unwrap_or(0.0), tail),
                 };
                 let v = float_new(f);
                 self.reg(v);
@@ -680,9 +817,29 @@ impl Loader {
             }
             b'C' => {
                 let n = self.symbol(th)?;
-                let k = self.path(th, sym_bytes(n))?;
-                let c2 = self.byte(th)?;
-                self.load_body_raw(th, c2, Some(k))
+                let mut k = self.path(th, sym_bytes(n))?;
+                let mut c2 = self.byte(th)?;
+                // "C:Hash" (alone or inside a subclass wrapper) = compare_by_identity Hash
+                let mut by_id = false;
+                if c2 == b'C' {
+                    let n2 = self.symbol(th)?;
+                    let k2 = self.path(th, sym_bytes(n2))?;
+                    if k2 == vm().c.hash {
+                        by_id = true;
+                    } else {
+                        k = k2;
+                    }
+                    c2 = self.byte(th)?;
+                } else if k == vm().c.hash && (c2 == b'{' || c2 == b'}') {
+                    by_id = true;
+                }
+                let v = self.load_body_raw(th, c2, Some(k))?;
+                // (not for a Hash already frozen by freeze: true: rehashing needs hash_set)
+                if by_id && is_hash(v) && !rhash(v).h.cmp_id && !is_frozen(v) {
+                    rhash(v).h.cmp_id = true;
+                    hash_rehash(th, v)?;
+                }
+                Ok(v)
             }
             b'o' => {
                 let n = self.symbol(th)?;
@@ -811,11 +968,11 @@ impl Loader {
                 // freeze: true froze the object already: CRuby extends before freezing
                 let refreeze = self.freeze && o.is_heap() && hdr(o).flags & FL_FROZEN != 0;
                 if refreeze {
-                    hdr(o).flags &= !FL_FROZEN;
+                    jdruby_gc::fl_clear(o, FL_FROZEN);
                 }
                 let r = call_str(th, o, "extend", &[md]);
                 if refreeze {
-                    hdr(o).flags |= FL_FROZEN;
+                    jdruby_gc::fl_set(o, FL_FROZEN);
                 }
                 r?;
                 Ok(o)
@@ -849,17 +1006,29 @@ fn m_dump(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 fn m_load(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     check_args(th, &a, 1, 2)?;
-    let src = if is_string(a[0]) { a[0] } else if respond_to(a[0], intern("read"), true) { call_str(th, a[0], "read", &[])? } else { expect_str(th, a[0])? };
-    let b = rstr(expect_str(th, src)?).s.clone();
-    if b.len() < 2 {
-        return Err(th.arg_error("marshal data too short"));
-    }
-    if b[0] != 4 || b[1] > 8 {
-        return Err(th.type_error(format!("incompatible marshal file format (can't be read)\n\tformat version 4.8 required; {}.{} given", b[0], b[1])));
-    }
+    let from_io = !is_string(a[0]) && respond_to(a[0], intern("read"), true);
+    let (b, io) = if is_string(a[0]) {
+        (rstr(a[0]).s.clone(), Value::NIL)
+    } else if from_io {
+        // marshal.c rb_marshal_load: a stream is switched to binmode first; its bytes are
+        // read as needed (a String source that runs out is ArgumentError, a stream EOFError)
+        if respond_to(a[0], intern("binmode"), true) {
+            call_str(th, a[0], "binmode", &[])?;
+        }
+        (vec![], a[0])
+    } else {
+        (rstr(expect_str(th, a[0])?).s.clone(), Value::NIL)
+    };
     let freeze = kw_get(th, kw, "freeze")?.is_some_and(|v| v.truthy());
     let _g = root_scope();
-    let mut l = Loader { b, pos: 2, syms: vec![], objs: vec![], proc_: arg(&a, 1), freeze };
+    root(io);
+    let mut l = Loader { b, pos: 0, syms: vec![], objs: vec![], proc_: arg(&a, 1), freeze, io };
+    l.need(th, 2)?;
+    let (major, minor) = (l.b[0], l.b[1]);
+    if major != 4 || minor > 8 {
+        return Err(th.type_error(format!("incompatible marshal file format (can't be read)\n\tformat version 4.8 required; {}.{} given", major, minor)));
+    }
+    l.pos = 2;
     l.load(th)
 }
 pub fn init() {

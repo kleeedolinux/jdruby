@@ -1,55 +1,63 @@
-fn0 Top "<main>" line=1 nregs=16
+fn0 Top "<main>" line=1 nregs=20
 bb0:
   %0 = nil
-  line 1
-  jump bb2
+  %1 = gvar :$VERBOSE
+  br %1, bb1, bb2
 bb1:
-  %13 = pendingsave
-  %14 = self
-  %15 = send %14.bar() [fcall,vcall]
-  pendingrestore %13
-  propagate
-bb2: handler=bb1
-  %2 = gvar :$!
-  jump bb5
-bb3: handler=bb1
-  %6 = exctake
-  %7 = const TypeError
-  %8 = excmatch %6, %7
-  br %8, bb7, bb8
-bb4: handler=bb1
-  jump bb11
-bb5: handler=bb3
-  line 2
+  %2 = str "t.rb:3: warning: assigned but unused variable - e"
   %3 = self
-  %4 = send %3.foo() [fcall,vcall]
-  %1 = %4
-  jump bb6
-bb6: handler=bb1
+  %4 = send %3.warn(%2) [fcall]
+  jump bb2
+bb2:
+  line 1
+  jump bb4
+bb3:
+  %17 = pendingsave
+  %18 = self
+  %19 = send %18.bar() [fcall,vcall]
+  pendingrestore %17
+  propagate
+bb4: handler=bb3
+  %6 = gvar :$!
+  jump bb7
+bb5: handler=bb3
+  %10 = exctake
+  %11 = const TypeError
+  %12 = excmatch %10, %11
+  br %12, bb9, bb10
+bb6: handler=bb3
+  jump bb13
+bb7: handler=bb5
+  line 2
+  %7 = self
+  %8 = send %7.foo() [fcall,vcall]
+  %5 = %8
+  jump bb8
+bb8: handler=bb3
   line 6
-  %5 = 1
-  %1 = %5
-  jump bb4
-bb7: handler=bb1
-  %0 = %6
+  %9 = 1
+  %5 = %9
+  jump bb6
+bb9: handler=bb3
+  %0 = %10
   line 4
-  %9 = nil
-  errinfo = %9
+  %13 = nil
+  errinfo = %13
   poll
-  jump bb5
-bb8: handler=bb1
-  jump bb9
-bb9: handler=bb1
-  raise %6
-bb10: handler=bb1
-  %10 = nil
-  %1 = %10
-  errinfo = %2
-  jump bb4
-bb11:
+  jump bb7
+bb10: handler=bb3
+  jump bb11
+bb11: handler=bb3
+  raise %10
+bb12: handler=bb3
+  %14 = nil
+  %5 = %14
+  errinfo = %6
+  jump bb6
+bb13:
   line 8
-  %11 = self
-  %12 = send %11.bar() [fcall,vcall]
-  jump bb12
-bb12:
-  ret %1
+  %15 = self
+  %16 = send %15.bar() [fcall,vcall]
+  jump bb14
+bb14:
+  ret %5

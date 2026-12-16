@@ -16,7 +16,14 @@
 //!   yields the `UNDEF` sentinel, and control then moves to the `handler` of
 //!   the current block, or out of the function if there is none.
 
+/// Bit of `Inst::Regexp` opts: the source is a constant (no interpolation), so
+/// the Regexp is built once and shared (jdruby-runtime assume.rs `RE_STATIC`,
+/// same value). Tiers that do not cache mask it off.
+pub const RE_STATIC: u32 = 1 << 30;
+
+pub mod blkesc;
 pub mod print;
+pub mod ser;
 pub mod verify;
 
 pub type Reg = u32;
@@ -28,6 +35,11 @@ macro_rules! id {
     };
 }
 id!(FuncId);
+impl Default for FuncId {
+    fn default() -> Self {
+        FuncId(0)
+    }
+}
 id!(BlockId);
 // Index into `Program::symbols`.
 id!(SymId);
@@ -41,6 +53,136 @@ pub struct Program {
     pub entry: Option<FuncId>,
     pub symbols: Vec<String>,
     pub strings: Vec<Vec<u8>>,
+    /// Source annotations of methods (docs/annotations.md, cg19): hints
+    /// and declared parameter types. Small; looked up by function.
+    pub annots: Vec<Annot>,
+    /// Per method (`def`): (function, functions in its subtree including
+    /// itself, strings pushed while lowering it). Lazy lowering (cg22)
+    /// relowers one method of a file and skips the others, keeping every
+    /// function and string index the same.
+    pub def_spans: Vec<(u32, u32, u32)>,
+    /// Methods lowered on their first call (cg24 `JDRUBY_LAZY_DEF`): the
+    /// function is a stub (parameters only, body `nil`), sorted by `func`.
+    pub lazy: Vec<LazyDef>,
+    /// `(def node start offset, function)` of every eagerly lowered `def`
+    /// (only with `LowerOptions::record_defs`: the `JDRUBY_LAZY_CHECK` oracle).
+    pub def_starts: Vec<(u32, u32)>,
+}
+
+/// A `def` whose body is lowered on the first call (`Program::lazy`): its
+/// source is bytes `start..end` of the file, starting at `line`/`col`.
+#[derive(Debug, Clone, Default)]
+pub struct LazyDef {
+    pub func: FuncId,
+    pub start: u32,
+    pub end: u32,
+    /// Raw start line of the def (may be 0 or negative in evals).
+    pub line: i32,
+    pub col: u32,
+    /// Annotation hints (`hot def`...) of the def.
+    pub hints: u8,
+    /// Its `#:` signature comment, if any.
+    pub sig: Option<String>,
+}
+
+impl Program {
+    /// Function `fi` is a lazy-def stub (`Program::lazy`).
+    pub fn is_lazy_stub(&self, fi: u32) -> bool {
+        self.lazy.binary_search_by_key(&fi, |d| d.func.0).is_ok()
+    }
+    pub fn lazy_def(&self, fi: u32) -> Option<&LazyDef> {
+        self.lazy.binary_search_by_key(&fi, |d| d.func.0).ok().map(|i| &self.lazy[i])
+    }
+}
+
+/// Annotation hint bits (`Annot::hints`).
+pub const HINT_INLINE: u8 = 1;
+pub const HINT_NEVER_INLINE: u8 = 2;
+pub const HINT_HOT: u8 = 4;
+pub const HINT_COLD: u8 = 8;
+pub const HINT_AOT: u8 = 16;
+/// `final def` (checked at run time by lib/jdruby/annotations.rb).
+pub const HINT_FINAL: u8 = 32;
+
+/// Declared type of a parameter (`#:` RBS-inline signature subset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclTy {
+    Untyped,
+    Integer,
+    Float,
+    String,
+    Array,
+    Nil,
+}
+
+/// Annotations of one method.
+#[derive(Debug, Clone)]
+pub struct Annot {
+    pub func: FuncId,
+    pub hints: u8,
+    /// Positional parameters in order: (type, nilable). The entry check
+    /// (emitted by the lowering) has run before the body.
+    pub params: Vec<(DeclTy, bool)>,
+}
+
+impl Program {
+    /// Annotations of function `fi`, if any.
+    pub fn annot(&self, fi: usize) -> Option<&Annot> {
+        self.annots.iter().find(|a| a.func.0 as usize == fi)
+    }
+    /// Annotations of `f` (a function of this program, by address).
+    pub fn annot_of(&self, f: &Function) -> Option<&Annot> {
+        if self.annots.is_empty() {
+            return None;
+        }
+        let fi = self.funcs.iter().position(|g| std::ptr::eq(g, f))?;
+        self.annot(fi)
+    }
+}
+
+/// A `Program` shared read-only by many threads whose function bodies may be
+/// replaced in place by their owner (the interpreter's run-once body release,
+/// cg18). Interior mutability goes through the `UnsafeCell`, never through a
+/// cast of a shared reference.
+pub struct ProgCell(std::cell::UnsafeCell<Program>);
+
+// SAFETY: shared access is read-only except `replace_body`, whose contract
+// makes the caller serialise it with every reader of that body.
+unsafe impl Sync for ProgCell {}
+unsafe impl Send for ProgCell {}
+
+impl ProgCell {
+    pub fn new(p: Program) -> Self {
+        ProgCell(std::cell::UnsafeCell::new(p))
+    }
+    pub fn get_mut(&mut self) -> &mut Program {
+        self.0.get_mut()
+    }
+    /// Replaces the blocks (and register count) of function `fi`, returning
+    /// the old blocks.
+    ///
+    /// # Safety
+    /// No reference into `funcs[fi].blocks` may be live or created during
+    /// the call (readers of that body hold the same lock as the caller), and
+    /// no `&mut Program` may exist.
+    pub unsafe fn replace_body(&self, fi: usize, blocks: Vec<Block>, nregs: u32) -> Vec<Block> {
+        let p = self.0.get();
+        // the Vec header stays untouched: only the element is written
+        let fp = ((*p).funcs.as_ptr() as *mut Function).add(fi);
+        let r = std::ptr::replace(std::ptr::addr_of_mut!((*fp).blocks), blocks);
+        let nr = std::ptr::addr_of_mut!((*fp).nregs);
+        if *nr < nregs {
+            *nr = nregs;
+        }
+        r
+    }
+}
+
+impl std::ops::Deref for ProgCell {
+    type Target = Program;
+    fn deref(&self) -> &Program {
+        unsafe { &*self.0.get() }
+    }
 }
 
 impl Program {
@@ -58,6 +200,67 @@ impl Program {
     pub fn func(&self, id: FuncId) -> &Function {
         &self.funcs[id.0 as usize]
     }
+}
+
+/// Id-independent rendering of function `fi` and every function it refers
+/// to (blocks, nested defs, class bodies): symbols and strings by content,
+/// functions by first-use order. Two lowerings of the same source give the
+/// same text whatever ids their programs used (`JDRUBY_LAZY_CHECK`).
+pub fn canon(p: &Program, fi: FuncId) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let mut order: Vec<FuncId> = vec![fi];
+    let mut k = 0;
+    while k < order.len() {
+        let f = &p.funcs[order[k].0 as usize];
+        let mut syms: Vec<SymId> = vec![];
+        let mut strs: Vec<StrId> = vec![];
+        let mut pr = f.params.clone();
+        for kw in pr.kw.iter_mut() {
+            let n = syms.iter().position(|x| *x == kw.0).unwrap_or_else(|| {
+                syms.push(kw.0);
+                syms.len() - 1
+            });
+            kw.0 = SymId(n as u32);
+        }
+        let _ = writeln!(out, "fn#{k} {} {:?} line {} nregs {} env {:?} full {} cr {} params {:?}", f.name, f.kind, f.line, f.nregs, f.env_slots, f.full_env, f.catches_return, pr);
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let _ = writeln!(out, " bb{bi} h={:?} t={:?}", b.handler, b.term);
+            for i in &b.insts {
+                let mut i = i.clone();
+                i.map_ids(
+                    &mut |c| {
+                        let n = order.iter().position(|x| *x == c).unwrap_or_else(|| {
+                            order.push(c);
+                            order.len() - 1
+                        });
+                        FuncId(n as u32)
+                    },
+                    &mut |s| {
+                        let n = syms.iter().position(|x| *x == s).unwrap_or_else(|| {
+                            syms.push(s);
+                            syms.len() - 1
+                        });
+                        SymId(n as u32)
+                    },
+                    &mut |t| {
+                        let n = strs.iter().position(|x| *x == t).unwrap_or_else(|| {
+                            strs.push(t);
+                            strs.len() - 1
+                        });
+                        StrId(n as u32)
+                    },
+                );
+                let _ = writeln!(out, "  {i:?}");
+            }
+        }
+        let sn: Vec<&str> = syms.iter().map(|s| p.symbols[s.0 as usize].as_str()).collect();
+        let st: Vec<&[u8]> = strs.iter().map(|s| p.strings[s.0 as usize].as_slice()).collect();
+        let an = p.annot(order[k].0 as usize).map(|a| (a.hints, a.params.clone()));
+        let _ = writeln!(out, " syms {sn:?} strs {st:?} annot {an:?}");
+        k += 1;
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -271,7 +474,10 @@ pub enum Inst {
     StrConcat { dst: Reg, parts: Vec<Reg> },
     StrToSym { dst: Reg, src: Reg },
     /// Regexp from a (possibly interpolated) source String; Onigmo option bits.
-    Regexp { dst: Reg, src: Reg, opts: u32 },
+    /// (`opts & RE_STATIC`: constant source, built once and shared: assume.rs `jd_rt_regexp_lit`)
+    /// `site`: byte offset of the literal in its file (cg25: per-site identity of
+    /// constant literals, `jd_rt_regexp_lit`).
+    Regexp { dst: Reg, src: Reg, opts: u32, site: u32 },
 
     // ---- definitions ------------------------------------------------------
     DefMethod { dst: Reg, name: SymId, func: FuncId },
@@ -311,6 +517,10 @@ pub enum Inst {
     Not { dst: Reg, src: Reg },
     /// `dst = (src is nil)` as true/false, no dispatch (safe navigation `&.`).
     IsNil { dst: Reg, src: Reg },
+    /// `dst = (T === src)` as true/false for a builtin `#:` signature type,
+    /// no dispatch (class/tag test; subclasses count). Entry check of typed
+    /// parameters (docs/annotations.md).
+    IsType { dst: Reg, src: Reg, ty: DeclTy },
     /// Source line marker for backtraces and `__LINE__`-sensitive tooling.
     Line(u32),
     /// Loop back-edge / method-entry safepoint (GC, signals, Thread#raise).
@@ -412,8 +622,13 @@ impl Inst {
             Str { dst, .. } | EnvGet { dst, .. } | IvarGet { dst, .. } | GvarGet { dst, .. } | CvarGet { dst, .. } => {
                 *dst = m(*dst)
             }
-            SpecialGet { dst, .. } | DefMethod { dst, .. } | DefModule { dst, .. } => *dst = m(*dst),
-            Move { dst, src } | Splat { dst, src } | StrToSym { dst, src } | Not { dst, src } | IsNil { dst, src } => {
+            SpecialGet { dst, .. } | DefMethod { dst, .. } => *dst = m(*dst),
+            // cg26: the scoped base is read too (`module A::B`; yj5 25054)
+            DefModule { dst, base, .. } => {
+                *dst = m(*dst);
+                cb(base, m);
+            }
+            Move { dst, src } | Splat { dst, src } | StrToSym { dst, src } | Not { dst, src } | IsNil { dst, src } | IsType { dst, src, .. } => {
                 *dst = m(*dst);
                 *src = m(*src)
             }
@@ -519,6 +734,56 @@ impl Inst {
         }
     }
 
+    /// Rewrites every function, symbol and string id the instruction holds.
+    pub fn map_ids(&mut self, f: &mut dyn FnMut(FuncId) -> FuncId, s: &mut dyn FnMut(SymId) -> SymId, t: &mut dyn FnMut(StrId) -> StrId) {
+        use Inst::*;
+        fn bk(b: &mut Option<BlockArg>, f: &mut dyn FnMut(FuncId) -> FuncId) {
+            if let Some(BlockArg::Literal(c)) = b {
+                *c = f(*c)
+            }
+        }
+        match self {
+            BigInt(_, x) | Str { s: x, .. } => *x = t(*x),
+            Sym(_, x)
+            | IvarGet { name: x, .. }
+            | IvarSet { name: x, .. }
+            | GvarGet { name: x, .. }
+            | GvarSet { name: x, .. }
+            | CvarGet { name: x, .. }
+            | CvarSet { name: x, .. }
+            | ConstGet { name: x, .. }
+            | ConstSet { name: x, .. }
+            | IvarGetOf { name: x, .. }
+            | IvarSetOf { name: x, .. } => *x = s(*x),
+            Send { name, blk, .. } => {
+                *name = s(*name);
+                bk(blk, f)
+            }
+            Super { blk, .. } => bk(blk, f),
+            MakeProc { func, .. } | FramePush { func, .. } | NewCheck { init: func, .. } | SingletonClass { body: func, .. } => *func = f(*func),
+            DefMethod { name, func, .. } | DefSingletonMethod { name, func, .. } | DefClass { name, body: func, .. } | DefModule { name, body: func, .. } => {
+                *name = s(*name);
+                *func = f(*func)
+            }
+            Alias { new, old } | GvarAlias { new, old } => {
+                *new = s(*new);
+                *old = s(*old)
+            }
+            Defined { what, .. } => match what {
+                DefinedKind::Ivar(x) | DefinedKind::Gvar(x) | DefinedKind::Cvar(x) | DefinedKind::Const(_, x) | DefinedKind::Method(_, x) => *x = s(*x),
+                DefinedKind::Yield | DefinedKind::Super => {}
+            },
+            InlineCheck { name, callee, .. } => {
+                *name = s(*name);
+                match callee {
+                    Callee::Func(c) => *c = f(*c),
+                    Callee::AttrReader(x) | Callee::AttrWriter(x) => *x = s(*x),
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Can this instruction yield `UNDEF` (raise)? The back end emits the
     /// sentinel check only for these.
     pub fn can_raise(&self) -> bool {
@@ -545,6 +810,7 @@ impl Inst {
                 | Inst::Line(_)
                 | Inst::GvarAlias { .. }
                 | Inst::IsNil { .. }
+                | Inst::IsType { .. }
                 | Inst::InlineCheck { .. }
                 | Inst::NewCheck { .. }
                 | Inst::NewObj { .. }

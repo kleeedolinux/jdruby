@@ -52,6 +52,19 @@ pub fn new_ptr(cls: Value, addr: usize, size: Option<usize>, parent: Value) -> V
     let cls = if cls.is_nil() { crate::st().ptr_cls } else { cls };
     typed_new(cls, Kind::Data, Box::new(PtrData { addr, size, parent, alloc: None }))
 }
+/// A `[:pointer, cls]` value read from C (callback argument, return, field): a Pointer
+/// subclass wraps the address directly; any other class (a Native::Struct, an ffi
+/// Struct/ManagedStruct, a class with its own #initialize(ptr)) is built with
+/// `cls.new(pointer)`, as ffi's StructByReference#from_native does, so its
+/// #initialize runs (it used to be a Data object of the struct class without @pointer).
+pub fn box_typed(th: &mut Thread, cls: Value, addr: usize) -> R {
+    let pc = crate::st().ptr_cls;
+    if cls.is_nil() || cls == pc || call(th, cls, intern("<="), &[pc])?.truthy() {
+        return Ok(new_ptr(cls, addr, None, Value::NIL));
+    }
+    let p = new_ptr(Value::NIL, addr, None, Value::NIL);
+    call(th, cls, intern("new"), &[p])
+}
 pub fn alloc_ptr(cls: Value, n: usize, auto: bool, clear: bool) -> Value {
     let p = unsafe { if clear { calloc(n.max(1), 1) } else { malloc(n.max(1)) } } as *mut u8;
     jdruby_gc::adjust_external(n as isize);
@@ -109,7 +122,7 @@ pub unsafe fn read(th: &mut Thread, t: &Ty, a: usize) -> R {
         Ty::Enum(e) => crate::enum_sym(th, *e, (a as *const i32).read_unaligned() as i64)?,
         Ty::F32 => float_new((a as *const f32).read_unaligned() as f64),
         Ty::F64 => float_new((a as *const f64).read_unaligned()),
-        Ty::Ptr(c) => new_ptr(*c, (a as *const usize).read_unaligned(), None, Value::NIL),
+        Ty::Ptr(c) => box_typed(th, *c, (a as *const usize).read_unaligned())?,
         Ty::Cb(_) | Ty::Buf => new_ptr(Value::NIL, (a as *const usize).read_unaligned(), None, Value::NIL),
         Ty::Str => {
             let p = (a as *const usize).read_unaligned() as *const u8;
