@@ -133,6 +133,13 @@ fn t_new(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
     }
     let _g = root_scope();
     let t = root(thread_obj(c));
+    // the block's file:line for #inspect / #to_s (rb_thread_to_s)
+    if let Ok(loc) = call_str(th, b, "source_location", &[]) {
+        if is_array(loc) && ary_ref(loc).len() >= 2 && is_string(ary_ref(loc)[0]) {
+            let s = format!("{}:{}", str_lossy(ary_ref(loc)[0]), inspect_str(th, ary_ref(loc)[1])?);
+            set(t, "__loc", str_from(s));
+        }
+    }
     let data = root(ary_new(vec![t, b, ary_new(a.to_vec())]));
     // a new Thread starts with a copy of the creating fiber's storage (CRuby
     // thread_create_core: storage = rb_fiber_storage_get dup; compat7)
@@ -208,7 +215,9 @@ fn t_inspect_str(t: Value) -> String {
     let s = if st.is_nil() || st == Value::FALSE { "dead".to_string() } else { str_lossy(st) };
     let name = iv(t, "__name");
     let n = if is_string(name) { format!("@{} ", str_lossy(name)) } else { String::new() };
-    format!("#<Thread:0x{:016x} {}{}>", t.0, n, s)
+    let loc = iv(t, "__loc");
+    let l = if is_string(loc) { format!("{} ", str_lossy(loc)) } else { String::new() };
+    format!("#<Thread:0x{:016x} {}{}{}>", t.0, n, l, s)
 }
 /// The pending value that unwinds a killed green thread: an uncatchable throw
 /// (rescue does not see it, ensure blocks run), recognised in `thread_body`.
@@ -444,6 +453,11 @@ fn q_items(s: Value) -> Value {
 fn q_push(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     check_args(th, &a, 1, 2)?;
+    let tk = kw_get(th, kw, "timeout")?;
+    q_timeout_check(th, tk)?;
+    if a.get(1).is_some_and(|v| v.truthy()) && tk.is_some_and(|v| !v.is_nil()) {
+        return Err(th.arg_error("can't set a timeout if non_block is enabled"));
+    }
     if iv(s, "__closed").truthy() {
         return Err(th.raise(vm().c.closed_queue_error, "queue closed"));
     }
@@ -475,6 +489,15 @@ fn q_push(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
     Ok(s)
 }
+/// queue timeout: checked with rb_num2dbl up front, also when no wait follows
+fn q_timeout_check(th: &mut Thread, t: Option<Value>) -> R<()> {
+    let Some(v) = t else { return Ok(()) };
+    if v.is_nil() || is_a(v, vm().c.numeric) {
+        return Ok(());
+    }
+    let what = if is_string(v) { "string".to_string() } else if v == Value::TRUE { "true".to_string() } else if v == Value::FALSE { "false".to_string() } else { class_name(obj_class(v)) };
+    Err(th.type_error(format!("no implicit conversion to float from {}", what)))
+}
 /// Queue#num_waiting bookkeeping: threads blocked in pop (or push of a full SizedQueue).
 fn q_waiting(s: Value, d: i64) -> i64 {
     let n = iv(s, "__nw");
@@ -484,15 +507,21 @@ fn q_waiting(s: Value, d: i64) -> i64 {
 }
 fn q_pop(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
+    let t = kw_get(th, kw, "timeout")?;
+    q_timeout_check(th, t)?;
+    let non_block = a.first().is_some_and(|v| v.truthy());
+    if non_block && t.is_some_and(|v| !v.is_nil()) {
+        return Err(th.arg_error("can't set a timeout if non_block is enabled"));
+    }
     let items = q_items(s);
     if ary_ref(items).is_empty() {
+        // non_block: "queue empty" even when the queue is closed (queue_do_pop)
+        if non_block {
+            return Err(th.raise(vm().c.thread_error, "queue empty"));
+        }
         if iv(s, "__closed").truthy() {
             return Ok(Value::NIL);
         }
-        if a.first().is_some_and(|v| v.truthy()) {
-            return Err(th.raise(vm().c.thread_error, "queue empty"));
-        }
-        let t = kw_get(th, kw, "timeout")?;
         let dl = deadline_of(th, t)?;
         let sch = current_scheduler();
         if !sch.is_nil() {
@@ -846,17 +875,27 @@ pub fn init() {
     def(tc, "alive?", 0, |th, s, _, _| { spin_yield(th, s)?; let st = t_status_v(s); Ok(bool_v(st.truthy())) });
     def(tc, "stop?", 0, |_, s, _, _| { let st = t_status_v(s); Ok(bool_v(!st.truthy() || (is_string(st) && str_lossy(st) == "sleep"))) });
     def(tc, "status", 0, |th, s, _, _| { spin_yield(th, s)?; Ok(t_status_v(s)) });
-    def(tc, "[]", 1, |th, s, a, _| { let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(hash_get(th, tlocals(s), k)?.unwrap_or(Value::NIL)) });
-    def(tc, "[]=", 2, |th, s, a, _| { let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; hash_set(th, tlocals(s), k, a[1])?; Ok(a[1]) });
-    def(tc, "fetch", -1, |th, s, a, b| { if a.is_empty() || a.len() > 2 { return Err(raise_argc(th, a.len(), 1, 2isize)); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; match hash_get(th, tlocals(s), k)? { Some(v) => Ok(v), None if b.truthy() => yield1(th, b, k), None if a.len() > 1 => Ok(a[1]), None => { let e = exc_new(vm().c.key_error, &format!("key not found: {}", inspect_str(th, k)?)); Err(raise_value(th, e)) } } });
-    def(tc, "key?", 1, |th, s, a, _| { let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(bool_v(hash_get(th, tlocals(s), k)?.is_some())) });
+    def(tc, "[]", 1, |th, s, a, _| { let k = tl_key(th, a[0])?; Ok(hash_get(th, tlocals(s), k)?.unwrap_or(Value::NIL)) });
+    def(tc, "[]=", 2, |th, s, a, _| { let k = tl_key(th, a[0])?; tl_frozen(th, s)?; hash_set(th, tlocals(s), k, a[1])?; Ok(a[1]) });
+    def(tc, "fetch", -1, |th, s, a, b| { if a.is_empty() || a.len() > 2 { return Err(raise_argc(th, a.len(), 1, 2isize)); } let k = tl_key(th, a[0])?; match hash_get(th, tlocals(s), k)? { Some(v) => Ok(v), None if b.truthy() => yield1(th, b, k), None if a.len() > 1 => Ok(a[1]), None => { let e = exc_new(vm().c.key_error, &format!("key not found: {}", inspect_str(th, k)?)); Err(raise_value(th, e)) } } });
+    def(tc, "key?", 1, |th, s, a, _| { let k = tl_key(th, a[0])?; Ok(bool_v(hash_get(th, tlocals(s), k)?.is_some())) });
     def(tc, "keys", 0, |th, s, _, _| call_str(th, tlocals(s), "keys", &[]));
-    def(tc, "thread_variable_get", 1, |th, s, a, _| { let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(Value::NIL); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(hash_get(th, h, k)?.unwrap_or(Value::NIL)) });
-    def(tc, "thread_variable_set", 2, |th, s, a, _| { let mut h = iv(s, "__tvars"); if !is_hash(h) { h = hash_new(); set(s, "__tvars", h); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; hash_set(th, h, k, a[1])?; Ok(a[1]) });
-    def(tc, "thread_variable?", 1, |th, s, a, _| { let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(Value::FALSE); } let k = if is_string(a[0]) { intern(&str_lossy(a[0])) } else { a[0] }; Ok(bool_v(hash_get(th, h, k)?.is_some())) });
+    def(tc, "thread_variable_get", 1, |th, s, a, _| { let k = tl_key(th, a[0])?; let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(Value::NIL); } Ok(hash_get(th, h, k)?.unwrap_or(Value::NIL)) });
+    def(tc, "thread_variable_set", 2, |th, s, a, _| { let k = tl_key(th, a[0])?; tl_frozen(th, s)?; let mut h = iv(s, "__tvars"); if !is_hash(h) { h = hash_new(); set(s, "__tvars", h); } hash_set(th, h, k, a[1])?; Ok(a[1]) });
+    def(tc, "thread_variable?", 1, |th, s, a, _| { let k = tl_key(th, a[0])?; let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(Value::FALSE); } Ok(bool_v(hash_get(th, h, k)?.is_some())) });
     def(tc, "thread_variables", 0, |th, s, _, _| { let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(ary_new(vec![])); } call_str(th, h, "keys", &[]) });
     def(tc, "name", 0, |_, s, _, _| Ok(iv(s, "__name")));
-    def(tc, "name=", 1, |_, s, a, _| {
+    def(tc, "name=", 1, |th, s, a, _| {
+        // rb_thread_setname: nil or a String (#to_str), no NUL byte
+        let mut a = [a[0]];
+        if !a[0].is_nil() {
+            if !is_string(a[0]) {
+                a[0] = expect_str(th, a[0])?;
+            }
+            if str_bytes(a[0]).contains(&0) {
+                return Err(th.arg_error("string contains null byte"));
+            }
+        }
         set(s, "__name", a[0]);
         // the OS thread name (/proc/self/task/*/comm) while this thread runs (compat6)
         let b: Vec<u8> = if is_string(a[0]) { str_bytes(a[0]).to_vec() } else { vec![] };
@@ -879,8 +918,16 @@ pub fn init() {
     def(tc, "raise", -1, t_raise);
     def(tc, "wakeup", 0, |_, s, _, _| { set(s, "__wakeup", Value::TRUE); Ok(s) });
     def(tc, "run", 0, |th, s, _, _| { set(s, "__wakeup", Value::TRUE); sched_pass(th)?; Ok(s) });
-    def(tc, "priority", 0, |_, _, _, _| Ok(Value::fixnum(0)));
-    def(tc, "priority=", 1, |_, _, a, _| Ok(a[0]));
+    // the priority is kept (clamped to -3..3, RUBY_THREAD_PRIORITY_MIN/MAX) but not used
+    def(tc, "priority", 0, |_, s, _, _| { let v = iv(s, "__prio"); Ok(if v.is_nil() { Value::fixnum(0) } else { v }) });
+    def(tc, "priority=", 1, |th, s, a, _| {
+        if !is_integer(a[0]) {
+            return Err(th.type_error(format!("no implicit conversion of {} into Integer", class_name(obj_class(a[0])))));
+        }
+        let p = expect_int(th, a[0])?.clamp(-3, 3);
+        set(s, "__prio", Value::fixnum(p));
+        Ok(a[0])
+    });
     // ThreadGroup: membership is an ivar of the thread; Default holds the rest
     let tg = define_class("ThreadGroup", vm().c.object);
     let tg_default = new_object(tg);
@@ -921,8 +968,8 @@ pub fn init() {
     def(tc, "backtrace", -1, |th, s, a, _| thread_bt(th, s, a, false));
     def(tc, "backtrace_locations", -1, |th, s, a, _| thread_bt(th, s, a, true));
     def(tc, "native_thread_id", 0, |_, s, _, _| Ok(fix(if s == main_thread_obj() { std::process::id() as i64 } else { 0 })));
-    def(tc, "inspect", 0, |_, s, _, _| Ok(str_from(t_inspect_str(s))));
-    def(tc, "to_s", 0, |_, s, _, _| Ok(str_from(t_inspect_str(s))));
+    def(tc, "inspect", 0, |_, s, _, _| { let x = t_inspect_str(s); let e = if x.is_ascii() { ENC_BINARY } else { ENC_UTF8 }; Ok(str_from_vec(x.into_bytes(), e)) });
+    def(tc, "to_s", 0, |_, s, _, _| { let x = t_inspect_str(s); let e = if x.is_ascii() { ENC_BINARY } else { ENC_UTF8 }; Ok(str_from_vec(x.into_bytes(), e)) });
     // Mutex
     let mc = define_class_under(tc, "Mutex", c.object);
     const_set(c.object, intern("Mutex"), mc);
@@ -948,8 +995,18 @@ pub fn init() {
     });
     def(mc, "sleep", -1, |th, s, a, _| {
         let t0 = Instant::now();
+        // the duration is checked first, also on an unlocked mutex (rb_mutex_sleep)
+        let d = match a.first() {
+            Some(&v) if !v.is_nil() => {
+                let f = expect_f64(th, v)?;
+                if f < 0.0 {
+                    return Err(th.arg_error("time interval must not be negative"));
+                }
+                Some(Duration::from_secs_f64(f))
+            }
+            _ => None,
+        };
         mutex_unlock(th, s)?;
-        let d = match a.first() { Some(&v) if !v.is_nil() => Some(Duration::from_secs_f64(expect_f64(th, v)?.max(0.0))), _ => None };
         let r = sleep_for(th, d);
         mutex_lock(th, s)?;
         r?;
@@ -1049,7 +1106,28 @@ pub fn init() {
     let qc = define_class_under(tc, "Queue", c.object);
     const_set(c.object, intern("Queue"), qc);
     include_module(main_thread(), qc, c.enumerable).ok();
-    def_private(qc, "initialize", -1, |th, s, a, _| { if let Some(&v) = a.first() { let v = crate::enumerable::to_vec(th, v)?; set(s, "__q", ary_new(v)); } Ok(Value::NIL) });
+    def_private(qc, "initialize", -1, |th, s, a, _| {
+        check_args(th, a, 0, 1)?;
+        if let Some(&v) = a.first() {
+            // rb_queue_initialize: rb_convert_type(initial, T_ARRAY, "Array", "to_a")
+            let arr = if is_array(v) {
+                v
+            } else {
+                let cn = class_name(obj_class(v));
+                if !respond_to(v, intern("to_a"), true) {
+                    return Err(th.type_error(format!("can't convert {} into Array", cn)));
+                }
+                let r = call_str(th, v, "to_a", &[])?;
+                if !is_array(r) {
+                    let rn = class_name(obj_class(r));
+                    return Err(th.type_error(format!("can't convert {} to Array ({}#to_a gives {})", cn, cn, rn)));
+                }
+                r
+            };
+            set(s, "__q", ary_new(ary_ref(arr).clone()));
+        }
+        Ok(Value::NIL)
+    });
     for (n, ar, f) in [
         ("push", -1, q_push as RFn),
         ("<<", -1, q_push),
@@ -1072,7 +1150,14 @@ pub fn init() {
     const_set(c.object, intern("SizedQueue"), sq);
     def_private(sq, "initialize", 1, |th, s, a, _| { let n = expect_int(th, a[0])?; if n <= 0 { return Err(th.arg_error("queue size must be positive")); } set(s, "__max", fix(n)); Ok(Value::NIL) });
     def(sq, "max", 0, |_, s, _, _| Ok(iv(s, "__max")));
-    def(sq, "max=", 1, |_, s, a, _| { set(s, "__max", a[0]); Ok(a[0]) });
+    def(sq, "max=", 1, |th, s, a, _| {
+        let n = expect_int(th, a[0])?;
+        if n <= 0 {
+            return Err(th.arg_error("queue size must be positive"));
+        }
+        set(s, "__max", fix(n));
+        Ok(a[0])
+    });
     let cv = define_class_under(tc, "ConditionVariable", c.object);
     const_set(c.object, intern("ConditionVariable"), cv);
     def(cv, "wait", -1, cv_wait);
@@ -1313,6 +1398,30 @@ fn inner_fiber() -> Option<Value> {
 }
 /// Thread#[] storage: fiber-local, as in CRuby. For the current thread inside a Fiber
 /// it is that fiber's own Hash; otherwise the thread's (root fiber's) Hash.
+/// Thread#[] / #thread_variable_get & co key: a Symbol, a String or a #to_str object
+/// (interned); anything else is a TypeError (rb_to_symbol: "123 is not a symbol nor a string")
+fn tl_key(th: &mut Thread, v: Value) -> R<Value> {
+    if is_symbol(v) {
+        return Ok(v);
+    }
+    if is_string(v) {
+        return Ok(intern(&str_lossy(v)));
+    }
+    if v.is_heap() && respond_to(v, intern("to_str"), true) {
+        let s = expect_str(th, v)?;
+        return Ok(intern(&str_lossy(s)));
+    }
+    let i = inspect_str(th, v)?;
+    Err(th.type_error(format!("{} is not a symbol nor a string", i)))
+}
+/// Setting a fiber/thread local on a frozen Thread: FrozenError (rb_thread_local_aset)
+fn tl_frozen(th: &mut Thread, t: Value) -> R<()> {
+    if is_frozen(t) {
+        let e = exc_new(vm().c.frozen_error, "can't modify frozen thread locals");
+        return Err(raise_value(th, e));
+    }
+    Ok(())
+}
 fn tlocals(t: Value) -> Value {
     if t == current() {
         if let Some(c) = inner_fiber() {

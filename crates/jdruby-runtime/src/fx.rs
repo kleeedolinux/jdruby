@@ -43,9 +43,21 @@ pub fn hash_bytes(b: &[u8]) -> u64 {
     }
     let r = c.remainder();
     if !r.is_empty() {
-        let mut t = [0u8; 8];
-        t[..r.len()].copy_from_slice(r);
-        h = (h ^ u64::from_le_bytes(t)).wrapping_mul(K).rotate_left(31);
+        // cpx4: the zero-padded little-endian tail from 4/2/1-byte loads (same
+        // value as copying into a zeroed [u8; 8]; the copy was a memmove call)
+        let (n, mut x, mut o) = (r.len(), 0u64, 0usize);
+        if n & 4 != 0 {
+            x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as u64;
+            o = 4;
+        }
+        if n & 2 != 0 {
+            x |= (u16::from_le_bytes([r[o], r[o + 1]]) as u64) << (o * 8);
+            o += 2;
+        }
+        if n & 1 != 0 {
+            x |= (r[o] as u64) << (o * 8);
+        }
+        h = (h ^ x).wrapping_mul(K).rotate_left(31);
     }
     mix(h)
 }

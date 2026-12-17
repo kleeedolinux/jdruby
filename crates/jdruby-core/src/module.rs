@@ -795,28 +795,28 @@ fn set_const_visibility(th: &mut Thread, s: Value, a: &[Value], private: bool) -
     vm().const_serial += 1;
     Ok(Value::NIL)
 }
-fn cvar_name(th: &mut Thread, v: Value) -> R {
+fn cvar_name(th: &mut Thread, recv: Value, v: Value) -> R {
     let n = expect_sym(th, v)?;
     if !sym_bytes(n).starts_with(b"@@") {
-        return Err(raise_name_error(th, format!("'{}' is not allowed as a class variable name", sym_str(n)), n, Value::NIL));
+        return Err(raise_name_error(th, format!("'{}' is not allowed as a class variable name", sym_str(n)), v, recv));
     }
     Ok(n)
 }
 fn m_cvar_get(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let n = cvar_name(th, a[0])?;
+    let n = cvar_name(th, s, a[0])?;
     match cvar_lookup_checked(th, s, n)? {
         Some((_, v)) => Ok(v),
         None => Err(raise_name_error(th, format!("uninitialized class variable {} in {}", sym_str(n), class_name(s)), n, s)),
     }
 }
 fn m_cvar_set(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let n = cvar_name(th, a[0])?;
+    let n = cvar_name(th, s, a[0])?;
     check_frozen(th, s)?;
     cvar_set(s, n, a[1]);
     Ok(a[1])
 }
 fn m_remove_cvar(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let n = cvar_name(th, a[0])?;
+    let n = cvar_name(th, s, a[0])?;
     check_frozen(th, s)?;
     if let Some(v) = cdata(s).cvars.remove(&n.0) {
         return Ok(v);
@@ -827,7 +827,7 @@ fn m_remove_cvar(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Err(raise_name_error(th, format!("class variable {} not defined for {}", sym_str(n), class_name(s)), n, s))
 }
 fn m_cvar_defined(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let n = cvar_name(th, a[0])?;
+    let n = cvar_name(th, s, a[0])?;
     Ok(bool_v(cvar_lookup(s, n).is_some()))
 }
 fn m_cvars(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {

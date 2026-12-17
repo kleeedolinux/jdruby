@@ -282,6 +282,8 @@ pub const REDEF_STRING: u32 = 128;
 /// `envdemote::NO_SPILL`) got a user definition: env-demoted code spills
 /// binding-only locals around literal-block sends to those names.
 pub const REDEF_CORE_ITER: u32 = 256;
+/// cpx4: Symbol#== (runtime `jd_rt_op_eq` Symbol fast path).
+pub const REDEF_SYMBOL_EQ: u32 = 512;
 
 /// Entry points provided by the CLI/AOT driver (crates/jdruby `aot.rs`), not
 /// by the runtime crate (so `RT_FNS` and the runtime's `rt_symbols()` stay in

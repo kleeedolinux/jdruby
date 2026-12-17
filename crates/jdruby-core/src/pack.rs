@@ -26,6 +26,7 @@ fn parse(th: &mut Thread, f: &[u8], pack: bool) -> R<Vec<Dir>> {
             continue;
         }
         let mut big = None;
+        let mut native = false;
         while i < f.len() && matches!(f[i], b'_' | b'!' | b'<' | b'>') {
             if !b"sSiIlLqQjJ".contains(&c) && (f[i] == b'_' || f[i] == b'!') {
                 return Err(th.arg_error(format!("'{}' allowed only after types sSiIlLqQjJ", f[i] as char)));
@@ -33,10 +34,16 @@ fn parse(th: &mut Thread, f: &[u8], pack: bool) -> R<Vec<Dir>> {
             match f[i] {
                 b'<' => big = Some(false),
                 b'>' => big = Some(true),
-                _ => {}
+                _ => native = true,
             }
             i += 1;
         }
+        // compat9: l_/L_ (and !) are the native C long: 8 bytes on x86_64-linux (CRuby)
+        let c = match (native, c) {
+            (true, b'l') => b'q',
+            (true, b'L') => b'Q',
+            _ => c,
+        };
         let mut d = Dir { c, big, count: None, star: false };
         if i < f.len() && f[i] == b'*' {
             d.star = true;

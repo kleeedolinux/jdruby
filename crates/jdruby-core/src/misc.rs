@@ -96,7 +96,24 @@ fn set_arg_items(th: &mut Thread, v: Value) -> R<Vec<Value>> {
     if is_kind(v, Kind::Object) && is_a(v, vm().c.set) {
         return Ok(set_items(v));
     }
+    // set_merge_enum_into: anything with #each_entry, else "value must be enumerable"
+    if !is_kind(v, Kind::Array) {
+        if !respond_to(v, intern("each_entry"), true) {
+            return Err(th.arg_error("value must be enumerable"));
+        }
+        if !respond_to(v, intern("each"), true) {
+            let e = call_str(th, v, "enum_for", &[intern("each_entry")])?;
+            return crate::enumerable::to_vec(th, e);
+        }
+    }
     crate::enumerable::to_vec(th, v)
+}
+/// Set#subset? & co: the argument must be a Set (ArgumentError "value must be a set")
+fn set_arg_set(th: &mut Thread, v: Value) -> R<()> {
+    if is_kind(v, Kind::Object) && is_a(v, vm().c.set) {
+        return Ok(());
+    }
+    Err(th.arg_error("value must be a set"))
 }
 
 // ---- GC module surface (CRuby gc.c / gc.rb names over jdruby_gc's counters) -------------
@@ -570,7 +587,19 @@ pub fn init(args: &[String]) {
         Ok(a[1])
     });
     def(esc, "store", 2, |th, s, a, _| call_str(th, s, "[]=", a));
-    def(esc, "delete", 1, |th, s, a, _| { let k = expect_string(th, a[0])?; if !k.is_empty() && !k.contains(['=', '\0']) { unsafe { std::env::remove_var(&k) }; } let r = hash_delete(th, s, a[0])?.unwrap_or(Value::NIL); env_changed(&k); Ok(r) });
+    def(esc, "delete", 1, |th, s, a, b| {
+        let ks = if is_string(a[0]) { a[0] } else { expect_str(th, a[0])? };
+        let k = expect_string(th, ks)?;
+        if !k.is_empty() && !k.contains(['=', '\0']) { unsafe { std::env::remove_var(&k) }; }
+        let r = hash_delete(th, s, ks)?;
+        env_changed(&k);
+        match r {
+            Some(v) => Ok(v),
+            // env_delete_m: the block gets the name when there was no such variable
+            None if b.truthy() => yield1(th, b, ks),
+            None => Ok(Value::NIL),
+        }
+    });
     // the other mutating Hash methods run on a copy whose result becomes ENV and the
     // process environment (children, getenv): ENV.replace in Bundler.with_unbundled_env
     for (m, ar) in [("replace", 1), ("update", -1), ("merge!", -1), ("clear", 0), ("shift", 0),
@@ -590,9 +619,76 @@ pub fn init(args: &[String]) {
             Ok(if r == h { s } else { r })
         });
     }
+    // compat10: names and values convert with #to_str (env_name / rb_check_string_type)
+    // before the Hash lookup; ENV can't be duplicated (env_dup / env_clone)
+    for m in ["[]", "fetch", "assoc", "include?", "key?", "has_key?", "member?", "values_at", "slice"] {
+        def(esc, m, -1, |th, s, a, b| {
+            let me = rme(frame_me(th.frame()));
+            let name = if me.orig_name.is_nil() { me.name } else { me.orig_name };
+            let many = matches!(sym_str(name), "values_at" | "slice");
+            let _g = root_scope();
+            let mut args = a.to_vec();
+            let n = if many { args.len() } else { args.len().min(1) };
+            for x in args.iter_mut().take(n) {
+                if !is_string(*x) {
+                    *x = root(expect_str(th, *x)?);
+                }
+            }
+            if sym_str(name) == "slice" {
+                // the result keys are the given objects (env_slice)
+                let out = hash_new();
+                for (i, &k) in args.iter().enumerate() {
+                    if let Some(v) = hash_get(th, s, k)? {
+                        hash_set(th, out, a[i], v)?;
+                    }
+                }
+                return Ok(out);
+            }
+            let hm = find_method(vm().c.hash, name).unwrap();
+            invoke(th, s, hm, &args, b, false)
+        });
+    }
+    def(esc, "key", 1, |th, s, a, _| {
+        let v = if is_string(a[0]) { a[0] } else { expect_str(th, a[0])? };
+        let hm = find_method(vm().c.hash, intern("key")).unwrap();
+        invoke(th, s, hm, &[v], Value::NIL, false)
+    });
+    for m in ["rassoc", "value?", "has_value?"] {
+        def(esc, m, 1, |th, s, a, _| {
+            let me = rme(frame_me(th.frame()));
+            let name = if me.orig_name.is_nil() { me.name } else { me.orig_name };
+            let v = if is_string(a[0]) { a[0] } else if respond_to(a[0], intern("to_str"), true) { expect_str(th, a[0])? } else { return Ok(Value::NIL) };
+            let hm = find_method(vm().c.hash, name).unwrap();
+            invoke(th, s, hm, &[v], Value::NIL, false)
+        });
+    }
+    def(esc, "dup", 0, |th, _, _, _| Err(th.type_error("Cannot dup ENV, use ENV.to_h to get a copy of ENV as a hash")));
+    def(esc, "clone", -1, |th, _, a, _| {
+        let (_, kw) = kwargs(th, a);
+        if let Some(kw) = kw {
+            for (k, v) in hash_pairs(kw) {
+                if sym_str(k) != "freeze" {
+                    let ks = inspect_str(th, k)?;
+                    return Err(th.arg_error(format!("unknown keyword: {}", ks)));
+                }
+                if !(v.is_nil() || v == Value::TRUE || v == Value::FALSE) {
+                    return Err(th.arg_error(format!("unexpected value for freeze: {}", class_name(obj_class(v)))));
+                }
+            }
+        }
+        Err(th.type_error("Cannot clone ENV, use ENV.to_h to get a copy of ENV as a hash"))
+    });
     def(esc, "inspect", 0, |th, s, _, _| crate::hash::hash_inspect(th, s));
     def(esc, "to_s", 0, |_, _, _, _| Ok(str_from("ENV")));
-    def(esc, "to_h", 0, |_, s, _, _| { let h = hash_new(); hash_copy_into(h, s); Ok(h) });
+    def(esc, "to_h", 0, |th, s, _, b| {
+        let _g = root_scope();
+        let h = root(hash_new());
+        hash_copy_into(h, s);
+        if b.truthy() {
+            return call_blk(th, h, intern("to_h"), &[], b);
+        }
+        Ok(h)
+    });
     // a copy, as CRuby (Bundler.with_env: backup = ENV.to_hash; ENV.replace(env) ... restore)
     def(esc, "to_hash", 0, |_, s, _, _| { let h = hash_new(); hash_copy_into(h, s); Ok(h) });
     const_set(c.object, intern("ENV"), env);
@@ -704,6 +800,13 @@ pub fn init(args: &[String]) {
         const_set(o, intern(n), freeze(str_from(v)));
     }
     const_set(o, intern("RUBY_PATCHLEVEL"), Value::fixnum(0));
+    // Ruby 4.0: module Ruby holds the same objects as the RUBY_* constants (Ruby::VERSION ...)
+    let rm = define_module("Ruby");
+    for n in ["VERSION", "PLATFORM", "ENGINE", "RELEASE_DATE", "COPYRIGHT", "DESCRIPTION", "ENGINE_VERSION", "REVISION", "PATCHLEVEL"] {
+        if let Some(v) = const_get_own(o, intern(&format!("RUBY_{n}"))) {
+            const_set(rm, intern(n), v);
+        }
+    }
     // Module#const_added default (private no-op, so `super` from an override works)
     def_private(c.module, "const_added", 1, |_, _, _, _| Ok(Value::NIL));
     // Set
@@ -728,8 +831,7 @@ pub fn init(args: &[String]) {
         ("keep_if", 0, |th, s, _, b| set_filter(th, s, b, true, false)),
         ("reject!", 0, |th, s, _, b| set_filter(th, s, b, false, true)),
         ("delete_if", 0, |th, s, _, b| set_filter(th, s, b, false, false)),
-        ("map!", 0, |th, s, _, b| { need_block!(th, b, s, "map!", &[]); check_frozen(th, s)?; let items = ary_collect(set_items(s).into_iter()); let h = set_h(s); let out = ary_new(vec![]); for x in ary_ref(items).clone() { let v = yield1(th, b, x)?; ary_push(out, v); } hash_clear(h); for v in ary_ref(out).clone() { hash_set(th, h, v, Value::TRUE)?; } Ok(s) }),
-        ("collect!", 0, |th, s, a, b| call_blk(th, s, intern("map!"), a, b)),
+        ("collect!", 0, |th, s, _, b| { need_block!(th, b, s, "collect!", &[]); check_frozen(th, s)?; let items = ary_collect(set_items(s).into_iter()); let h = set_h(s); let out = ary_new(vec![]); for x in ary_ref(items).clone() { let v = yield1(th, b, x)?; ary_push(out, v); } hash_clear(h); for v in ary_ref(out).clone() { hash_set(th, h, v, Value::TRUE)?; } Ok(s) }),
         ("subtract", 1, |th, s, a, _| { check_frozen(th, s)?; let h = set_h(s); for x in set_arg_items(th, a[0])? { hash_delete(th, h, x)?; } Ok(s) }),
         ("classify", 0, |th, s, _, b| { need_block!(th, b, s, "classify", &[]); let out = hash_new(); for x in set_items(s) { let k = yield1(th, b, x)?; let cur = match hash_get(th, out, k)? { Some(v) => v, None => { let n = set_from(th, &[])?; hash_set(th, out, k, n)?; n } }; let ch = set_h(cur); hash_set(th, ch, x, Value::TRUE)?; } Ok(out) }),
         ("divide", 0, |th, s, _, b| { need_block!(th, b, s, "divide", &[]); let h = call_blk(th, s, intern("classify"), &[], b)?; let vals: Vec<Value> = hash_pairs(h).into_iter().map(|p| p.1).collect(); set_from(th, &vals) }),
@@ -799,13 +901,13 @@ pub fn init(args: &[String]) {
         ("intersection", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let o = set_from(th, &items)?; let oh = set_h(o); let mut v = vec![]; for x in set_items(s) { if hash_get(th, oh, x)?.is_some() { v.push(x); } } set_from(th, &v) }),
         ("-", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let o = set_from(th, &items)?; let oh = set_h(o); let mut v = vec![]; for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { v.push(x); } } set_from(th, &v) }),
         ("difference", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let o = set_from(th, &items)?; let oh = set_h(o); let mut v = vec![]; for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { v.push(x); } } set_from(th, &v) }),
-        ("subset?", 1, |th, s, a, _| { let oh = set_h(a[0]); for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
+        ("subset?", 1, |th, s, a, _| { set_arg_set(th, a[0])?; let oh = set_h(a[0]); for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
         ("intersect?", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let sh = set_h(s); for x in items { if hash_get(th, sh, x)?.is_some() { return Ok(Value::TRUE); } } Ok(Value::FALSE) }),
         ("disjoint?", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let sh = set_h(s); for x in items { if hash_get(th, sh, x)?.is_some() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
         ("<", 1, |th, s, a, _| { let le = call_str(th, s, "<=", a)?; Ok(bool_v(le.truthy() && hash_len(set_h(s)) < hash_len(set_h(a[0])))) }),
-        ("proper_subset?", 1, |th, s, a, _| { let le = call_str(th, s, "<=", a)?; Ok(bool_v(le.truthy() && hash_len(set_h(s)) < hash_len(set_h(a[0])))) }),
+        ("proper_subset?", 1, |th, s, a, _| { set_arg_set(th, a[0])?; let le = call_str(th, s, "<=", a)?; Ok(bool_v(le.truthy() && hash_len(set_h(s)) < hash_len(set_h(a[0])))) }),
         (">", 1, |th, s, a, _| { let ge = call_str(th, a[0], "<=", &[s])?; Ok(bool_v(ge.truthy() && hash_len(set_h(s)) > hash_len(set_h(a[0])))) }),
-        ("proper_superset?", 1, |th, s, a, _| { let ge = call_str(th, a[0], "<=", &[s])?; Ok(bool_v(ge.truthy() && hash_len(set_h(s)) > hash_len(set_h(a[0])))) }),
+        ("proper_superset?", 1, |th, s, a, _| { set_arg_set(th, a[0])?; let ge = call_str(th, a[0], "<=", &[s])?; Ok(bool_v(ge.truthy() && hash_len(set_h(s)) > hash_len(set_h(a[0])))) }),
         ("<=>", 1, |th, s, a, _| { if !is_a(a[0], vm().c.set) { return Ok(Value::NIL); } let le = call_str(th, s, "<=", a)?.truthy(); let ge = call_str(th, a[0], "<=", &[s])?.truthy(); Ok(match (le, ge) { (true, true) => fix(0), (true, false) => fix(-1), (false, true) => fix(1), _ => Value::NIL }) }),
         ("<=", 1, |th, s, a, _| { let oh = set_h(a[0]); for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
         ("^", 1, |th, s, a, _| {
@@ -815,7 +917,7 @@ pub fn init(args: &[String]) {
             }
             Ok(out)
         }),
-        ("superset?", 1, |th, s, a, _| { let sh = set_h(s); for x in set_items(a[0]) { if hash_get(th, sh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
+        ("superset?", 1, |th, s, a, _| { set_arg_set(th, a[0])?; let sh = set_h(s); for x in set_items(a[0]) { if hash_get(th, sh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
         (">=", 1, |th, s, a, _| { let sh = set_h(s); for x in set_items(a[0]) { if hash_get(th, sh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
         ("==", 1, |th, s, a, _| { if !(is_kind(a[0], Kind::Object) && is_a(a[0], vm().c.set)) { return Ok(Value::FALSE); } if hash_len(set_h(s)) != hash_len(set_h(a[0])) { return Ok(Value::FALSE); } let oh = set_h(a[0]); for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
         ("hash", 0, |th, s, _, _| { let mut h: u64 = 7; for x in set_items(s) { h = h.wrapping_add(key_hash(th, x, false)?); } Ok(Value::fixnum((h >> 2) as i64)) }),
@@ -827,6 +929,10 @@ pub fn init(args: &[String]) {
         ("freeze", 0, |_, s, _, _| { freeze(set_h(s)); Ok(freeze(s)) }),
     ] {
         def(set, n, ar, f);
+    }
+    // the aliases of CRuby 4.0's core Set (Set.instance_method(:<<) == instance_method(:add))
+    for (new, old) in [("<<", "add"), ("===", "include?"), (">=", "superset?"), ("<=", "subset?"), ("eql?", "=="), ("+", "|"), ("<", "proper_subset?"), ("length", "size"), (">", "proper_superset?"), ("union", "|"), ("intersection", "&"), ("difference", "-"), ("to_s", "inspect"), ("map!", "collect!"), ("filter!", "select!"), ("member?", "include?")] {
+        let _ = alias_method(main_thread(), set, intern(new), intern(old));
     }
     vm().builtin_features.insert("set".into(), |_| Ok(()));
     // Core classes written in Ruby (lib/jdruby/*.rb), loaded on first use.

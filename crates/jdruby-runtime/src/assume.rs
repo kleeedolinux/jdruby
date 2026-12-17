@@ -325,6 +325,9 @@ pub fn op_bit(c: Value, name: Value) -> u32 {
     } else if c == cc.string && name == sym::EQ {
         // entry.rs jd_rt_op_eq String fast path (cg27)
         REDEF_STRING
+    } else if c == cc.symbol && name == sym::EQ {
+        // entry.rs jd_rt_op_eq Symbol fast path (cpx4)
+        REDEF_SYMBOL_EQ
     } else if c == cc.basic_object && name == sym::NOT {
         REDEF_NOT
     } else {

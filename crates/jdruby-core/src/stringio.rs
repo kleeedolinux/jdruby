@@ -156,22 +156,62 @@ fn s_write(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
     Ok(usz(n))
 }
+/// Encoding of the lines gets/each_line/readlines return: the external one (strio_getline).
+fn line_enc(th: &mut Thread, s: Value) -> R<u64> {
+    let e = ivar_get(s, intern("__sio_enc"));
+    if e.truthy() {
+        return crate::string::enc_from_value(th, e);
+    }
+    Ok(str_enc(sio(th, s)?.s))
+}
+fn read_line_str(th: &mut Thread, s: Value, a: &[Value]) -> R<Option<Value>> {
+    // (keyword arguments are taken from th.kw first, before any call)
+    let Some(l) = read_line(th, s, a)? else { return Ok(None) };
+    let enc = line_enc(th, s)?;
+    Ok(Some(str_from_vec(l, enc)))
+}
 fn read_line(th: &mut Thread, s: Value, a: &[Value]) -> R<Option<Vec<u8>>> {
     let (a, kw) = kwargs(th, a);
     let chomp = kw_get(th, kw, "chomp")?.is_some_and(|v| v.truthy());
     let mut sep: Option<Vec<u8>> = Some(b"\n".to_vec());
     let mut limit: Option<usize> = None;
-    for &v in &a {
-        if v.is_nil() {
-            sep = None;
-        } else if is_integer(v) {
-            // a negative limit means no limit (CRuby)
-            let l = expect_int(th, v)?;
-            limit = if l < 0 { None } else { Some(l as usize) };
-        } else {
-            sep = Some(rstr(expect_str(th, v)?).s.clone());
+    // prepare_getline_args: (sep), (limit), (sep, limit); one non-String argument is a
+    // separator if it converts with #to_str, a limit (#to_int) otherwise
+    let mut lim_arg: Option<Value> = None;
+    match a.len() {
+        0 => {
+            // the default separator is $/ (nil: the whole rest)
+            let rs = gvar_raw("$/");
+            if rs.is_nil() {
+                sep = None;
+            } else if is_string(rs) && &rstr(rs).s[..] != &b"\n"[..] {
+                sep = Some(rstr(rs).s.clone());
+            }
+        }
+        1 => {
+            let v = a[0];
+            if v.is_nil() {
+                sep = None;
+            } else if is_string(v) || (!is_integer(v) && respond_to(v, intern("to_str"), true)) {
+                sep = Some(rstr(expect_str(th, v)?).s.clone());
+            } else {
+                lim_arg = Some(v);
+            }
+        }
+        _ => {
+            let v = a[0];
+            sep = if v.is_nil() { None } else { Some(rstr(expect_str(th, v)?).s.clone()) };
+            if !a[1].is_nil() {
+                lim_arg = Some(a[1]);
+            }
         }
     }
+    if let Some(v) = lim_arg {
+        // a negative limit means no limit (CRuby)
+        let l = expect_int(th, v)?;
+        limit = if l < 0 { None } else { Some(l as usize) };
+    }
+    let enc = if limit.is_some() { line_enc(th, s)? } else { ENC_UTF8 };
     let x = sio_r(th, s)?;
     let v = buf(x);
     if x.pos >= v.len() {
@@ -201,7 +241,14 @@ fn read_line(th: &mut Thread, s: Value, a: &[Value]) -> R<Option<Vec<u8>>> {
         },
     };
     if let Some(l) = limit {
-        n = n.min(l);
+        if l < n {
+            // the limit does not split a character: finish the one it falls into
+            let mut i = 0;
+            while i < l {
+                i += crate::string::enc_char_len(enc, rest, i).max(1);
+            }
+            n = i.min(n);
+        }
     }
     let mut line = rest[..n].to_vec();
     x.pos += n;
@@ -223,8 +270,7 @@ fn read_line(th: &mut Thread, s: Value, a: &[Value]) -> R<Option<Vec<u8>>> {
     Ok(Some(line))
 }
 fn s_gets(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let l = read_line(th, s, a)?;
-    let v = l.map(|l| str_from_vec(l, ENC_UTF8)).unwrap_or(Value::NIL);
+    let v = read_line_str(th, s, a)?.unwrap_or(Value::NIL);
     set_last_line(th, v);
     Ok(v)
 }
@@ -234,9 +280,9 @@ fn s_each_line(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let kw = th.kw;
     loop {
         th.kw = kw;
-        match read_line(th, s, a)? {
+        match read_line_str(th, s, a)? {
             Some(l) => {
-                yield1(th, b, str_from_vec(l, ENC_UTF8))?;
+                yield1(th, b, l)?;
             }
             None => break,
         }
@@ -256,8 +302,8 @@ fn s_readlines(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let kw = th.kw;
     loop {
         th.kw = kw;
-        match read_line(th, s, a)? {
-            Some(l) => ary_push(out, str_from_vec(l, ENC_UTF8)),
+        match read_line_str(th, s, a)? {
+            Some(l) => ary_push(out, l),
             None => break,
         }
     }
@@ -371,8 +417,14 @@ fn s_ungetc(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn s_seek(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let off = expect_int(th, a[0])?;
-    let whence = if a.len() > 1 { if is_integer(a[1]) { expect_int(th, a[1])? } else { match sym_str(a[1]) { "CUR" => 1, "END" => 2, _ => 0 } } } else { 0 };
+    let whence = if a.len() > 1 { if is_integer(a[1]) { expect_int(th, a[1])? } else { match sym_str(a[1]) { "SET" => 0, "CUR" => 1, "END" => 2, _ => -1 } } } else { 0 };
     let x = sio(th, s)?;
+    if x.closed_r && x.closed_w {
+        return Err(th.raise(vm().c.io_error, "closed stream"));
+    }
+    if !(0..=2).contains(&whence) {
+        return Err(crate::exception::raise_errno_code(th, 22, "invalid whence"));
+    }
     let base = match whence {
         1 => x.pos as i64,
         2 => buf(x).len() as i64,
@@ -399,7 +451,17 @@ pub fn init() {
         th.kw = kw;
         s_init(th, o, a, Value::NIL)?;
         if b.truthy() {
-            return yield1(th, b, o);
+            // strio_s_open: the block's value; afterwards (also on an exception) closed and
+            // #string is nil (strio_finalize)
+            let _g = root_scope();
+            let o = root(o);
+            let r = yield1(th, b, o);
+            if let Some(x) = sio_own(o) {
+                x.closed_r = true;
+                x.closed_w = true;
+            }
+            ivar_set(th, o, intern("__sio_fin"), Value::TRUE)?;
+            return r;
         }
         Ok(o)
     });
@@ -420,11 +482,24 @@ pub fn init() {
         Ok(s)
     });
     for (n, ar, f) in [
-        ("string", 0, (|th, s, _, _| Ok(sio(th, s)?.s)) as RFn),
-        ("string=", 1, |th, s, a, _| { let st = expect_str(th, a[0])?; let x = sio(th, s)?; x.s = st; wb(s, st); x.pos = 0; x.lineno = 0; Ok(st) }),
+        ("string", 0, (|th, s, _, _| { let v = sio(th, s)?.s; if ivar_get(s, intern("__sio_fin")).truthy() { return Ok(Value::NIL); } Ok(v) }) as RFn),
+        ("string=", 1, |th, s, a, _| { let st = expect_str(th, a[0])?; let x = sio(th, s)?; x.s = st; wb(s, st); x.pos = 0; x.lineno = 0; if ivar_get(s, intern("__sio_fin")).truthy() { ivar_set(th, s, intern("__sio_fin"), Value::NIL)?; } Ok(st) }),
         ("write", -1, s_write),
         ("syswrite", -1, s_write),
-        ("print", -1, |th, s, a, _| { s_write(th, s, a, Value::NIL)?; Ok(Value::NIL) }),
+        // rb_io_print: no arguments prints $_; the output record separator $\ follows
+        ("print", -1, |th, s, a, _| {
+            if a.is_empty() {
+                let l = last_line(th);
+                s_write(th, s, &[l], Value::NIL)?;
+            } else {
+                s_write(th, s, a, Value::NIL)?;
+            }
+            let ors = gvar_raw("$\\");
+            if ors.truthy() {
+                s_write(th, s, &[ors], Value::NIL)?;
+            }
+            Ok(Value::NIL)
+        }),
         ("<<", 1, |th, s, a, _| { s_write(th, s, a, Value::NIL)?; Ok(s) }),
         ("puts", -1, |th, s, a, _| { let b = crate::kernel::puts_bytes(th, a)?; write_bytes(th, s, &b)?; Ok(Value::NIL) }),
         ("printf", -1, |th, s, a, b| { let k = vm().c.kernel; let st = call_blk(th, k, intern("format"), a, b)?; s_write(th, s, &[st], Value::NIL)?; Ok(Value::NIL) }),
@@ -443,6 +518,8 @@ pub fn init() {
         ("each_byte", 0, |th, s, _, b| { need_block!(th, b, s, "each_byte", &[]); loop { let x = sio_r(th, s)?; let v = buf(x); if x.pos >= v.len() { break; } x.pos += 1; let c = fix(v[x.pos - 1] as i64); yield1(th, b, c)?; } Ok(s) }),
         ("readbyte", 0, |th, s, _, _| { let x = sio_r(th, s)?; let v = buf(x); if x.pos >= v.len() { return Err(th.raise(vm().c.eof_error, "end of file reached")); } x.pos += 1; Ok(fix(v[x.pos - 1] as i64)) }),
         ("getc", 0, s_getc),
+        // (io/console's StringIO#getch: one character, as getc)
+        ("getch", -1, |th, s, _, b| s_getc(th, s, &[], b)),
         ("each_char", 0, |th, s, _, b| { need_block!(th, b, s, "each_char", &[]); loop { let ch = s_getc(th, s, &[], Value::NIL)?; if ch.is_nil() { break; } yield1(th, b, ch)?; } Ok(s) }),
         ("getbyte", 0, |th, s, _, _| { let x = sio_r(th, s)?; let v = buf(x); if x.pos >= v.len() { return Ok(Value::NIL); } x.pos += 1; Ok(fix(v[x.pos - 1] as i64)) }),
         ("readchar", 0, |th, s, _, _| { let ch = s_getc(th, s, &[], Value::NIL)?; if ch.is_nil() { return Err(th.raise(vm().c.eof_error, "end of file reached")); } Ok(ch) }),
@@ -458,7 +535,7 @@ pub fn init() {
         ("lineno=", 1, |th, s, a, _| { let n = expect_int(th, a[0])?; sio(th, s)?.lineno = n; Ok(a[0]) }),
         ("size", 0, |th, s, _, _| Ok(usz(buf(sio(th, s)?).len()))),
         ("length", 0, |th, s, _, _| Ok(usz(buf(sio(th, s)?).len()))),
-        ("truncate", 1, |th, s, a, _| { let n = expect_int(th, a[0])?; let x = sio_w(th, s)?; buf(x).resize(n.max(0) as usize, 0); Ok(Value::fixnum(0)) }),
+        ("truncate", 1, |th, s, a, _| { let n = expect_int(th, a[0])?; if n < 0 { return Err(crate::exception::raise_errno_code(th, 22, "negative length")); } let x = sio_w(th, s)?; buf(x).resize(n.max(0) as usize, 0); Ok(Value::fixnum(0)) }),
         ("close", 0, |th, s, _, _| { let x = sio(th, s)?; x.closed_r = true; x.closed_w = true; Ok(Value::NIL) }),
         ("close_read", 0, |th, s, _, _| { sio(th, s)?.closed_r = true; Ok(Value::NIL) }),
         ("close_write", 0, |th, s, _, _| { sio(th, s)?.closed_w = true; Ok(Value::NIL) }),

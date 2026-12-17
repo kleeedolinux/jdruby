@@ -1318,6 +1318,10 @@ fn m_values_at(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 pub fn init() {
     let c = &vm().c;
     let (r, m) = (c.regexp, c.match_data);
+    // Regexp::TimeoutError < RegexpError (raised by a match past Regexp.timeout)
+    if const_get_own(r, intern("TimeoutError")).is_none() {
+        define_class_under(r, "TimeoutError", c.regexp_error);
+    }
     undef_method(singleton_class_of(m).unwrap(), intern("allocate"));
     undef_method(singleton_class_of(m).unwrap(), sym::NEW);
     def_s(r, "new", -1, r_new);

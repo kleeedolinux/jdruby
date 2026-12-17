@@ -257,7 +257,7 @@ fn parse_opts(th: &mut Thread, sp: &mut Spec, h: Value) -> R<()> {
             "new_pgroup" => {}
             "umask" => sp.umask = Some(expect_int(th, v)? as u32),
             "close_others" => sp.close_others = bool_opt(th, v, "close_others")?,
-            "exception" => sp.exception = v.truthy(),
+            "exception" => sp.exception = bool_opt(th, v, "exception")?,
             "rlimit_core" | "rlimit_cpu" | "rlimit_nofile" | "rlimit_data" | "rlimit_as" | "rlimit_stack" => {}
             o => return Err(th.arg_error(format!("wrong exec option symbol: {}", o))),
         }
@@ -919,7 +919,38 @@ pub fn init() {
     ] {
         def(stc, n, ar, f);
     }
-    def_s(stc, "wait", -1, |th, _, a, _| p_wait(th, a, false).map(|_| last_status()));
+    // Process::Status.wait(pid = -1, flags = 0): the Status (pid -1 when there is no child,
+    // ECHILD); $? is left alone (rb_process_status_waitv)
+    def_s(stc, "wait", -1, |th, _, a, _| {
+        let pid = match a.first() { Some(&v) if !v.is_nil() => expect_int(th, v)? as i32, _ => -1 };
+        let fl = match a.get(1) { Some(&v) if !v.is_nil() => expect_int(th, v)? as i32, _ => 0 };
+        crate::io::flush_stdout(th);
+        let blocking = fl & sys::WNOHANG == 0;
+        let mut nap = std::time::Duration::from_micros(200);
+        let mut st = 0;
+        let r = loop {
+            let r = unsafe { sys::waitpid(pid, &mut st, fl | if blocking { sys::WNOHANG } else { 0 }) };
+            if r < 0 && sys::errno() == 4 {
+                continue;
+            }
+            if r == 0 && blocking {
+                jdruby_runtime::sched_sleep(th, nap)?;
+                nap = (nap * 2).min(std::time::Duration::from_millis(20));
+                continue;
+            }
+            break r;
+        };
+        if r < 0 {
+            if sys::errno() == libc::ECHILD {
+                return Ok(status_new(-1, -1));
+            }
+            return Err(crate::exception::raise_errno_at(th, sys::errno(), "", ""));
+        }
+        if r == 0 {
+            return Ok(Value::NIL);
+        }
+        Ok(status_new(r, st))
+    });
     for (n, v) in [("WNOHANG", 1), ("WUNTRACED", 2), ("PRIO_PROCESS", 0), ("PRIO_PGRP", 1), ("PRIO_USER", 2)] {
         const_set(p, intern(n), fix(v));
     }
@@ -1061,6 +1092,45 @@ pub fn init() {
     let gidm = define_module_under(p, "GID");
     def_mf(gidm, "rid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getgid() } as i64)));
     def_mf(gidm, "eid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getegid() } as i64)));
+    // compat10: Process::Sys (the getters; the setters raise like CRuby without privilege)
+    let sysm = define_module_under(p, "Sys");
+    def_mf(sysm, "getuid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getuid() } as i64)));
+    def_mf(sysm, "geteuid", 0, |_, _, _, _| Ok(fix(unsafe { sys::geteuid() } as i64)));
+    def_mf(sysm, "getgid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getgid() } as i64)));
+    def_mf(sysm, "getegid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getegid() } as i64)));
+    // Process.uid= / euid= / gid= / egid=: an Integer or a user/group name (OBJ2UID/OBJ2GID)
+    fn id_arg(th: &mut Thread, v: Value, user: bool) -> R<u32> {
+        if is_integer(v) {
+            return Ok(expect_int(th, v)? as u32);
+        }
+        if !is_string(v) {
+            return Err(th.type_error(format!("no implicit conversion of {} into Integer", class_name(obj_class(v)))));
+        }
+        let n = std::ffi::CString::new(str_bytes(v).to_vec()).map_err(|_| th.arg_error("string contains null byte"))?;
+        let id = unsafe {
+            if user { let p = libc::getpwnam(n.as_ptr()); if p.is_null() { None } else { Some((*p).pw_uid) } } else { let g = libc::getgrnam(n.as_ptr()); if g.is_null() { None } else { Some((*g).gr_gid) } }
+        };
+        match id {
+            Some(i) => Ok(i),
+            None => { let s = str_lossy(v); Err(th.arg_error(format!("can't find {} for {}", if user { "user" } else { "group" }, s))) }
+        }
+    }
+    for (n, f) in [
+        ("uid=", (|th: &mut Thread, _: Value, a: &[Value], _: Value| { let i = id_arg(th, a[0], true)?; if unsafe { libc::setuid(i) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(a[0]) }) as RFn),
+        ("euid=", |th, _, a, _| { let i = id_arg(th, a[0], true)?; if unsafe { libc::seteuid(i) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(a[0]) }),
+        ("gid=", |th, _, a, _| { let i = id_arg(th, a[0], false)?; if unsafe { libc::setgid(i) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(a[0]) }),
+        ("egid=", |th, _, a, _| { let i = id_arg(th, a[0], false)?; if unsafe { libc::setegid(i) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(a[0]) }),
+    ] {
+        def_mf(p, n, 1, f);
+    }
+    def_mf(p, "getsid", -1, |th, _, a, _| {
+        let pid = match a.first() { Some(&v) if !v.is_nil() => expect_int(th, v)? as i32, _ => 0 };
+        let r = unsafe { libc::getsid(pid) };
+        if r < 0 {
+            return Err(crate::exception::raise_errno_at(th, sys::errno(), "", ""));
+        }
+        Ok(fix(r as i64))
+    });
     let _ = fix_argv0;
 }
 

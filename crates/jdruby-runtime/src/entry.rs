@@ -582,7 +582,11 @@ unsafe fn const_get_from_slow(th: *mut ThreadHead, base: Value, name: Value) -> 
     if const_private_owner(base, name).is_some() {
         return unr(private_const_ref(th, base, name));
     }
-    if const_warn_if_deprecated(th, base, name).is_err() {
+    // the warning names the module that defines the constant, also when it is reached
+    // through a subclass or an included module (B::X with X deprecated in B's superclass)
+    let any_dep = DEPRECATED_CONSTS.lock().unwrap().as_ref().is_some_and(|s| !s.is_empty());
+    let owner = if any_dep { const_chain(base).into_iter().find(|&a| const_get_own(a, name).is_some()).unwrap_or(base) } else { base };
+    if const_warn_if_deprecated(th, owner, name).is_err() {
         return Value::UNDEF;
     }
     let had_autoload = cdata(base).autoload.contains_key(&name.0);
@@ -1521,6 +1525,12 @@ pub unsafe extern "C" fn jd_rt_op_gt(th: *mut ThreadHead, a: Value, b: Value) ->
 pub unsafe extern "C" fn jd_rt_op_ge(th: *mut ThreadHead, a: Value, b: Value) -> Value {
     cmp_op(th, a, b, sym::GE, |o| o.is_ge())
 }
+/// `JDRUBY_SYM_EQ=0`: Symbol == goes through the method lookup (old).
+#[inline]
+fn sym_eq_fast() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| !std::env::var("JDRUBY_SYM_EQ").is_ok_and(|v| v == "0"))
+}
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_op_eq(th: *mut ThreadHead, a: Value, b: Value) -> Value {
     let red = vm().redef;
@@ -1535,6 +1545,10 @@ pub unsafe extern "C" fn jd_rt_op_eq(th: *mut ThreadHead, a: Value, b: Value) ->
     // REDEF_STRING = String#== redefined; a subclass receiver goes the slow way.
     if red & REDEF_STRING == 0 && a.is_heap() && b.is_heap() && is_string(a) && is_string(b) && class_of(a) == vm().c.string && str_enc(a) == str_enc(b) {
         return Value::from_bool(a == b || rstr(a).s == rstr(b).s);
+    }
+    // cpx4: Symbol#== (identity) without a method lookup while not redefined
+    if red & REDEF_SYMBOL_EQ == 0 && a.is_static_sym() && vm().booted && !trace_on(trace_ev::C_CALL | trace_ev::C_RETURN) && sym_eq_fast() {
+        return Value::from_bool(a == b);
     }
     if ident_op(a, sym::EQ) {
         return Value::from_bool(a == b);

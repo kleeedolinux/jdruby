@@ -271,7 +271,8 @@ fn se_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
     }
     ivar_set_raw(s, sym::IV_STATUS, fix(st));
-    ivar_set_raw(s, sym::IV_MESG, if rest.is_empty() { str_from("exit") } else { rest[0] });
+    // (no message: the class name, as any Exception.new; Kernel#exit passes "exit" itself)
+    ivar_set_raw(s, sym::IV_MESG, if rest.is_empty() { str_from(class_name(obj_class(s))) } else { rest[0] });
     Ok(Value::NIL)
 }
 fn fe_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -532,7 +533,7 @@ pub fn init() {
         let k = define_class_under(errno, n, c.system_call_error);
         const_set(k, intern("Errno"), fix(code as i64));
     }
-    for (alias, orig) in [("EWOULDBLOCK", "EAGAIN"), ("EDEADLOCK", "EDEADLK"), ("ENOTSUP", "EOPNOTSUPP")] {
+    for (alias, orig) in [("EWOULDBLOCK", "EAGAIN"), ("EDEADLOCK", "EDEADLK"), ("EOPNOTSUPP", "ENOTSUP")] {
         if let Some(k) = const_get_own(errno, intern(orig)) {
             const_set(errno, intern(alias), k);
         }

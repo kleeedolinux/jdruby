@@ -276,10 +276,98 @@ pub fn executable_lines(p: &Program) -> Vec<u32> {
     v
 }
 
+/// compat10: `break` / `next` / `redo` that no loop or block encloses inside a method or a
+/// class/module body: "Invalid break" & co, a SyntaxError of the whole program as CRuby's
+/// compile step reports it (also when the def body itself is lowered lazily later).
+fn invalid_jumps(root: &jdruby_syntax::prism::Node<'_>, file: &str) -> Vec<Diagnostic> {
+    use jdruby_syntax::prism;
+    struct V<'f> {
+        loops: u32,
+        strict: bool,
+        file: &'f str,
+        errs: Vec<Diagnostic>,
+    }
+    impl V<'_> {
+        fn scoped(&mut self, strict: bool, loops: u32, f: impl FnOnce(&mut Self)) {
+            let (s, l) = (self.strict, self.loops);
+            self.strict = strict;
+            self.loops = loops;
+            f(self);
+            self.strict = s;
+            self.loops = l;
+        }
+        fn check(&mut self, loc: prism::Location<'_>, what: &str) {
+            if self.strict && self.loops == 0 {
+                let line = loc.start_line().max(1) as u32;
+                self.errs.push(Diagnostic::new(self.file, line, loc.start_column(), format!("Invalid {}", what)));
+            }
+        }
+    }
+    impl<'pr> prism::Visit<'pr> for V<'_> {
+        fn visit_def_node(&mut self, n: &prism::DefNode<'pr>) {
+            self.scoped(true, 0, |v| prism::visit_def_node(v, n));
+        }
+        fn visit_class_node(&mut self, n: &prism::ClassNode<'pr>) {
+            self.scoped(true, 0, |v| prism::visit_class_node(v, n));
+        }
+        fn visit_module_node(&mut self, n: &prism::ModuleNode<'pr>) {
+            self.scoped(true, 0, |v| prism::visit_module_node(v, n));
+        }
+        fn visit_singleton_class_node(&mut self, n: &prism::SingletonClassNode<'pr>) {
+            self.scoped(true, 0, |v| prism::visit_singleton_class_node(v, n));
+        }
+        fn visit_block_node(&mut self, n: &prism::BlockNode<'pr>) {
+            let l = self.loops + 1;
+            self.scoped(self.strict, l, |v| prism::visit_block_node(v, n));
+        }
+        fn visit_lambda_node(&mut self, n: &prism::LambdaNode<'pr>) {
+            let l = self.loops + 1;
+            self.scoped(self.strict, l, |v| prism::visit_lambda_node(v, n));
+        }
+        fn visit_post_execution_node(&mut self, n: &prism::PostExecutionNode<'pr>) {
+            let l = self.loops + 1;
+            self.scoped(self.strict, l, |v| prism::visit_post_execution_node(v, n));
+        }
+        fn visit_while_node(&mut self, n: &prism::WhileNode<'pr>) {
+            let l = self.loops + 1;
+            self.scoped(self.strict, l, |v| prism::visit_while_node(v, n));
+        }
+        fn visit_until_node(&mut self, n: &prism::UntilNode<'pr>) {
+            let l = self.loops + 1;
+            self.scoped(self.strict, l, |v| prism::visit_until_node(v, n));
+        }
+        fn visit_for_node(&mut self, n: &prism::ForNode<'pr>) {
+            let l = self.loops + 1;
+            self.scoped(self.strict, l, |v| prism::visit_for_node(v, n));
+        }
+        fn visit_break_node(&mut self, n: &prism::BreakNode<'pr>) {
+            self.check(n.location(), "break");
+            prism::visit_break_node(self, n);
+        }
+        fn visit_next_node(&mut self, n: &prism::NextNode<'pr>) {
+            self.check(n.location(), "next");
+            prism::visit_next_node(self, n);
+        }
+        fn visit_redo_node(&mut self, n: &prism::RedoNode<'pr>) {
+            self.check(n.location(), "redo");
+            prism::visit_redo_node(self, n);
+        }
+    }
+    let mut v = V { loops: 0, strict: false, file, errs: Vec::new() };
+    prism::Visit::visit(&mut v, root);
+    v.errs
+}
+
 pub fn lower(source: &[u8], opts: &LowerOptions) -> Result<Program, Vec<Diagnostic>> {
     let po = jdruby_syntax::ParseOpts { partial: opts.is_eval, scopes: opts.outer_scope.clone().unwrap_or_default(), line: if opts.line == 0 && !opts.is_eval { 1 } else { opts.line } };
     let pr = jdruby_syntax::parse_with(source, &opts.file, &po)?;
     let root = pr.node();
+    if opts.partial.is_none() {
+        let bad = invalid_jumps(&root, &opts.file);
+        if !bad.is_empty() {
+            return Err(bad);
+        }
+    }
     let caps = scope::analyze(&root);
     let mut l = lower::Lower::new(&opts.file, caps, opts.outer_scope.clone().unwrap_or_default());
     l.src = source;

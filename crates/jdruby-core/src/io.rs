@@ -459,12 +459,17 @@ fn line_args(th: &mut Thread, a: &[Value]) -> R<LineArgs> {
     let chomp = kw_get(th, kw, "chomp")?.is_some_and(|v| v.truthy());
     let rs = gvar_raw("$/");
     let mut la = LineArgs { sep: if rs.is_nil() { None } else { Some(str_bytes(rs).to_vec()) }, limit: None, chomp };
+    // rb_io_getline_0 / prepare_getline_args: at most (sep, limit); one argument that is
+    // neither a String nor #to_str is a limit (#to_int)
+    if a.len() > 2 {
+        return Err(th.arg_error(format!("wrong number of arguments (given {}, expected 0..2)", a.len())));
+    }
     match a.len() {
         0 => {}
         1 => {
             if a[0].is_nil() {
                 la.sep = None;
-            } else if is_integer(a[0]) {
+            } else if is_integer(a[0]) || (!is_string(a[0]) && !respond_to(a[0], intern("to_str"), true)) {
                 let l = expect_int(th, a[0])?;
                 la.limit = if l < 0 { None } else { Some(l as usize) };
             } else {
@@ -866,6 +871,12 @@ fn io_readpartial(th: &mut Thread, s: Value, a: &[Value], _b: Value, nonblock: b
     let outbuf = a.get(1).copied().filter(|v| !v.is_nil());
     let i = readable(th, s)?;
     if n == 0 {
+        // (a given buffer is cleared and returned)
+        if let Some(o) = outbuf {
+            let o = expect_str(th, o)?;
+            str_replace_bytes(o, b"");
+            return Ok(o);
+        }
         return Ok(str_from_vec(vec![], ENC_BINARY));
     }
     let r = if nonblock && i.unread().is_empty() {
@@ -895,6 +906,11 @@ fn io_readpartial(th: &mut Thread, s: Value, a: &[Value], _b: Value, nonblock: b
     };
     let b = r.map_err(|e| sys_err(th, e, ""))?;
     if b.is_empty() {
+        // EOF empties a given buffer (io_getpartial)
+        if let Some(o) = outbuf {
+            let o = expect_str(th, o)?;
+            str_replace_bytes(o, b"");
+        }
         if nonblock && !exc {
             return Ok(Value::NIL);
         }
@@ -3132,7 +3148,7 @@ pub fn init() {
     for (n, ar, f) in [
         ("write", -1, io_write as RFn),
         ("syswrite", 1, |th, s, a, _| { let st = to_s(th, a[0])?; let b = str_bytes(st).to_vec(); let i = writable(th, s)?; i.flush().map_err(|e| sys_err(th, e, ""))?; let n = unsafe { sys::write(i.wfd(), b.as_ptr(), b.len()) }; if n < 0 { return Err(sys_err(th, sys::errno(), "")); } Ok(fix(n as i64)) }),
-        ("sysread", -1, |th, s, a, _| { check_args(th, a, 1, 2)?; let n = expect_int(th, a[0])? as usize; let i = readable(th, s)?; if !i.unread().is_empty() { return Err(th.raise(vm().c.io_error, "sysread for buffered IO")); } let mut b = vec![0u8; n]; let k = sys::read_fd(i.fd, &mut b); if k < 0 { return Err(sys_err(th, sys::errno(), "")); } if k == 0 && n > 0 { return Err(th.raise(vm().c.eof_error, "end of file reached")); } b.truncate(k as usize); if let Some(&o) = a.get(1).filter(|v| !v.is_nil()) { let o = expect_str(th, o)?; check_frozen(th, o)?; str_replace_bytes(o, &b); return Ok(o); } Ok(str_from_vec(b, ENC_BINARY)) }),
+        ("sysread", -1, |th, s, a, _| { check_args(th, a, 1, 2)?; let n = expect_int(th, a[0])? as usize; let i = readable(th, s)?; if n == 0 { if let Some(&o) = a.get(1).filter(|v| !v.is_nil()) { return expect_str(th, o); } return Ok(str_from_vec(vec![], ENC_BINARY)); } if !i.unread().is_empty() { return Err(th.raise(vm().c.io_error, "sysread for buffered IO")); } let mut b = vec![0u8; n]; let k = sys::read_fd(i.fd, &mut b); if k < 0 { return Err(sys_err(th, sys::errno(), "")); } if k == 0 && n > 0 { if let Some(&o) = a.get(1).filter(|v| !v.is_nil()) { let o = expect_str(th, o)?; check_frozen(th, o)?; str_replace_bytes(o, b""); } return Err(th.raise(vm().c.eof_error, "end of file reached")); } b.truncate(k as usize); if let Some(&o) = a.get(1).filter(|v| !v.is_nil()) { let o = expect_str(th, o)?; check_frozen(th, o)?; str_replace_bytes(o, &b); return Ok(o); } Ok(str_from_vec(b, ENC_BINARY)) }),
         ("sysseek", -1, |th, s, a, _| { io_seek(th, s, a)?; io_tell(th, s) }),
         ("pread", -1, io_pread),
         ("puts", -1, io_puts),
@@ -3201,7 +3217,7 @@ pub fn init() {
         ("fcntl", -1, |th, s, a, _| { let fd = io_of(th, s)?.fd; let cmd = expect_int(th, a[0])? as i32; let arg = if a.len() > 1 { expect_int(th, a[1])? as i32 } else { 0 }; let r = unsafe { sys::fcntl(fd, cmd, arg) }; if r < 0 { return Err(sys_err(th, sys::errno(), "")); } Ok(fix(r as i64)) }),
         ("ioctl", -1, |_, _, _, _| Ok(fix(0))),
         ("wait_readable", -1, |th, s, a, _| { let i = readable(th, s)?; if !i.unread().is_empty() { return Ok(s); } let t = match a.first() { Some(&v) if !v.is_nil() => (expect_f64(th, v)? * 1000.0) as i32, _ => -1 }; Ok(if sys::wait_fd_th(th, i.fd, sys::POLLIN, t)? != 0 { s } else { Value::NIL }) }),
-        ("wait_writable", -1, |th, s, a, _| { let i = io_of(th, s)?; let t = match a.first() { Some(&v) if !v.is_nil() => (expect_f64(th, v)? * 1000.0) as i32, _ => -1 }; Ok(if sys::wait_fd_sched(i.wfd(), sys::POLLOUT, t) != 0 { s } else { Value::NIL }) }),
+        ("wait_writable", -1, |th, s, a, _| { let i = io_of(th, s)?; let t = match a.first() { Some(&v) if !v.is_nil() => (expect_f64(th, v)? * 1000.0) as i32, _ => -1 }; Ok(if sys::wait_fd_th(th, i.wfd(), sys::POLLOUT, t)? != 0 { s } else { Value::NIL }) }),
         ("wait", -1, io_wait),
         ("ready?", 0, |th, s, _, _| { let i = io_of(th, s)?; Ok(bool_v(!i.unread().is_empty() || sys::wait_fd(i.fd, sys::POLLIN, 0) != 0)) }),
         ("nread", 0, |th, s, _, _| { let i = io_of(th, s)?; Ok(usz(i.unread().len())) }),
@@ -3436,13 +3452,27 @@ pub fn init() {
     def_s(fc, "lchmod", -1, |th, _, a, _| { Ok(usz(a.len().saturating_sub(1))).and_then(|v| { let _ = th; Ok(v) }) });
     def_s(fc, "chown", -1, |th, _, a, _| { let u = if a[0].is_nil() { u32::MAX } else { expect_int(th, a[0])? as u32 }; let g = if a[1].is_nil() { u32::MAX } else { expect_int(th, a[1])? as u32 }; for &x in &a[2..] { let p = path_arg(th, x)?; let c = sys::cstr(&p); if unsafe { sys::chown(c.as_ptr(), u, g) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "apply2files", &p)); } } Ok(usz(a.len() - 2)) });
     def_s(fc, "lchown", -1, |_, _, a, _| Ok(usz(a.len().saturating_sub(2))));
-    def_s(fc, "utime", -1, |th, _, a, _| {
-        let tsec = |th: &mut Thread, v: Value| -> R<[i64; 2]> { if v.is_nil() { return Ok([0, (1 << 30) - 1]); } let f = if is_integer(v) || is_float(v) { expect_f64(th, v)? } else { let x = call_str(th, v, "to_f", &[])?; expect_f64(th, x)? }; Ok([f.floor() as i64, ((f - f.floor()) * 1e9) as i64]) };
+    fn f_utime(th: &mut Thread, a: &[Value], flags: i32) -> R {
+        check_args(th, a, 2, -1)?;
+        // a Time keeps its nanoseconds (tv_sec/tv_nsec); nil is UTIME_NOW
+        let tsec = |th: &mut Thread, v: Value| -> R<[i64; 2]> {
+            if v.is_nil() { return Ok([0, (1 << 30) - 1]); }
+            if !is_integer(v) && !is_float(v) && respond_to(v, intern("tv_nsec"), true) {
+                let s = call_str(th, v, "to_i", &[])?;
+                let n = call_str(th, v, "tv_nsec", &[])?;
+                return Ok([expect_int(th, s)?, expect_int(th, n)?]);
+            }
+            let f = if is_integer(v) || is_float(v) { expect_f64(th, v)? } else { let x = call_str(th, v, "to_f", &[])?; expect_f64(th, x)? };
+            Ok([f.floor() as i64, ((f - f.floor()) * 1e9) as i64])
+        };
         let at = tsec(th, a[0])?;
         let mt = tsec(th, a[1])?;
-        for &x in &a[2..] { let p = path_arg(th, x)?; let c = sys::cstr(&p); let ts = [at[0], at[1], mt[0], mt[1]]; if unsafe { sys::utimensat(-100, c.as_ptr(), &ts, 0) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "apply2files", &p)); } }
+        for &x in &a[2..] { let p = path_arg(th, x)?; let c = sys::cstr(&p); let ts = [at[0], at[1], mt[0], mt[1]]; if unsafe { sys::utimensat(-100, c.as_ptr(), &ts, flags) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "apply2files", &p)); } }
         Ok(usz(a.len() - 2))
-    });
+    }
+    def_s(fc, "utime", -1, |th, _, a, _| f_utime(th, a, 0));
+    // File.lutime: the link itself (utimensat AT_SYMLINK_NOFOLLOW)
+    def_s(fc, "lutime", -1, |th, _, a, _| f_utime(th, a, 0x100));
     def_s(fc, "truncate", 2, |th, _, a, _| { let p = path_arg(th, a[0])?; let n = expect_int(th, a[1])?; let c = sys::cstr(&p); if unsafe { sys::truncate(c.as_ptr(), n) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "rb_file_s_truncate", &p)); } Ok(fix(0)) });
     def_s(fc, "umask", -1, |th, _, a, _| { check_args(th, a, 0, 1)?; if a.is_empty() { let m = unsafe { sys::umask(0o022) }; unsafe { sys::umask(m) }; return Ok(fix(m as i64)); } let m = expect_int(th, a[0])? as u32; Ok(fix(unsafe { sys::umask(m) } as i64)) });
     def_s(fc, "mkfifo", -1, |th, _, a, _| { let p = path_arg(th, a[0])?; let m = if a.len() > 1 { expect_int(th, a[1])? as u32 } else { 0o666 }; let c = sys::cstr(&p); if unsafe { sys::mkfifo(c.as_ptr(), m) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "rb_file_s_mkfifo", &p)); } Ok(fix(0)) });
@@ -3499,6 +3529,13 @@ pub fn init() {
         ("readable?", |_, s, _, _| { let x = st(s); let me = unsafe { sys::geteuid() }; Ok(bool_v(me == 0 || if x.uid == me { x.mode & 0o400 != 0 } else { x.mode & 0o044 != 0 })) }),
         ("writable?", |_, s, _, _| { let x = st(s); let me = unsafe { sys::geteuid() }; Ok(bool_v(me == 0 || if x.uid == me { x.mode & 0o200 != 0 } else { x.mode & 0o022 != 0 })) }),
         ("executable?", |_, s, _, _| { let x = st(s); let me = unsafe { sys::geteuid() }; Ok(bool_v(if me == 0 { x.mode & 0o111 != 0 } else if x.uid == me { x.mode & 0o100 != 0 } else { x.mode & 0o011 != 0 })) }),
+        // the real-uid/gid forms (rb_stat_r_real & co): owner, then group, then other bits
+        ("readable_real?", |_, s, _, _| { let x = st(s); let (u, g) = unsafe { (sys::getuid(), sys::getgid()) }; Ok(bool_v(u == 0 || if x.uid == u { x.mode & 0o400 != 0 } else if x.gid == g { x.mode & 0o040 != 0 } else { x.mode & 0o004 != 0 })) }),
+        ("writable_real?", |_, s, _, _| { let x = st(s); let (u, g) = unsafe { (sys::getuid(), sys::getgid()) }; Ok(bool_v(u == 0 || if x.uid == u { x.mode & 0o200 != 0 } else if x.gid == g { x.mode & 0o020 != 0 } else { x.mode & 0o002 != 0 })) }),
+        ("executable_real?", |_, s, _, _| { let x = st(s); let (u, g) = unsafe { (sys::getuid(), sys::getgid()) }; Ok(bool_v(if u == 0 { x.mode & 0o111 != 0 || x.mode & 0o170000 == 0o040000 } else if x.uid == u { x.mode & 0o100 != 0 } else if x.gid == g { x.mode & 0o010 != 0 } else { x.mode & 0o001 != 0 })) }),
+        // glibc gnu_dev_major / gnu_dev_minor
+        ("rdev_major", |_, s, _, _| { let d = st(s).rdev as u64; Ok(int_from_i128((((d >> 32) & 0xffff_f000) | ((d >> 8) & 0xfff)) as i128)) }),
+        ("rdev_minor", |_, s, _, _| { let d = st(s).rdev as u64; Ok(int_from_i128((((d >> 12) & 0xffff_ff00) | (d & 0xff)) as i128)) }),
         ("world_readable?", |_, s, _, _| { let x = st(s); Ok(if x.mode & 0o004 != 0 { fix((x.mode & 0o777) as i64) } else { Value::NIL }) }),
         ("world_writable?", |_, s, _, _| { let x = st(s); Ok(if x.mode & 0o002 != 0 { fix((x.mode & 0o777) as i64) } else { Value::NIL }) }),
         ("<=>", |_, s, a, _| { if typed::<Stat>(a[0]).is_none() { return Ok(Value::NIL); } let (x, y) = (st(s), st(a[0])); Ok(fix(((x.mtime, x.mtime_ns).cmp(&(y.mtime, y.mtime_ns))) as i64)) }),

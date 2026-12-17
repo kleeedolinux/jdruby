@@ -1617,7 +1617,12 @@ fn k_tap(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     Ok(s)
 }
 fn k_then(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
-    need_block!(th, b, s, "then", &[]);
+    // blockless: a sized Enumerator (size 1, rb_obj_size)
+    if b.is_nil() {
+        let me = rme(frame_me(th.frame()));
+        let name = if me.orig_name.is_nil() { me.name } else { me.orig_name };
+        return crate::enumerator::make_enum(th, s, name, vec![], Value::fixnum(1));
+    }
     yield1(th, b, s)
 }
 pub fn default_inspect(th: &mut Thread, s: Value) -> R {
@@ -1722,8 +1727,15 @@ fn k_respond_to(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Ok(Value::TRUE);
     }
     // vm_respond_to: an undefined #respond_to_missing? counts as false
-    if find_method(class_of(s), sym::RESPOND_TO_MISSING).is_none() {
-        return Ok(Value::FALSE);
+    match find_method(class_of(s), sym::RESPOND_TO_MISSING) {
+        None => return Ok(Value::FALSE),
+        // cpx4: the builtin answers false: no call (unless c_call is traced)
+        Some(m) if rme(m).rfn.map(|f| f as usize) == Some(k_respond_to_missing as usize)
+            && !jdruby_runtime::entry::trace_on(jdruby_runtime::entry::trace_ev::C_CALL | jdruby_runtime::entry::trace_ev::C_RETURN) =>
+        {
+            return Ok(Value::FALSE)
+        }
+        _ => {}
     }
     Ok(bool_v(call(th, s, sym::RESPOND_TO_MISSING, &[name, bool_v(priv_)])?.truthy()))
 }
@@ -1808,20 +1820,21 @@ fn k_singleton_methods(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R 
     }
     Ok(ary_new(out))
 }
-fn check_ivar_name(th: &mut Thread, v: Value) -> R {
+fn check_ivar_name(th: &mut Thread, recv: Value, v: Value) -> R {
     let n = expect_sym(th, v)?;
     let b = sym_bytes(n);
     if b.len() < 2 || b[0] != b'@' || b[1] == b'@' || b[1].is_ascii_digit() {
-        return Err(raise_name_error(th, format!("'{}' is not allowed as an instance variable name", sym_str(n)), n, Value::NIL));
+        // NameError#name is the argument as given (a String stays that String), #receiver self
+        return Err(raise_name_error(th, format!("'{}' is not allowed as an instance variable name", sym_str(n)), v, recv));
     }
     Ok(n)
 }
 fn k_ivar_get(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let n = check_ivar_name(th, a[0])?;
+    let n = check_ivar_name(th, s, a[0])?;
     Ok(ivar_get(s, n))
 }
 fn k_ivar_set(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let n = check_ivar_name(th, a[0])?;
+    let n = check_ivar_name(th, s, a[0])?;
     if !is_frozen(s) {
         crate::string::unchill(th, s)?;
     }
@@ -1829,14 +1842,14 @@ fn k_ivar_set(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(a[1])
 }
 fn k_ivar_defined(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let n = check_ivar_name(th, a[0])?;
+    let n = check_ivar_name(th, s, a[0])?;
     Ok(bool_v(ivar_defined(s, n)))
 }
 fn k_ivars(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     Ok(ary_new(ivar_list(s).into_iter().map(|x| x.0).collect()))
 }
 fn k_remove_ivar(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let n = check_ivar_name(th, a[0])?;
+    let n = check_ivar_name(th, s, a[0])?;
     check_frozen(th, s)?;
     match ivar_remove(s, n) {
         Some(v) => Ok(v),
@@ -2023,6 +2036,8 @@ fn k_extend(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(s)
 }
 fn k_define_singleton_method(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    // a frozen object's singleton class is frozen too: FrozenError (rb_frozen_class_p)
+    check_frozen(th, s)?;
     let sc = singleton_class(th, s)?;
     crate::module::define_method_impl(th, sc, a, b)
 }
@@ -2398,7 +2413,8 @@ pub fn init() {
     // Kernel instance methods (public)
     def(k, "nil?", 0, k_nil_p);
     def(k, "===", 1, k_eqq);
-    def(k, "=~", 1, k_match);
+    // (Kernel#=~ was removed in Ruby 3.2: Object does not respond to =~; NilClass has its own)
+    let _ = k_match;
     def(k, "!~", 1, k_nmatch);
     def(k, "eql?", 1, k_equal);
     def(k, "hash", 0, k_obj_hash);
@@ -2530,6 +2546,19 @@ pub fn init() {
         ("srand", -1, k_srand),
         ("warn", -1, k_warn),
         ("gets", -1, k_gets),
+        // Kernel#readline / #readlines = ARGF.readline / ARGF.readlines (rb_f_readline)
+        ("readline", -1, |th, _, a, _| {
+            let kw = th.take_kw();
+            let argf = jdruby_runtime::entry::const_get_in(th, vm().c.object, intern("ARGF"), false)?;
+            let l = call_kw(th, argf, intern("readline"), a, Value::NIL, kw)?;
+            set_last_line(th, l);
+            Ok(l)
+        }),
+        ("readlines", -1, |th, _, a, _| {
+            let kw = th.take_kw();
+            let argf = jdruby_runtime::entry::const_get_in(th, vm().c.object, intern("ARGF"), false)?;
+            call_kw(th, argf, intern("readlines"), a, Value::NIL, kw)
+        }),
         ("format", -1, k_format),
         ("sprintf", -1, k_format),
         ("printf", -1, k_printf),

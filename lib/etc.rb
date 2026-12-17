@@ -21,6 +21,21 @@ module Etc
   SC_NPROCESSORS_CONF = 83
   SC_NPROCESSORS_ONLN = 84
   SC_PHYS_PAGES = 85
+  SC_STREAM_MAX = 5
+  SC_TZNAME_MAX = 6
+  SC_VERSION = 29
+  SC_RE_DUP_MAX = 44
+  SC_LINE_MAX = 43
+  SC_IOV_MAX = 60
+  SC_LOGIN_NAME_MAX = 71
+  SC_TTY_NAME_MAX = 72
+  SC_SYMLOOP_MAX = 173
+  SC_HOST_NAME_MAX = 180
+  # glibc x86_64-linux constant answers (sysconf(3)); nil = no limit (CRuby returns nil)
+  SYSCONF_FIXED = { SC_STREAM_MAX => 16, SC_TZNAME_MAX => nil, SC_VERSION => 200_809, SC_RE_DUP_MAX => 32_767,
+                    SC_LINE_MAX => 2048, SC_IOV_MAX => 1024, SC_LOGIN_NAME_MAX => 256, SC_TTY_NAME_MAX => 32,
+                    SC_SYMLOOP_MAX => nil, SC_HOST_NAME_MAX => 64 }.freeze
+  private_constant :SYSCONF_FIXED
   PC_NAME_MAX = 3
   PC_PATH_MAX = 4
   PC_PIPE_BUF = 5
@@ -121,7 +136,11 @@ module Etc
     when SC_OPEN_MAX then 1024
     when SC_ARG_MAX then 2_097_152
     when SC_NGROUPS_MAX then 65_536
-    else raise Errno::EINVAL, "sysconf"
+    when SC_CHILD_MAX
+      n = Process.getrlimit(Process::RLIMIT_NPROC)[0]
+      n == Process::RLIM_INFINITY ? nil : n
+    else
+      SYSCONF_FIXED.fetch(name) { raise Errno::EINVAL, "sysconf" }
     end
   end
 

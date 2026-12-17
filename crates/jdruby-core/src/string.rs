@@ -744,8 +744,15 @@ fn s_concat(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
         let o = expect_str(th, o)?;
         let Some(enc) = str_compat(s, o) else { return Err(compat_error(th, str_enc(s), str_enc(o))) };
-        let ob = bytes(o).clone();
-        bytes(s).extend_from_slice(&ob);
+        // cpx5: no copy of the argument's bytes unless it is the receiver
+        // (GcVec::extend_from_slice copies its source before it grows)
+        if o == s {
+            let ob = bytes(o).clone();
+            bytes(s).extend_from_slice(&ob);
+        } else {
+            let ob: &[u8] = &bytes(o)[..];
+            bytes(s).extend_from_slice(ob);
+        }
         if enc != str_enc(s) {
             set_kbits(s, enc);
         }
@@ -2283,8 +2290,9 @@ fn s_succ_b(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     s_succ_b0(th, s, a, b)?;
     Ok(s)
 }
-bang_pair!(s_delete_prefix, s_delete_prefix_b, |th, s, a| { let p = expect_str(th, a[0])?; let b = bytes(s); Ok(if b.starts_with(bytes(p)) { b[bytes(p).len()..].to_vec() } else { b.clone() }) });
-bang_pair!(s_delete_suffix, s_delete_suffix_b, |th, s, a| { let p = expect_str(th, a[0])?; let b = bytes(s); Ok(if b.ends_with(bytes(p)) { b[..b.len() - bytes(p).len()].to_vec() } else { b.clone() }) });
+// (only whole characters: the cut must fall on a character boundary of self)
+bang_pair!(s_delete_prefix, s_delete_prefix_b, |th, s, a| { let p = expect_str(th, a[0])?; let b = bytes(s); let n = bytes(p).len(); Ok(if b.starts_with(bytes(p)) && (n == b.len() || b.is_ascii() || char_offsets_enc(b, str_enc(s)).contains(&n)) { b[n..].to_vec() } else { b.clone() }) });
+bang_pair!(s_delete_suffix, s_delete_suffix_b, |th, s, a| { let p = expect_str(th, a[0])?; let b = bytes(s); let n = bytes(p).len(); Ok(if b.ends_with(bytes(p)) && (n == b.len() || b.is_ascii() || char_offsets_enc(b, str_enc(s)).contains(&(b.len() - n))) { b[..b.len() - n].to_vec() } else { b.clone() }) });
 
 /// `tr`-style character set ("a-z", "^aeiou", escapes); several args intersect.
 struct CharSet {
@@ -2503,7 +2511,8 @@ fn pad(th: &mut Thread, s: Value, a: &[Value], mode: char) -> R {
         return Err(raise_argc(th, a.len(), 1, 2isize));
     }
     let w = expect_int(th, a[0])?;
-    let p = if a.len() > 1 { let ps = expect_str(th, a[1])?; enc_check(th, s, ps)?; bytes(ps).clone() } else { b" ".to_vec() };
+    // rb_str_justify: the result is in the encoding compatible with both (pad chars by its own)
+    let (p, penc, renc) = if a.len() > 1 { let ps = expect_str(th, a[1])?; let e = enc_check(th, s, ps)?; (bytes(ps).clone(), str_enc(ps), e) } else { (b" ".to_vec(), ENC_UTF8, str_enc(s)) };
     if p.is_empty() {
         return Err(th.arg_error("zero width padding"));
     }
@@ -2512,7 +2521,7 @@ fn pad(th: &mut Thread, s: Value, a: &[Value], mode: char) -> R {
         return Ok(new_like(s, bytes(s).clone()));
     }
     let total = (w - n) as usize;
-    let pc = chars_vec(str_from_vec(p.clone(), ENC_UTF8));
+    let pc = chars_vec(str_from_vec(p.clone(), penc));
     let mk = |k: usize| -> Vec<u8> { (0..k).flat_map(|i| pc[i % pc.len()].clone()).collect() };
     let (l, r) = match mode {
         'l' => (0, total),
@@ -2522,7 +2531,7 @@ fn pad(th: &mut Thread, s: Value, a: &[Value], mode: char) -> R {
     let mut out = mk(l);
     out.extend_from_slice(bytes(s));
     out.extend(mk(r));
-    Ok(new_like(s, out))
+    Ok(str_from_vec(out, renc))
 }
 fn s_to_i(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let base = if a.is_empty() { 10 } else { expect_int(th, a[0])? };
@@ -3908,7 +3917,8 @@ pub fn init() {
         ("chop", 0, s_chop),
         ("chop!", 0, s_chop_b),
         ("reverse", 0, s_reverse),
-        ("reverse!", 0, s_reverse_b),
+        // (always self, also when nothing changes)
+        ("reverse!", 0, |th, s, a, b| { s_reverse_b(th, s, a, b)?; Ok(s) }),
         ("squeeze", -1, s_squeeze),
         ("squeeze!", -1, s_squeeze_b),
         ("delete", -1, s_delete),
@@ -3963,7 +3973,8 @@ pub fn init() {
         ("encoding", 0, s_encoding),
         ("force_encoding", 1, s_force_encoding),
         ("valid_encoding?", 0, s_valid_encoding),
-        ("ascii_only?", 0, |_, s, _, _| Ok(bool_v(bytes(s).is_ascii()))),
+        // (never for an ASCII-incompatible encoding such as UTF-16/32, even when empty)
+        ("ascii_only?", 0, |_, s, _, _| Ok(bool_v(bytes(s).is_ascii() && !matches!(mb_kind(str_enc(s)), MbKind::Utf16Le | MbKind::Utf16Be | MbKind::Utf32Le | MbKind::Utf32Be)))),
         ("b", 0, |_, s, _, _| Ok(str_from_vec(bytes(s).clone(), ENC_BINARY))),
         ("encode", -1, s_encode),
         ("encode!", -1, s_encode_bang),

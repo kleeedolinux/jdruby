@@ -177,8 +177,17 @@ module Zlib
 
   class Inflate < ZStream
     def self.inflate(src)
-      Native.inflate(src.to_s, MAX_WBITS)[0]
+      z = new
+      begin
+        o = z.inflate(src)
+        o << z.finish
+      ensure
+        z.close
+      end
     end
+
+    CHUNK = 16_384
+    private_constant :CHUNK
 
     def initialize(wbits = MAX_WBITS)
       super()
@@ -187,9 +196,9 @@ module Zlib
 
     def inflate(src, buffer: nil, &blk)
       if blk
-        # zlib 3.x: with a block, output chunks are yielded instead of returned
-        o = inflate(src)
-        blk.call(o) unless o.empty?
+        # zlib 3.x: with a block, output is yielded in output-buffer chunks (16 KiB) instead
+        # of returned; what a break leaves unyielded comes out of the next finish
+        __yield_chunks(inflate(src), &blk)
         return nil
       end
       # a real libz stream (Native.inflate_*): every call returns what the input so far
@@ -197,7 +206,8 @@ module Zlib
       s = src.nil? ? "".b : src.to_s.b
       out = "".b
       if @finished
-        @unused = (@unused || "".b) + s unless s.empty?
+        # after the end of the stream the input passes through (zstream_append_buffer2)
+        out = s.dup
       elsif !s.empty? || @h
         @h ||= Native.inflate_new(@wbits)
         out, ended, rest = Native.inflate_step(@h, s)
@@ -223,9 +233,29 @@ module Zlib
       self
     end
 
-    def finish
-      o = (@pending || "".b) + inflate(nil)
+    def __yield_chunks(o)
+      @yq = (0...o.bytesize).step(CHUNK).map { |i| o.byteslice(i, CHUNK) }
+      while (c = @yq.shift)
+        yield c
+      end
+      @yq = nil
+    end
+    private :__yield_chunks
+
+    def finish(&blk)
+      left = @yq ? @yq.join : "".b
+      @yq = nil
+      o = left + (@pending || "".b) + inflate(nil)
       @pending = nil
+      # the end of the stream not reached: the input was cut short
+      raise BufError, "buffer error" if !@finished && @total_in > 0
+      # input that followed the end of the stream comes out with the rest (rb_inflate_finish)
+      o << @unused if @unused && !@unused_out
+      @unused_out = true if @unused
+      if blk
+        __yield_chunks(o, &blk)
+        return nil
+      end
       o
     end
 
@@ -249,6 +279,8 @@ module Zlib
       Native.inflate_end(@h) if @h
       @h = nil
       @unused = nil
+      @unused_out = nil
+      @yq = nil
       super
     end
   end

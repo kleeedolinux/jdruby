@@ -216,7 +216,7 @@ fn s_new(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
     def(sc, "new", -1, s_new);
     def(sc, "[]", -1, s_new);
     def(sc, "members", 0, |_, s, _, _| Ok(ary_new(members_of(s))));
-    def(sc, "keyword_init?", 0, |_, s, _, _| Ok(kw_init(s)));
+    def(sc, "keyword_init?", 0, |_, s, _, _| { let v = kw_init(s); Ok(if v.is_nil() { v } else { bool_v(v.truthy()) }) });
     if b.truthy() {
         let p = crate::kernel::proc_with_cref(b, k, k);
         call_proc_full(th, p, k, &[k], Value::NIL, false, Value::NIL)?;
@@ -310,12 +310,15 @@ fn st_eq(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Ok(Value::FALSE);
     }
     let (x, y) = (sd(s).vals().to_vec(), sd(o).vals().to_vec());
-    for (p, q) in x.iter().zip(y.iter()) {
-        if !rb_eq(th, *p, *q)? {
-            return Ok(Value::FALSE);
+    // rb_exec_recursive_paired: a pair met again while comparing is equal
+    crate::array::exec_recursive(s, o, 41, Value::TRUE, || {
+        for (p, q) in x.iter().zip(y.iter()) {
+            if !rb_eq(th, *p, *q)? {
+                return Ok(Value::FALSE);
+            }
         }
-    }
-    Ok(Value::TRUE)
+        Ok(Value::TRUE)
+    })
 }
 fn st_to_h(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     let h = hash_new();
@@ -383,7 +386,18 @@ fn d_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let mut set = vec![false; ms.len()];
     let mut unknown = Vec::new();
     for (k, v) in hash_pairs(h) {
-        let ks = if is_string(k) { intern(&str_lossy(k)) } else { k };
+        // rb_data_initialize_m: keys are Symbols, Strings or #to_str objects (TypeError else)
+        let (k, ks) = if is_symbol(k) {
+            (k, k)
+        } else if is_string(k) {
+            (k, intern(&str_lossy(k)))
+        } else if k.is_heap() && respond_to(k, intern("to_str"), true) {
+            let s = expect_str(th, k)?;
+            (s, intern(&str_lossy(s)))
+        } else {
+            let i = inspect_str(th, k)?;
+            return Err(th.type_error(format!("{} is not a symbol nor a string", i)));
+        };
         match ms.iter().position(|&m| m == ks) {
             Some(i) => {
                 sd(s).set(i, v);
@@ -404,7 +418,7 @@ fn d_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     freeze(s);
     Ok(Value::NIL)
 }
-fn d_define(th: &mut Thread, _c: Value, a: &[Value], b: Value) -> R {
+fn d_define(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
     let mut syms = Vec::new();
     for &n in a {
         let sname = expect_sym(th, n)?;
@@ -417,7 +431,8 @@ fn d_define(th: &mut Thread, _c: Value, a: &[Value], b: Value) -> R {
         }
         syms.push(sname);
     }
-    let k = class_new(data_class());
+    // Data.define on a subclass of Data makes a subclass of that class
+    let k = class_new(if is_kind(c, Kind::Class) { c } else { data_class() });
     ivar_set_raw(k, intern("__members__"), ary_new(syms.clone()));
     cdata(k).alloc = Some(d_alloc);
     for &m in &syms {
@@ -434,10 +449,14 @@ fn d_define(th: &mut Thread, _c: Value, a: &[Value], b: Value) -> R {
     Ok(k)
 }
 fn d_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    with_recursion_guard(th, s, "#<data #<Class>:...>", |th| {
-        let cls = obj_class(s);
+    // rb_data_inspect: no name for an anonymous class (nor one nested in one); recursion
+    // shows "#<data Name:...>" (the class's to_s when anonymous)
+    let cls = obj_class(s);
+    let named = class_name_opt(cls).filter(|n| !n.starts_with('#'));
+    let rec = format!("#<data {}:...>", named.clone().unwrap_or_else(|| class_name(cls)));
+    with_recursion_guard(th, s, &rec, |th| {
         let mut out = String::from("#<data");
-        if let Some(n) = class_name_opt(cls) {
+        if let Some(n) = named {
             out.push(' ');
             out.push_str(&n);
         }
@@ -455,15 +474,21 @@ fn d_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 }
 fn d_eql(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let o = a[0];
+    if s == o {
+        return Ok(Value::TRUE);
+    }
     if obj_class(s) != obj_class(o) {
         return Ok(Value::FALSE);
     }
-    for (p, q) in sd(s).vals().to_vec().iter().zip(sd(o).vals().to_vec().iter()) {
-        if !call_str(th, *p, "eql?", &[*q])?.truthy() {
-            return Ok(Value::FALSE);
+    let (x, y) = (sd(s).vals().to_vec(), sd(o).vals().to_vec());
+    crate::array::exec_recursive(s, o, 42, Value::TRUE, || {
+        for (p, q) in x.iter().zip(y.iter()) {
+            if !call_str(th, *p, "eql?", &[*q])?.truthy() {
+                return Ok(Value::FALSE);
+            }
         }
-    }
-    Ok(Value::TRUE)
+        Ok(Value::TRUE)
+    })
 }
 fn d_with(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let (a, kw) = kwargs(th, a);
@@ -607,20 +632,48 @@ pub fn init() {
     def(st, "==", 1, st_eq);
     def(st, "eql?", 1, d_eql);
     // rb_struct_hash mixes in the class: equal values of different Struct classes differ
-    def(st, "hash", 0, |th, s, _, _| { let a = ary_new(sd(s).vals().to_vec()); let h = key_hash(th, a, false)?; Ok(Value::fixnum(((h >> 2) ^ (obj_class(s).0 >> 4)) as i64 & 0x3fff_ffff_ffff_ffff)) });
+    // rb_exec_recursive_outer: when a struct is met again while hashing, the OUTERMOST
+    // Struct#hash returns one fixed value (so eql? recursive structs hash alike)
+    def(st, "hash", 0, |th, s, _, _| {
+        thread_local! { static ST_HASH: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) }; }
+        const REC: i64 = 0x5b17;
+        let (depth, _) = ST_HASH.with(|c| c.get());
+        ST_HASH.with(|c| c.set((depth + 1, c.get().1)));
+        let r = crate::array::exec_recursive(s, Value::NIL, 43, None, || { let a = ary_new(sd(s).vals().to_vec()); let h = key_hash(th, a, false)?; Ok(Some(Value::fixnum(((h >> 2) ^ (obj_class(s).0 >> 4)) as i64 & 0x3fff_ffff_ffff_ffff))) });
+        let hit = ST_HASH.with(|c| { let (_, h) = c.get(); let h = h || matches!(r, Ok(None)); c.set((depth, if depth == 0 { false } else { h })); h });
+        let v = r?;
+        Ok(if depth == 0 && hit { Value::fixnum(REC) } else { v.unwrap_or(Value::fixnum(REC)) })
+    });
+    def(st, "dig", -1, |th, s, a, _| {
+        // rb_struct_lookup: an unknown member name gives nil (not a NameError) for dig
+        if let Some(&k) = a.first() {
+            if is_symbol(k) || is_string(k) {
+                let ks = if is_string(k) { intern(&str_lossy(k)) } else { k };
+                if !members_of(obj_class(s)).contains(&ks) {
+                    return Ok(Value::NIL);
+                }
+            }
+        }
+        crate::array::dig(th, s, a)
+    });
     def(st, "[]", 1, |th, s, a, _| { let i = idx(th, s, a[0])?; Ok(sd(s).vals()[i]) });
     def(st, "[]=", 2, |th, s, a, _| { check_frozen(th, s)?; let i = idx(th, s, a[0])?; sd(s).set(i, a[1]); wb(s, a[1]); Ok(a[1]) });
     def(st, "each", 0, |th, s, _, b| { need_block!(th, b, s, "each", &[]); for v in sd(s).vals().to_vec() { yield1(th, b, v)?; } Ok(s) });
-    def(st, "each_pair", 0, |th, s, _, b| { need_block!(th, b, s, "each_pair", &[]); for (m, v) in members_of(obj_class(s)).into_iter().zip(sd(s).vals().to_vec()) { yield_(th, b, &[m, v])?; } Ok(s) });
+    def(st, "each_pair", 0, |th, s, _, b| { need_block!(th, b, s, "each_pair", &[]); for (m, v) in members_of(obj_class(s)).into_iter().zip(sd(s).vals().to_vec()) { let pair = ary_new(vec![m, v]); yield1(th, b, pair)?; } Ok(s) });
     def(st, "size", 0, |_, s, _, _| Ok(usz(sd(s).vals().len())));
     def(st, "length", 0, |_, s, _, _| Ok(usz(sd(s).vals().len())));
     def(st, "inspect", 0, st_inspect);
     def(st, "to_s", 0, st_inspect);
-    def(st, "dig", -1, |th, s, a, _| crate::array::dig(th, s, a));
     def(st, "values_at", -1, |th, s, a, _| {
         let out = ary_new(vec![]);
         for &k in a {
             if is_range(k) {
+                // rb_range_beg_len(..., err = 1): a begin before the start is a RangeError
+                let bg = call_str(th, k, "begin", &[])?;
+                if bg.is_fixnum() && bg.as_fixnum() + (sd(s).vals().len() as i64) < 0 {
+                    let r = inspect_str(th, k)?;
+                    return Err(th.raise(vm().c.range_error, &format!("{} out of range", r)));
+                }
                 let all = ary_new(sd(s).vals().to_vec());
                 let part = call_str(th, all, "values_at", &[k])?;
                 for v in ary(part).clone() {

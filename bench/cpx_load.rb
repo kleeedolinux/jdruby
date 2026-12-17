@@ -21,6 +21,16 @@ Net::HTTP.start("127.0.0.1", port) do |h|
   only = ENV["CPX_ONLY"]
   if only && only != ""
     path = { "index" => "/posts", "show" => "/posts/1", "new" => "/posts/new", "json" => "/posts.json" }[only]
+    if only == "show"
+      # cpx4: /posts/1 may not exist: show the first post the index links to
+      # (one setup POST if the table is empty)
+      id = h.get("/posts", { "Cookie" => ck }).body[%r{href="/posts/(\d+)"}, 1]
+      unless id
+        r = h.post("/posts", URI.encode_www_form("authenticity_token" => tok, "post[title]" => "s", "post[body]" => "b", "post[author_id]" => author_id), { "Cookie" => ck })
+        id = r["location"][%r{/posts/(\d+)}, 1]
+      end
+      path = "/posts/#{id}"
+    end
     1.upto(total) do |k|
       if only == "post"
         r = h.post("/posts", URI.encode_www_form("authenticity_token" => tok, "post[title]" => "o-#{k}", "post[body]" => "b", "post[author_id]" => author_id), { "Cookie" => ck })

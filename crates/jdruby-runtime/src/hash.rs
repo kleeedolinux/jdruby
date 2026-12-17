@@ -534,7 +534,25 @@ pub fn key_eql(th: &mut Thread, a: Value, b: Value) -> R<bool> {
 
 fn find(th: &mut Thread, h: Value, k: Value) -> R<(u64, Option<usize>)> {
     let cmp_id = rhash(h).h.cmp_id;
+    // cpx4: small tables: identity scan before hashing, for keys whose hash
+    // cannot change after insertion (immediates, frozen Strings, Symbols,
+    // classes and modules).
+    // A Fixnum or static Symbol is eql? only to itself, so its miss is final.
+    // The hash code returned with a hit is unused by the callers.
+    // `JDRUBY_HASH_SCAN=0` disables.
+    let mut miss_final = false;
+    if rhash(h).h.len() <= 16 && hash_scan_on() && (!k.is_heap() || is_symbol(k) || is_string(k) && is_frozen(k) || crate::class::is_class_or_module(k)) {
+        for (i, e) in rhash(h).h.entries().iter().enumerate() {
+            if e.key == k {
+                return Ok((0, Some(i)));
+            }
+        }
+        miss_final = k.is_fixnum() || k.is_static_sym();
+    }
     let hc = key_hash(th, k, cmp_id)?;
+    if miss_final {
+        return Ok((hc, None));
+    }
     let mut i = rhash(h).h.chain_head(hc);
     while i != NONE {
         let e = rhash(h).h.entries()[i as usize];
@@ -553,6 +571,11 @@ fn find(th: &mut Thread, h: Value, k: Value) -> R<(u64, Option<usize>)> {
 
 pub fn hash_len(h: Value) -> usize {
     rhash(h).h.live
+}
+#[inline]
+fn hash_scan_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| !std::env::var("JDRUBY_HASH_SCAN").is_ok_and(|v| v == "0"))
 }
 pub fn hash_get(th: &mut Thread, h: Value, k: Value) -> R<Option<Value>> {
     if rhash(h).h.live == 0 {

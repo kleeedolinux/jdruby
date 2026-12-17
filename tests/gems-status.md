@@ -103,6 +103,68 @@ Run on the box with `tools/gemtest.sh <gem> [version]` (one gem) or
 | debug | 1.11.2 | ok (mkmf, after ruby/debug.h debug inspector in jdruby-capi debug.rs) | (loaded by Rails apps' Gemfile, require "debug/prelude") | not smoked | - | - |
 | pg | 1.7.1 | **fails**: extconf.rb finds no libpq (no headers/packages on the box, not installable here) | - | - | blocker: libpq | - |
 
+## Gem suites + Rails (compat10, 2026-12-17, final binary ~/compat10w/bin5 15664fdf, logs ~/compat10w/logs/final-5)
+
+One frozen binary for every row (`tools/compat10_final.sh 5 <test_ractor.rb>`; gem home
+~/compat9w/gems; CRuby side ~/cmp1 as before). Pipe size of a fresh pipe is recorded beside the
+fork/pipe suites (`pipe_size=`): it fell from 65536 to 8192 during this run (other processes
+on the box), so the puma/rspec-core rows below are NOT comparable with 64 KiB runs.
+
+ROWS_PLACEHOLDER
+
+Real test suites run this round: sinatra v4.2.2 (`tools/compat10_gem_suite.sh`, test/*_test.rb
+without the integration tests, which need sinatra-contrib's runner; rack-protection/lib and
+mustermann 3.1.1 on both sides): CRuby 986 runs 0 F 3 E 3 skips, jdruby 993 runs 0 F 3 E 3
+skips (the same 3 errors: Minitest::Mock / stub not loaded; jdruby runs 7 more tests because
+its gem home has one more template engine). With jdruby's default gem home (mustermann 4.0.1)
+3 CompileTest cases differ: that is mustermann 4.0 vs 3.1 (jdruby with 3.1.1 raises the same
+CompileErrors as CRuby). Not runnable on the box: sidekiq and redis-client suites (no
+redis-server), rubocop's spec suite (spec_helper needs the `mcp` gem, in neither gem home),
+devise's suite (needs its Rails test app bundle).
+
+## Gem suites + Rails (compat9, 2026-12-17, final binary ~/compat9w/bin4 e56cb573, logs ~/compat9w/logs/final-4)
+
+One frozen binary for every row (`tools/compat9_final.sh 4`; gem home ~/compat9w/gems, a copy
+of compat8's; an earlier full run on bin2, logs final-2, gave the same rows except where
+noted). Gate on bin4: conform 281/281 x3 tiers, stdlib 201/201, native 26/26, capi 13/13,
+openssl 13, rails app fails 0 (cold + warm also on the slot build right after the version
+change). Crash campaign app_flow 80 at P5: 0 bad, 0 crashes (bin2: same). bootstraptest
+test_ractor.rb: CRuby 115-116/154 (varies run to run), JDRuby **77/154** (compat8 72).
+
+Fork/pipe suites: the box's user ubuntu is over fs.pipe-user-pages-soft (~3700 pipe fds,
+mostly stale puma test servers of earlier workers, list in chat 26471), so new pipes get
+8 KiB (F_GETPIPE_SZ), not 64 KiB; the final records the size next to each run (puma, rspec:
+8192). rspec-core's in_sub_process deadlocks on 8 KiB pipes (child blocks writing a ~13 KB
+Marshal'd exception while the parent waitpids): CRuby 4.0.9 hangs the same way, so rspec-core
+is only comparable on a 64 KiB run.
+
+| gem / suite | CRuby | compat8 bin6 | **compat9 bin4** | cause of the difference |
+|---|---|---|---|---|
+| msgpack | 475 ex 13 F | 473 ex 16 F | 473 ex **13 F** | al3's fstring unification (26370) fixed the 3 interned-key cases |
+| nokogiri | 1 F 4 E | 2 F 0 E | 2 F 0 E | (unchanged) |
+| bcrypt / rake / dry-types / minitest | 0 | 0 | 0 | - |
+| oj (SEED=7) | 30 F 18 E | 31 F 19 E | 31 F 19 E | (unchanged, see compat5) |
+| sqlite3 | 0 F | 1 F | 1 F | TracePoint :c_call from a C-called initialize (runtime) |
+| rspec-support / -expectations / -mocks | 0 / 0 / 2 F | 1 / 0 / 2 | 1 / 0 / 2 | EncodedString split (open) |
+| rspec-core | 19 F at timeout (8 KiB pipes) | timeout | timeout (8 KiB pipes) | environment (pipe size), not comparable this run |
+| nio4r x3 | 112 ex 0 F | = | = | - |
+| puma test_puma_server | 0 | 0 | 0 | - |
+| puma test_integration_cluster | 3 F 2 E (bin2 run); no summary (bin4 run) | 3 F 1 E | no summary (both runs) | the prune_bundler worker cannot resolve rake-compiler in ~/compat9w/gems (environment); not comparable this round |
+| puma test_integration_ssl_session | 0 | 8 E | 8 E | lib/openssl.rb has no TLS session cache: session_new_cb never fires, ssl_client waits on its Queue |
+| Rails 12 components (sqlite3) | see compat7 | AS 1F, AV 12E, AP 3F/3E, AC 1E, AR 0F/2E, RT 1F, AST 1E, ATX 12E | same, except AR 1F/2E on bin4 (0F/2E on bin2) | RubyVM-only tests as in compat8; the AR failure is secure_password_test's timing case (passes on bin2, flaky as compat8 noted) |
+| activerecord PostgreSQL | 0 | 0F 1E | 0F 1E (bin2 and bin4) | range_test uses RubyVM::AbstractSyntaxTree directly (unchanged) |
+
+Gems never run before (smoke scripts tools/compat9_smoke/<gem>.rb, `tools/compat9_smoke.sh
+<jdruby>`: same output as CRuby 4.0.9 = SAME; gem home ~/compat9w/gemsx installed by CRuby's
+gem): sinatra 4.2 (Rack::Test routes/params/halt/erb/404) SAME; sorbet-runtime (sig checks,
+T::Struct, T::Enum, T.let/cast errors) SAME; simplecov 1.3 (line coverage of a loaded file)
+SAME after the Coverage lines-array fix; rubocop 1.93 (offenses in emacs format + -a
+autocorrect) SAME; redis-client 0.32 (RESP3 against an in-process fake server: no redis-server
+on the box) SAME; sidekiq 8.1 (Testing fake!/inline!, drain, json) SAME; devise 5.0 (loads on
+Rails, bcrypt Encryptor digest/compare, friendly_token) SAME. propshaft, importmap-rails and
+turbo-rails run inside gem_rails_app (rails new with propshaft + importmap): fails 0. Their own
+test suites were not run.
+
 ## Gem suites + Rails (compat8, 2026-12-17, final binary ~/compat8w/bin6, logs ~/compat8w/logs/final-6)
 
 One frozen binary for every row (`tools/compat8_final.sh 6`; gem home ~/compat8w/gems).

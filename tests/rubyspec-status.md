@@ -38,17 +38,56 @@ All 1241 files of the main set load and pass under the reference: 18374 examples
 0 failures, 0 errors. Specs guarded out for 4.0 / linux by `ruby_version_is` /
 `platform_is` are not run by either side and not counted.
 
-## compat9 round (2026-12-17: c9f2 = ~/compat9w/bin2 final, md5 dedbcc0d)
+## compat10 round (2026-12-17: c10a..c10d = ~/compat10w/bin1..bin4, c10f5 = ~/compat10w/bin5 final, md5 15664fdf)
 
-Run by `tools/compat6_spec.sh <frozen dir> <tag>` (`tools/compat9_final.sh 2`).
+Gap histogram per directory (CRuby passed - JDRuby passed): `python3 tools/compat10_hist.py
+<jd.json> <ref.json> [N] [depth]`; per-file jd/cr comparison of any spec dirs with the slot
+binary: `bash tools/compat10_cmp.sh <dirs or files>`; failure headlines: `tools/compat10_spec1.sh`.
 
-| set | c8f6 (compat8 final) | **c9f2 (final)** | target |
+| set | CRuby | compat9 c9f4 (bin4) | compat10 c10f5 (bin5) |
 |---|---|---|---|
-| main (18374) | 17980 (97.9%) | **17983 (97.9%)** | >= 99% (not reached) |
-| widened (14250) | 13029 (91.4%) | **13079 (91.8%)** | >= 95% (not reached) |
+| main (1241 files) | 18374 | 17988 (97.9%) | 18011 (98.0%) |
+| widened (2448 files) | 14250 | 13098 (91.9%) | 13545 (95.1%) |
+
+Fixed this round (each with a tests/stdlib or tests/lang compat10_* file equal to CRuby at
+tiers 0 and 2): library/socket (lib/jdruby/socket_so.rb: rsock argument conversion, Addrinfo
+pfamily/marshal format, EOF nil, buffer encodings, shutdown/setsockopt/Option checks,
+Socket::Constants, pair with a block, Fiber-scheduler address_resolve, interruptible send),
+IO#wait_writable now interruptible (wait_fd_th), errno 95 = Errno::ENOTSUP, StringIO line
+reading (external encoding, char-safe limit, $/, #to_int), print/open/seek/truncate/getch,
+Zlib::Inflate stream end + chunks, Etc SC_*, module Ruby, ENV conversions, Set aliases and
+argument checks, Thread locals keys/frozen, Thread#name=/priority=, Process::Sys/getsid/uid=,
+Process::Status.wait (was a 120 s timeout), Queue/SizedQueue arguments, Data/Struct recursion,
+Data.define on subclasses, Struct#dig/each_pair/values_at, File.lutime, File::Stat *_real? and
+rdev_major/minor, IO line-argument arity/#to_int, sysread/readpartial buffers, Mutex#sleep,
+Kernel#readline/readlines, String justify encodings/delete_prefix/reverse!/ascii_only?,
+break/next/redo outside loops in a def or class body = SyntaxError (jdruby-lower lib.rs
+invalid_jumps, also with lazy def lowering), Regexp::TimeoutError (class only).
+
+In the tree after bin5 (spot-checked with tools/compat10_cmp.sh and the compat10_* tests, not
+in c10f5): Kernel#=~ removed, Kernel#then/yield_self sized Enumerator, system(exception:)
+check, define_singleton_method on a frozen object, Struct#hash of recursive structs, warnings
+for deprecated constants reached through a subclass, Thread#to_s with the block's file:line.
+
+Largest remaining gaps (c10f5): main core/kernel 58, core/string ~35, core/enumerator 36,
+core/module 28; widened library/coverage 91, core/time 90, core/io ~55, library/objectspace 36,
+core/thread ~40, core/file ~25, core/dir 25, core/fiber 24.
+
+## compat9 round (2026-12-17: c9f2 = ~/compat9w/bin2, c9f4 = ~/compat9w/bin4 final, md5 e56cb573)
+
+Run by `tools/compat6_spec.sh <frozen dir> <tag>` (`tools/compat9_final.sh 4`).
+
+| set | c8f6 (compat8 final) | c9f2 | **c9f4 (final)** | target |
+|---|---|---|---|---|
+| main (18374) | 17980 (97.9%) | 17983 | **17988 (97.9%)** | >= 99% (not reached) |
+| widened (14250) | 13029 (91.4%) | 13079 | **13098 (91.9%)** | >= 95% (not reached) |
 
 Regression vs c5a baseline (not compat9 code): language/redo_spec 5 -> 4 (`eval("def m;
 redo; end")` gives no SyntaxError under lazy def lowering; repro to cg32, chat 26536).
+core/string/unpack/l_spec "266 -> 246" is a reference artifact: with lib/rbconfig/sizeof.rb
+mspec's C_LONG_SIZE is 64 (it was 32 for jdruby because `[0].pack('l!')` gave 4 bytes, fixed),
+the 64-bit branch has 246 examples, CRuby runs 246 today, jdruby passes 246; ref.json's 266
+is the 32-bit branch count. core/array/pack/l_spec 236/236 likewise.
 core/string/uminus_spec is back to 6/6 (al3's fstring unification, 26370).
 Files changed (per-file runs with `tools/compat9_specdir.sh`, each change has a
 tests/stdlib/compat9_* or tests/lang/compat9_* case == CRuby):
@@ -56,8 +95,9 @@ core/marshal dump_spec 8F/4E -> 3F/3E, load_spec 10F/4E -> 7F/4E; core/process/d
 25F/2E -> 27/27 (Process.daemon implemented; was NotImplementedError);
 core/matchdata/equal_value_spec 1F -> 0;
 core/regexp/timeout + union fixed by the binary-source Regexp.new change; library/coverage
-100F/5E -> 86F/5E (eval: mode, start_spec 1F -> 0, setup/suspend/resume 1F less each) -- the
-last two after the c9f2 freeze, not in the table; core/matchdata ==/eql?/hash as CRuby.
+100F/5E -> 86F/5E (eval: mode, start_spec 1F -> 0, setup/suspend/resume 1F less each);
+library/rbconfig/sizeof_spec 1E -> 5/5; core/array/element_reference 1E -> 0 (float -> long
+range); core/matchdata ==/eql?/hash as CRuby.
 Still open: library/coverage line events (line_stub 9F, lines 17F: CRuby drops dead code
 such as a false `if` arm and void statements at compile time), branches (28F) and methods
 (17F) modes (not implemented); core/marshal Random state (jdruby's PRNG is not MT19937),

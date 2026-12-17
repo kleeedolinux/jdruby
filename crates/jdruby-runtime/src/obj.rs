@@ -850,7 +850,13 @@ pub fn str_bytes(v: Value) -> &'static mut StrBuf {
 }
 /// Lossy UTF-8 view of a String.
 pub fn str_lossy(v: Value) -> String {
-    String::from_utf8_lossy(&rstr(v).s).into_owned()
+    let b: &[u8] = &rstr(v).s;
+    // cpx4: valid UTF-8 (nearly always: paths, names) through the SIMD-friendly
+    // validator; from_utf8_lossy's chunk iterator is several times slower
+    if let Ok(s) = std::str::from_utf8(b) {
+        return s.to_owned();
+    }
+    String::from_utf8_lossy(b).into_owned()
 }
 /// Inline element capacity of a new Array for `n` elements (0 = buffer).
 #[inline(always)]

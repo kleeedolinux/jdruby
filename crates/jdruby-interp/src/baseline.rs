@@ -293,6 +293,41 @@ fn bin_idx(k: BinK) -> usize {
         .unwrap()
 }
 
+/// cpx5 `JDRUBY_BL_YIELD=0`: baseline `yield` always calls `jd_rt_yield`.
+/// Also off in stack-proc CHECK mode (the runtime path verifies stamps).
+fn bl_yield_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("JDRUBY_BL_YIELD").map_or(true, |v| v != "0") && std::env::var("JDRUBY_STACK_PROC_CHECK").map_or(true, |v| v != "1")
+    })
+}
+/// cpx5 baseline direct yield (as tier 2's `yield_direct`, emit.rs): a plain
+/// `yield` whose home block is a compiled Proc calls the block body itself,
+/// `code(th, proc.self, argc, argv, nil, proc)`, without jd_rt_yield ->
+/// yield_frame -> call_proc_kw -> call_proc_full. UNDEF goes through
+/// `jd_rt_yield_ret`; anything else takes `jd_rt_yield`.
+unsafe extern "C" fn bl_yield(th: *mut ThreadHead, fr: *mut Frame, argc: usize, argv: *const Value, flags: u64) -> Value {
+    if flags & (CALL_SPLAT | CALL_KWARGS | CALL_BLOCK_PASS) == 0 {
+        let blk = rt::frame_block(fr);
+        if blk.is_heap() {
+            let p = blk.0 as *const u8;
+            let fl = *(p as *const u64);
+            let native = *(p.add(PROC_NATIVE_OFFSET) as *const u64);
+            let code = *(p.add(PROC_CODE_OFFSET) as *const u64);
+            let probe = 0u8;
+            let sp = &probe as *const u8 as usize;
+            let lim = *((th as *const u8).add(THREAD_STACK_LIMIT_OFFSET) as *const usize);
+            if fl & KIND_MASK == Kind::Proc as u64 && native == 0 && code != 0 && sp >= lim {
+                *((th as *mut u8).add(THREAD_KW_OFFSET)) = 0;
+                let ps = *(p.add(PROC_SELF_OFFSET) as *const Value);
+                let f: JdFn = std::mem::transmute(code as usize);
+                let r = f(th, ps, argc, argv, NIL, blk);
+                return if r.is_undef() { rt::jd_rt_yield_ret(th, blk) } else { r };
+            }
+        }
+    }
+    rt::jd_rt_yield(th, fr, argc, argv, flags)
+}
 /// The table (and the shared stubs), built on the first compile; None when
 /// code memory is unavailable.
 fn glob() -> Option<&'static Glob> {
@@ -308,7 +343,7 @@ fn glob() -> Option<&'static Glob> {
         t[G_TRAMP] = tramp as usize as u64;
         t[G_WB] = rt::jd_rt_write_barrier as usize as u64;
         t[G_WBS] = rt::jd_rt_write_barrier_slot as usize as u64;
-        t[G_YIELD] = rt::jd_rt_yield as usize as u64;
+        t[G_YIELD] = if bl_yield_on() { bl_yield as usize as u64 } else { rt::jd_rt_yield as usize as u64 };
         t[G_FLOATNEW] = rt::jd_rt_float_new as usize as u64;
         t[G_BLBACK] = bl_back as usize as u64;
         for k in [BinK::Add, BinK::Sub, BinK::Mul, BinK::Div, BinK::Mod, BinK::Lt, BinK::Le, BinK::Gt, BinK::Ge, BinK::Eq, BinK::Ne, BinK::Aref, BinK::Lshift] {

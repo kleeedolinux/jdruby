@@ -518,6 +518,14 @@ fn with_jit<T>(k: impl FnOnce(&mut Jit) -> T) -> Option<T> {
 }
 
 fn interp_hooks() {
+    // cpx4: JDRUBY_TIERSTATS also prints at runtime shutdown (servers that exit
+    // through a signal never reach leave())
+    if std::env::var_os("JDRUBY_TIERSTATS").is_some() && std::env::var_os("JDRUBY_MEM_STATS").is_none() {
+        jdruby_runtime::vm::vm().shutdown_hooks.push(|_| eprintln!("{}", jdruby_interp::mem_report()));
+    }
+    if jdruby_runtime::class::dstats_on() {
+        jdruby_runtime::vm::vm().shutdown_hooks.push(|_| eprint!("{}", jdruby_runtime::class::dispatch_stats_report()));
+    }
     let _ = jdruby_runtime::entry::TRACE_HOOK.set(jdruby_interp::trace_changed);
     jdruby_interp::set_idle_hook(jdruby_codegen::llvm_trim);
     jdruby_codegen::set_deopt_fns(jdruby_interp::jd_deopt as usize, jdruby_interp::jd_deopt_tick as usize, jdruby_interp::jd_guard_fail as usize);

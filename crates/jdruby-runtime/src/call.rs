@@ -160,6 +160,34 @@ unsafe extern "C" fn leaf1_fix_tramp(th: *mut ThreadHead, self_: Value, argc: us
     crate::cpx::bump(crate::cpx::C::builtin_leaf);
     unr((rme(data).rfn.unwrap_unchecked())(t, self_, std::slice::from_raw_parts(argv, 1), Value::NIL))
 }
+/// cpx5: Hash#key?/fetch with an immediate key (Fixnum, static Symbol, nil,
+/// true, false, Float): hashing and `key_eql` of such a key never call Ruby.
+/// key? returns the answer; fetch only a hit (a miss raises or yields: framed path).
+#[inline(always)]
+fn leaf_hash_key_ok(t: &Thread, self_: Value, argc: usize, argv: *const Value) -> bool {
+    leaf_ok(t, argc, 1) && is_hash(self_) && !unsafe { *argv }.is_heap()
+}
+unsafe extern "C" fn leaf_hash_key_p_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
+    let t = Thread::from_head(th);
+    if !leaf_hash_key_ok(t, self_, argc, argv) {
+        return builtin_fast_tramp(th, self_, argc, argv, blk, data);
+    }
+    crate::cpx::bump(crate::cpx::C::builtin_leaf);
+    match hash_get(t, self_, *argv) {
+        Ok(v) => Value::from_bool(v.is_some()),
+        Err(_) => Value::UNDEF,
+    }
+}
+unsafe extern "C" fn leaf_hash_fetch_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
+    let t = Thread::from_head(th);
+    if leaf_hash_key_ok(t, self_, argc, argv) {
+        if let Ok(Some(v)) = hash_get(t, self_, *argv) {
+            crate::cpx::bump(crate::cpx::C::builtin_leaf);
+            return v;
+        }
+    }
+    builtin_fast_tramp(th, self_, argc, argv, blk, data)
+}
 /// Kernel#block_given?: without a builtin frame the caller's frame is the top one.
 unsafe extern "C" fn leaf_block_given_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
     let t = Thread::from_head(th);
@@ -213,6 +241,18 @@ pub fn leaf_init() {
     }
     if let Some(sc) = singleton_class_of(c.thread) {
         set(sc, "current", 0, leaf0_tramp);
+    }
+    // cpx5 (`JDRUBY_LEAF5=0`: not registered)
+    if std::env::var("JDRUBY_LEAF5").as_deref() != Ok("0") {
+        for n in ["key?", "has_key?", "include?", "member?"] {
+            set(c.hash, n, 1, leaf_hash_key_p_tramp);
+        }
+        set(c.hash, "fetch", -1, leaf_hash_fetch_tramp);
+        set(c.string, "freeze", 0, leaf0_tramp);
+        // Array#first/last without an argument (leaf0_tramp checks argc == 0)
+        for n in ["first", "last"] {
+            set(c.array, n, -1, leaf0_tramp);
+        }
     }
 }
 
@@ -569,6 +609,58 @@ fn caller_self(th: &Thread) -> Value {
 
 /// Full dispatch: lookup (with optional inline cache), visibility,
 /// method_missing. `flags` are `CALL_*` (SPLAT/BLOCK_PASS already resolved).
+const NTAB_N: usize = 2048;
+struct NSlot {
+    name: u64,
+    flags: u64,
+    gen: u64,
+    cc: CallCache,
+}
+thread_local! {
+    static NTAB: std::cell::UnsafeCell<[NSlot; NTAB_N]> =
+        const { std::cell::UnsafeCell::new([const { NSlot { name: 0, flags: 0, gen: 0, cc: CallCache { words: [0; 4] } } }; NTAB_N]) };
+}
+/// `JDRUBY_NOCACHE_TAB=0`: dispatch without a site cache looks the method up every time (old).
+#[inline]
+fn ntab_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| !std::env::var("JDRUBY_NOCACHE_TAB").is_ok_and(|v| v == "0"))
+}
+/// The table's call cache for (cls, name, flags); reset when the slot held
+/// another key or was filled before the last collection (class addresses
+/// can be reused after a collection without a method-serial bump).
+#[inline]
+fn ntab_slot(cls: Value, name: Value, flags: u64) -> *mut CallCache {
+    let fl = flags & (CALL_FCALL | CALL_ASSIGN);
+    let gen = crate::class::gc_gen();
+    let h = ((cls.0 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ name.0.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ fl) >> 53;
+    NTAB.with(|t| {
+        let s = unsafe { &mut (*t.get())[h as usize & (NTAB_N - 1)] };
+        if s.name != name.0 || s.flags != fl || s.gen != gen || s.cc.words[0] != cls.0 {
+            *s = NSlot { name: name.0, flags: fl, gen, cc: CallCache { words: [0; 4] } };
+        }
+        &mut s.cc as *mut CallCache
+    })
+}
+/// cpx5 `JDRUBY_DISPATCH_DIRECT=0`: a cache hit in `dispatch` always goes through `invoke`.
+fn dispatch_direct_on() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("JDRUBY_DISPATCH_DIRECT").as_deref() != Ok("0"))
+}
+/// A filled cache's method entry, called: a builtin through the cache's code
+/// pointer (leaf or fast trampoline, as compiled call sites do: they do their
+/// own arity / stack-proc / trace checks and fall back to `invoke`), anything
+/// else through `invoke`.
+#[inline(always)]
+fn hit_call(th: &mut Thread, recv: Value, w: [u64; 4], args: &[Value], blk: Value, kw: bool) -> R {
+    let me = Value(w[2]);
+    if !kw && w[3] != 0 && rme(me).kind == MeKind::Builtin && dispatch_direct_on() && stack_ok(th) {
+        th.kw = false;
+        let f: JdFn = unsafe { std::mem::transmute::<usize, JdFn>(w[3] as usize) };
+        return chk(unsafe { f(th.head_ptr(), recv, args.len(), args.as_ptr(), blk, me) });
+    }
+    invoke(th, recv, me, args, blk, kw)
+}
 pub fn dispatch(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: Value, flags: u64, cache: *mut CallCache) -> R {
     let cls = class_of(recv);
     let serial = vm().method_serial;
@@ -576,11 +668,24 @@ pub fn dispatch(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: 
     // lexical refinements of the calling scope: such sites never fill the cache, so
     // compiled direct calls and cached lookups only ever see unrefined results
     let refs = if refinements_on() { site_refs(th) } else { Value::NIL };
+    // cpx4: calls without a site cache (runtime funcalls, operator slow paths,
+    // builtins calling Ruby) use a per-thread table of call caches keyed by
+    // (class, name, visibility-relevant flags)
+    // A missed site cache (polymorphic site) refills from the table too.
+    let tab = if refs.is_nil() && flags & CALL_ASSIGN == 0 && ntab_on() { ntab_slot(cls, name, flags) } else { std::ptr::null_mut() };
+    let cache = if cache.is_null() { tab } else { cache };
     if !cache.is_null() && refs.is_nil() {
         let cc = unsafe { &mut *cache };
         if cc.words[0] == cls.0 && cc.words[1] == serial {
             crate::cpx::bump(crate::cpx::C::dispatch_hit);
-            return invoke(th, recv, Value(cc.words[2]), args, blk, kw);
+            return hit_call(th, recv, cc.words, args, blk, kw);
+        }
+        if !tab.is_null() && tab != cache {
+            let t = unsafe { &*tab };
+            if t.words[0] == cls.0 && t.words[1] == serial {
+                cc.words = t.words;
+                return hit_call(th, recv, t.words, args, blk, kw);
+            }
         }
     }
     if crate::cpx::stats_on() {
@@ -622,6 +727,9 @@ pub fn dispatch(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: 
     if !cache.is_null() && visi != Visi::Protected && (cls != vm().c.proc_ || recv_ok(me)) {
         let cc = unsafe { &mut *cache };
         cc.words = [cls.0, serial, me.0, direct_fn(me) as usize as u64];
+        if !tab.is_null() && tab != cache {
+            unsafe { (*tab).words = cc.words };
+        }
     }
     invoke(th, recv, me, args, blk, kw)
 }
@@ -944,7 +1052,8 @@ pub fn expect_int(th: &mut Thread, v: Value) -> R<i64> {
         if f.is_nan() || f.is_infinite() {
             return Err(th.raise(vm().c.float_domain_error, float_to_s(f)));
         }
-        if f.abs() < 9.2e18 {
+        // compat9: the exact C long range (CRuby rb_num2long: -2**63 <= f < 2**63)
+        if (-9223372036854775808.0..9223372036854775808.0).contains(&f) {
             return Ok(f as i64);
         }
         return Err(th.range_error(format!("float {} out of range of integer", float_to_s(f))));

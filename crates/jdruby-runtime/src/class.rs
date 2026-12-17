@@ -440,7 +440,55 @@ pub fn ancestors(c: Value) -> &'static [Value] {
     &d.anc
 }
 pub fn class_includes(c: Value, m: Value) -> bool {
-    ancestors(c).contains(&m)
+    let anc = ancestors(c);
+    if anc.len() <= 12 || !isa_cache_on() {
+        return anc.contains(&m);
+    }
+    // cpx4: direct-mapped per-thread cache of long ancestor scans (Rails model /
+    // controller classes have 60-100 ancestors; `Module#===`, `is_a?`, rescue
+    // matching). Key (class, module, hier_serial, GC generation): any hierarchy
+    // change bumps hier_serial; every collection bumps ISA_GEN, so a freed or
+    // moved class never answers for another. `JDRUBY_ISA_CACHE=0` disables.
+    let serial = vm().hier_serial;
+    let gen = gc_gen();
+    let i =((c.0 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ m.0.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> 54;
+    ISA_CACHE.with(|t| {
+        let t = unsafe { &mut *t.get() };
+        let e = &mut t[i as usize & (ISA_N - 1)];
+        if e[0] == c.0 && e[1] == m.0 && e[2] == serial && e[3] >> 1 == gen {
+            return e[3] & 1 != 0;
+        }
+        let r = anc.contains(&m);
+        *e = [c.0, m.0, serial, gen << 1 | r as u64];
+        r
+    })
+}
+const ISA_N: usize = 1024;
+thread_local! {
+    static ISA_CACHE: std::cell::UnsafeCell<[[u64; 4]; ISA_N]> = const { std::cell::UnsafeCell::new([[0; 4]; ISA_N]) };
+}
+static ISA_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ISA_GEN_ONCE: std::sync::Once = std::sync::Once::new();
+/// cpx4: generation number bumped by every collection (per-thread caches keyed
+/// by class addresses compare it: a freed class's address may be reused).
+#[inline]
+pub(crate) fn gc_gen() -> u64 {
+    ISA_GEN_ONCE.call_once(|| jdruby_gc::add_weak_callback(isa_weak));
+    ISA_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+unsafe fn isa_weak(_cx: &jdruby_gc::WeakCtx) {
+    ISA_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+#[inline]
+fn isa_cache_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        let on = !std::env::var("JDRUBY_ISA_CACHE").is_ok_and(|v| v == "0");
+        if on {
+            gc_gen();
+        }
+        on
+    })
 }
 pub fn is_a(obj: Value, c: Value) -> bool {
     let k = class_of(obj);
