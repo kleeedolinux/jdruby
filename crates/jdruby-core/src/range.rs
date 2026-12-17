@@ -358,6 +358,10 @@ fn r_include(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if linear(r.beg) || linear(r.end) || to_intable(r.beg) || to_intable(r.end) {
         return Ok(bool_v(cover(th, s, a[0])?));
     }
+    // compat12: (nil..nil) includes every linear object (Numeric, Time)
+    if r.beg.is_nil() && r.end.is_nil() && linear(a[0]) {
+        return Ok(Value::TRUE);
+    }
     if r.beg.is_nil() || r.end.is_nil() {
         return Err(th.type_error("cannot determine inclusion in beginless/endless ranges"));
     }
@@ -761,7 +765,8 @@ fn r_sum(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 }
 fn r_hash(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let r = rr(s);
-    let h = key_hash(th, r.beg, false)? ^ key_hash(th, r.end, false)?.rotate_left(13) ^ r.excl as u64;
+    // (the exclude_end? bit above the two bits the fixnum shift drops)
+    let h = key_hash(th, r.beg, false)? ^ key_hash(th, r.end, false)?.rotate_left(13) ^ ((r.excl as u64) << 7);
     Ok(Value::fixnum((h >> 2) as i64))
 }
 pub fn init() {

@@ -978,6 +978,8 @@ pub fn set_visibility(th: &mut Thread, c: Value, name: Value, visi: Visi) -> R<(
         let m = me_dup(me);
         rme(m).visi = visi;
         add_method(c, name, m);
+        // compat12: the new entry in `c` fires method_added (rb_add_method ZSUPER)
+        crate::entry::method_added_hook(th, c, name)?;
     }
     Ok(())
 }

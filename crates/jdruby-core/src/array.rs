@@ -1094,14 +1094,33 @@ fn a_flatten_bang(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     ary_replace(s, out);
     Ok(if ch { s } else { Value::NIL })
 }
+/// compat12: uniq with a block reads self live (a block growing the array is seen)
+fn uniq_live(th: &mut Thread, s: Value, b: Value) -> R<Vec<Value>> {
+    if !b.truthy() {
+        return uniq_vec(th, &ary(s).clone(), b);
+    }
+    let h = hash_new();
+    let _g = root_scope();
+    root(h);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(x) = get(s, i) {
+        let k = yield1(th, b, x)?;
+        if hash_get(th, h, k)?.is_none() {
+            ary_hash_add(th, h, k)?;
+            out.push(x);
+        }
+        i += 1;
+    }
+    Ok(out)
+}
 fn a_uniq(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
-    Ok(ary_new(uniq_vec(th, &ary(s).clone(), b)?))
+    Ok(ary_new(uniq_live(th, s, b)?))
 }
 fn a_uniq_bang(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     modify(th, s)?;
-    let n = len(s);
-    let u = uniq_vec(th, &ary(s).clone(), b)?;
-    let changed = u.len() != n;
+    let u = uniq_live(th, s, b)?;
+    let changed = u.len() != len(s);
     ary_replace(s, u);
     Ok(if changed { s } else { Value::NIL })
 }
@@ -1206,6 +1225,24 @@ fn a_values_at(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
                     let e = expect_int(th, r.end)? + if r.excl { 0 } else { 1 };
                     for _ in (b + l) as i64..e {
                         ary_push(out, Value::NIL);
+                    }
+                }
+            } else {
+                // compat12: a range starting past the end still yields nils (CRuby err=1)
+                let r = rrange(i);
+                if is_integer(r.beg) {
+                    let bg = expect_int(th, r.beg)?;
+                    if bg > n as i64 {
+                        let mut e = if r.end.is_nil() { n as i64 } else { expect_int(th, r.end)? };
+                        if e < 0 {
+                            e += n as i64;
+                        }
+                        if !r.excl && !r.end.is_nil() {
+                            e += 1;
+                        }
+                        for _ in bg..e {
+                            ary_push(out, Value::NIL);
+                        }
                     }
                 }
             }
@@ -1595,14 +1632,27 @@ fn a_rfind(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 }
 fn emit_index_lists(th: &mut Thread, s: Value, v: &[Value], list: Vec<Vec<usize>>, b: Value, name: &str, a: &[Value]) -> R {
     if b.is_nil() {
-        let out = ary_new(vec![]);
-        let list_len = list.len();
-        for l in list {
-            ary_push(out, ary_new(l.iter().map(|&i| v[i]).collect()));
-        }
-        let e = crate::enumerator::make_enum(th, s, intern(name), a.to_vec(), fix(list_len as i64))?;
-        crate::enumerator::set_buffer(e, out);
-        return Ok(e);
+        // compat12: the enumerator re-runs the method on the array as it is when
+        // iterated (CRuby), not a snapshot taken now
+        // (size too: counted on the array as it is when #size is called)
+        let _ = list;
+        let st = ary_new(vec![s, intern(name), ary_new(a.to_vec())]);
+        let _g = root_scope();
+        root(st);
+        let size = native_proc(
+            |th, p, _, _| {
+                let st = rproc(p).extra;
+                let (s, m, args) = (ary_ref(st)[0], ary_ref(st)[1], ary_ref(ary_ref(st)[2]).to_vec());
+                let mut n = 0i64;
+                with_block(th, &mut |_, _| { n += 1; Ok(Value::NIL) }, |th, blk| call_blk(th, s, m, &args, blk))?;
+                Ok(Value::fixnum(n))
+            },
+            st,
+            0,
+            true,
+        );
+        root(size);
+        return crate::enumerator::make_enum(th, s, intern(name), a.to_vec(), size);
     }
     for l in list {
         let x = ary_new(l.iter().map(|&i| v[i]).collect());

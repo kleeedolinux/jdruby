@@ -331,3 +331,60 @@ YJIT too).
 * `JDRUBY_MEM_STATS=1 JDRUBY_TIERSTATS=n` does not print the tier report
   when the Rails server exits on SIGTERM (the report stops after the
   `JDMEM classes` line; it prints for a plain script): not investigated.
+
+## Rails server build (2026-12-17)
+
+The baseline is the working tree at the start of this round, including
+the pending compat12 changes on top of 1dd1bec. The new runtime checks a
+call site's cache before the thread table and reuses compiled entries on
+eligible hits. LLVM caches custom indexing methods at their call sites and
+binds omitted optional keywords inline. The collector rechecks parked
+stacks, including after a prescan. See [the GC results](../../bench/gc/README.md#parked-roots-and-barrier-failures-2026-12-17).
+
+The server build also uses the dist profile (fat LTO) with Rust PGO.
+Training runs the generated app's 19 tests and 1,200 in-process requests
+to the author index, new author form, JSON index and health check. The
+measured workload creates and reads posts over HTTP. Both use the same
+Rails app, so the gain may differ for another app. Only the instrumented
+executable links LLVM eagerly. A fresh profile directory keeps previous
+counters and Cargo's cached profile-use build out of the comparison.
+
+On the prepared Linux benchmark host (EC2 c7i.8xlarge, Rust 1.100.0,
+LLVM 18 for the JIT, llvm-profdata matching rustc), save a baseline binary
+before changing the source, then run from the repository root:
+
+```sh
+export LLVM_SYS_181_PREFIX=/usr/lib/llvm-18
+T=$(realpath -m "${CARGO_TARGET_DIR:-target}")
+bash tools/pgo.sh "$T/server" bash bench/rails/train.sh
+bash bench/rails/compare.sh "$T/score" before="$T/before" server="$T/server" yjit cruby
+```
+
+The scripts use the [Rails fixtures](../../bench/rails/README.md) and
+`tools/quiet.sh` on four reserved physical cores. Each variant has a
+private app copy and cache. Round zero primes the caches. The three
+recorded rounds rotate the starting variant. Each run restores the empty
+migrated SQLite database and starts a fresh Rails 8.1 development server.
+Six local keep-alive clients run for 20 s of warm-up and 20 s of
+measurement, with four GETs per POST. The client checks for HTTP 200 and
+302 respectively. All 32 warm-up and load logs, including round zero,
+reported zero bad responses. RSS is the server process high-water mark
+from /proc, KiB divided by 1,024.
+
+| Build (SHA-256 prefix for JDRuby) | Requests/s in order | Median | Peak RSS, MiB |
+|---|---|---:|---|
+| Previous release b4d4579d | 68.3 / 68.2 / 66.4 | 68.2 | 227 / 225 / 234 |
+| Server PGO 01e88e27 | 72.8 / 74.8 / 73.0 | 73.0 | 237 / 248 / 233 |
+| CRuby 4.0.9 + YJIT | 65.4 / 65.8 / 64.0 | 65.4 | 198 / 197 / 199 |
+| CRuby 4.0.9 | 44.4 / 44.0 / 44.4 | 44.4 | 152 / 152 / 151 |
+
+The combined median gain is 7.0%. In a separate release-only comparison
+the previous build did 69.2 / 67.8 / 68.4 and the updated release build
+(cc25a3a0) did 69.0 / 69.6 / 69.2. The difference is small enough that
+three runs cannot reliably separate it from noise.
+
+With `bench/cpx5_fixed.sh`, JIT_SYNC=1, a separate XDG cache per build,
+1,000 warm-up requests and 1,000 measured requests, user instructions per
+request in millions were 46.820 / 46.723 / 46.607 before, 46.308 / 45.965 /
+46.012 for the updated release and 42.118 / 42.526 / 42.247 for server PGO.
+The latter is a 9.6% reduction in the median. These counters include GC.

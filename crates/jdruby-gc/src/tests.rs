@@ -984,6 +984,30 @@ fn concurrent_cycle_with_mutation_stress() {
     with_thread(|| unsafe { concurrent_rounds(true, 6) });
 }
 
+/// A process-wide barrier failure must disable all markers before one can
+/// consume the unfenced work of another. Isolate the permanent fallback
+/// in a child so subsequent concurrent tests still exercise the markers.
+#[test]
+fn concurrent_barrier_failure_finishes_in_pauses() {
+    if std::env::var_os("JDGC_TEST_FAIL_FENCE").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::concurrent_barrier_failure_finishes_in_pauses", "--nocapture"])
+            .env("JDRUBY_GC_MARKERS", "2")
+            .env("JDGC_TEST_FAIL_FENCE", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        return;
+    }
+    with_thread(|| unsafe {
+        concurrent_rounds(false, 2);
+        assert!(crate::conc::FENCES.load(Ordering::Relaxed) > 0);
+        crate::conc::FORCE.store(1, Ordering::Relaxed);
+        assert!(!crate::conc::on(), "markers still active after losing the barrier");
+    });
+}
+
 fn young_active() -> bool {
     matches!(heap::lock_heap(thread::current()).cycle, collect::Cycle::Young(_))
 }
@@ -1941,8 +1965,7 @@ fn stack_scan_cost() {
 }
 const PH_STACKS_T: usize = 3;
 
-/// Suspended stack ranges: a range not re-registered is replayed from its
-/// cached hits by young collections; its young referents survive aging and
+/// Suspended stack ranges: even without re-registration, young referents survive aging and
 /// promotion, also across a full collection, and a re-registered range
 /// (resumed coroutine) with a new referent keeps that one alive.
 #[test]
@@ -1985,6 +2008,97 @@ fn suspended_range_cache_keeps_referents() {
         clobber_stack();
         collect(true);
         assert!(finalized(bid), "control: b still alive without its range");
+    });
+}
+
+/// Model a captured slot written from another context. Do not leave a
+/// second root on the running stack.
+#[inline(never)]
+unsafe fn write_captured_slot(words: &mut [u64]) -> i64 {
+    let o = new_obj(0);
+    words[17] = o as u64 + 8; // interior pointer
+    id(o)
+}
+
+#[test]
+fn parked_range_observes_writes_without_resuming() {
+    with_thread(|| unsafe {
+        collect(true);
+        let mut words = vec![0u64; 64];
+        let lo = words.as_mut_ptr() as usize;
+        stack_range_set(0xface, core::ptr::null_mut(), lo, lo + words.len() * 8);
+        // Prime the cache with no hits. The owner remains suspended.
+        collect(false);
+        let first = write_captured_slot(&mut words);
+        clobber_stack();
+        collect(false);
+        let lost_first = finalized(first);
+        // Replace an existing cached hit as well.
+        let second = write_captured_slot(&mut words);
+        clobber_stack();
+        collect(false);
+        collect(false);
+        stack_range_remove(0xface);
+        black_box(&words);
+        assert!(!lost_first, "new root was lost from parked stack");
+        assert!(!finalized(second), "replacement was lost from parked stack");
+        clobber_stack();
+        collect(true);
+        assert!(finalized(second), "control: a second root masked the test");
+    });
+}
+
+/// Use a synthetic blocked stack so the write between two pauses is
+/// deterministic. Keep the registration valid even if the test panics.
+#[test]
+fn parked_thread_observes_writes_between_young_pauses() {
+    if std::env::var("JDRUBY_GC_YOUNG_INC").as_deref() == Ok("0") {
+        return;
+    }
+    with_thread(|| unsafe {
+        collect(true);
+        let mut words = vec![0u64; 64];
+        let lo = words.as_mut_ptr() as usize;
+        let mut rec = thread::ThreadRec {
+            tlab: thread::Tlab::default(),
+            th: core::ptr::null_mut(),
+            stack_base: lo + words.len() * 8,
+            sp: lo,
+            regs: [0; thread::NREGS],
+            state: std::sync::atomic::AtomicU8::new(thread::BLOCKING),
+            remset: Vec::new(),
+            block_seq: AtomicU64::new(1),
+        };
+        struct Registered(*mut thread::ThreadRec);
+        impl Drop for Registered {
+            fn drop(&mut self) {
+                lock(&thread::THREADS).list.retain(|&r| r != self.0);
+                collect::range_cache_forget_thread(self.0 as usize);
+            }
+        }
+        let registered = Registered(&mut rec);
+        lock(&thread::THREADS).list.push(registered.0);
+        root(0, make_list(1000));
+        {
+            let mut h = heap::lock_heap(thread::current());
+            h.cfg.stress = true; // budget of 200 objects, after scanning stacks
+            collect::collect_young(&mut h);
+            h.cfg.stress = false;
+        }
+        assert!(young_active(), "expected a second marking pause");
+        let captured = write_captured_slot(&mut words);
+        clobber_stack();
+        {
+            let mut h = heap::lock_heap(thread::current());
+            collect::finish_young(&mut h);
+            collect::finish_sweep(&mut h);
+        }
+        drop(registered);
+        black_box(&words);
+        assert!(!finalized(captured), "write to a blocked stack was lost");
+        clobber_stack();
+        collect(true);
+        assert!(finalized(captured), "control: a second root masked the test");
     });
 }
 

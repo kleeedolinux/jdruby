@@ -533,6 +533,10 @@ pub fn init() {
         let k = define_class_under(errno, n, c.system_call_error);
         const_set(k, intern("Errno"), fix(code as i64));
     }
+    for &n in crate::sys::ERRNO_ZERO_NAMES {
+        let k = define_class_under(errno, n, c.system_call_error);
+        const_set(k, intern("Errno"), fix(0));
+    }
     for (alias, orig) in [("EWOULDBLOCK", "EAGAIN"), ("EDEADLOCK", "EDEADLK"), ("EOPNOTSUPP", "ENOTSUP")] {
         if let Some(k) = const_get_own(errno, intern(orig)) {
             const_set(errno, intern(alias), k);

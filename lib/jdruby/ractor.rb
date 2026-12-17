@@ -120,7 +120,21 @@ class Ractor
   # read, 2 constant write from a non-main Ractor with an unshareable value
   def self.__jd_iso_check(kind, base, name, val)
     return if (Thread.current.thread_variable_get(:__jd_ractor) || Fiber[:__jd_ractor]).nil?
+    # compat12: kind 4 = instance_variable_get/set on a shareable unfrozen object (val = it)
+    if kind == 4
+      return unless shareable?(val)
+      # this file's own bookkeeping on Ractor objects is not user access
+      loc = caller_locations(1, 3).reject { |l| l.label.to_s.include?("instance_variable_") }.first
+      return if loc.nil? || loc.path == __FILE__
+      raise Ractor::IsolationError, "can not access instance variables of shareable objects from non-main Ractors", caller(1).reject { |l| l.start_with?(__FILE__) }
+    end
     return if shareable?(val)
+    if kind == 3 || kind == 1
+      # JDRuby's own library code (this file, Monitor, socket_so.rb ...) keeps state in
+      # class ivars and constants that CRuby keeps in C
+      loc = caller_locations(1, 3).reject { |l| l.label.to_s.include?("instance_variable_") }.first
+      return if loc.nil? || loc.path.start_with?(__dir__)
+    end
     # the standard IOs (and ENV) are per-Ractor / special in CRuby
     return if kind == 1 && %i[STDIN STDOUT STDERR ENV ARGF].include?(name)
     # require/load from a Ractor runs as on the main Ractor in CRuby 4.0
@@ -132,6 +146,8 @@ class Ractor
     when 1
       owner = ([base] + base.ancestors + [Object]).find { |m| m.const_defined?(name, false) } || base
       raise Ractor::IsolationError, "can not access non-shareable objects in constant #{owner}::#{name} by non-main Ractor.", bt
+    when 3
+      raise Ractor::IsolationError, "can not get unshareable values from instance variables of classes/modules from non-main Ractors (#{name} from #{base})", bt
     else
       raise Ractor::IsolationError, "can not set constants with non-shareable objects by non-main Ractors", bt
     end
@@ -303,11 +319,16 @@ class Ractor
 
   def self.shareable_proc(self: nil, &b)
     raise ArgumentError, "tried to create Proc object without a block" unless b
-    make_shareable(b, __jd_self: false)
+    # compat12: a copy whose self is the self: argument (the original keeps its self)
+    s = binding.local_variable_get(:self)
+    raise Ractor::IsolationError, "self should be shareable: #{s.inspect}" unless shareable?(s)
+    make_shareable(b.__send__(:__jd_with_self, s), __jd_self: false)
   end
   def self.shareable_lambda(self: nil, &b)
     raise ArgumentError, "tried to create Proc object without a block" unless b
-    make_shareable(lambda(&b), __jd_self: false)
+    s = binding.local_variable_get(:self)
+    raise Ractor::IsolationError, "self should be shareable: #{s.inspect}" unless shareable?(s)
+    make_shareable(lambda(&b).__send__(:__jd_with_self, s), __jd_self: false)
   end
 
   def self.[](k) = current.__send__(:__locals)[k.to_sym]

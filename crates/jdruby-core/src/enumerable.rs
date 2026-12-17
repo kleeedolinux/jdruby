@@ -670,7 +670,11 @@ fn e_grep(th: &mut Thread, s: Value, a: &[Value], b: Value, keep: bool) -> R {
 }
 fn e_each_entry(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "each_entry", a);
-    each_val(th, s, &mut |th, v| yv(th, b, v).map(|_| ()))?;
+    // compat12: extra arguments go to #each (enum_each_entry)
+    iterate(th, s, sym::EACH, a, &mut |th, args| {
+        yv(th, b, pack_args(args))?;
+        Ok(Value::NIL)
+    })?;
     Ok(s)
 }
 

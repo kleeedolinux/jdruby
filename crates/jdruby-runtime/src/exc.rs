@@ -245,6 +245,12 @@ pub fn me_label(me: Value) -> String {
     }
 }
 fn home_label(meta: *const FuncMeta, me: Value) -> String {
+    // compat12: a define_method body is labelled by its lexical home ("block in <class:A>",
+    // as CRuby), not by the method it became
+    if is_internal(me, INT_ME) && rme(me).kind == MeKind::Bmethod {
+        let n = meta_name(meta);
+        return if n.is_empty() { "<main>".into() } else { n };
+    }
     if is_internal(me, INT_ME) {
         return me_label(me);
     }

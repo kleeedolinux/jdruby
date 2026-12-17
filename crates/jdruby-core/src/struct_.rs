@@ -234,6 +234,9 @@ fn st_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
             return Err(raise_argc(th, a.len(), 0, 0));
         }
         let mut unknown = Vec::new();
+        for i in 0..ms.len() {
+            sd(s).set(i, Value::NIL);
+        }
         for (k, v) in hash_pairs(h) {
             let ks = expect_sym(th, k)?;
             match ms.iter().position(|&m| m == ks) {
@@ -255,6 +258,10 @@ fn st_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     for (i, &v) in a.iter().enumerate() {
         sd(s).set(i, v);
         wb(s, v);
+    }
+    // compat12 (rb_struct_initialize_m): members without an argument become nil
+    for i in a.len()..ms.len() {
+        sd(s).set(i, Value::NIL);
     }
     Ok(Value::NIL)
 }

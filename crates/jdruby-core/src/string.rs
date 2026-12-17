@@ -427,7 +427,11 @@ fn s_undump(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
             }
         }
     }
-    let rest = &b[i..];
+    let mut rest = &b[i..];
+    // CRuby 3.4+ dumps "...".dup.force_encoding("...")
+    if rest.starts_with(b".dup.force_encoding(\"") {
+        rest = &rest[4..];
+    }
     if !rest.is_empty() {
         let pre: &[u8] = b".force_encoding(\"";
         if !rest.starts_with(pre) || !rest.ends_with(b"\")") || rest.len() < pre.len() + 2 {
@@ -492,6 +496,16 @@ fn s_dump(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         i += 1;
     }
     out.push('"');
+    // compat12 (rb_str_dump): the result keeps self's encoding when it is ASCII
+    // compatible; otherwise ".force_encoding(name)" is appended and it is BINARY
+    let e = str_enc(s);
+    if !enc_info(e).ascii {
+        out.push_str(&format!(".dup.force_encoding(\"{}\")", enc_info(e).name));
+        return Ok(str_from_vec(out.into_bytes(), ENC_BINARY));
+    }
+    if e != ENC_UTF8 {
+        return Ok(str_from_vec(out.into_bytes(), e));
+    }
     Ok(str_from(out))
 }
 /// Length of the valid UTF-8 character at the start of `b` (0 if invalid).
@@ -780,6 +794,15 @@ fn s_concat(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
                     _ => return Err(th.range_error(format!("{} out of char range", n))),
                 }
             } else {
+                let e = str_enc(s);
+                // compat12: other encodings encode the codepoint as Integer#chr(enc) does
+                // (EUC-JP 0x81 -> RangeError; 0xA4A2 -> two bytes)
+                if n >= 0x80 && e != ENC_ASCII && e != ENC_BINARY && enc_info(e).ascii {
+                    let c = call_str(th, Value::fixnum(n), "chr", &[enc_object(e)])?;
+                    let cb = bytes(c).clone();
+                    bytes(s).extend_from_slice(&cb);
+                    continue;
+                }
                 if !(0..256).contains(&n) {
                     return Err(th.range_error(format!("{} out of char range", n)));
                 }
@@ -1225,11 +1248,32 @@ fn s_start_with(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
     Ok(Value::FALSE)
 }
+/// Is byte `off` of UTF-8 `b` inside a multibyte character that starts before it?
+fn utf8_mid_char(b: &[u8], off: usize) -> bool {
+    if b[off] & 0xC0 != 0x80 {
+        return false;
+    }
+    let mut j = off;
+    while j > 0 && off - j < 3 {
+        j -= 1;
+        let c = b[j];
+        if c & 0xC0 != 0x80 {
+            let n = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC2 { 2 } else { 1 };
+            return n > off - j;
+        }
+    }
+    false
+}
 fn s_end_with(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     for &p in a {
         let p = expect_str(th, p)?;
         enc_check(th, s, p)?;
         if bytes(s).ends_with(bytes(p)) {
+            // compat12: the suffix must start on a character boundary (rb_enc_left_char_head)
+            let off = bytes(s).len() - bytes(p).len();
+            if str_enc(s) == ENC_UTF8 && off < bytes(s).len() && utf8_mid_char(bytes(s), off) {
+                continue;
+            }
             return Ok(Value::TRUE);
         }
     }
@@ -1997,7 +2041,14 @@ fn s_bytes(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
 }
 fn s_each_byte(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "each_byte", a);
-    s_bytes(th, s, a, b)
+    // compat12: rb_str_each_byte reads self live (changes during the loop are seen)
+    let mut i = 0;
+    while i < bytes(s).len() {
+        let x = bytes(s)[i];
+        yield1(th, b, Value::fixnum(x as i64))?;
+        i += 1;
+    }
+    Ok(s)
 }
 fn s_each_codepoint(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     if b.is_nil() {
@@ -2770,13 +2821,17 @@ fn s_insert(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     modify(th, s)?;
     let i = expect_int(th, a[0])?;
     let o = expect_str(th, a[1])?;
-    enc_check(th, s, o)?;
+    let e = enc_check(th, s, o)?;
     let n = char_count(s) as i64;
     let pos = if i < 0 { i + n + 1 } else { i };
     if pos < 0 || pos > n {
         return Err(th.index_error(format!("index {} out of string", i)));
     }
     splice_chars(th, s, pos, 0, o)?;
+    // compat12: the result takes the compatible encoding (US-ASCII + UTF-8 -> UTF-8)
+    if str_enc(s) != e {
+        set_kbits(s, e);
+    }
     Ok(s)
 }
 /// casecmp's argument (rb_check_string_type): a String, a #to_str result, or None
@@ -3146,7 +3201,7 @@ fn s_force_encoding(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(s)
 }
 /// String#to_sym / #intern: the symbol keeps a non-UTF-8 encoding; broken strings raise.
-fn str_to_sym(th: &mut Thread, s: Value) -> R {
+pub fn str_to_sym(th: &mut Thread, s: Value) -> R {
     let (b, enc) = (bytes(s), str_enc(s));
     if !b.is_ascii() && !enc_valid(b, enc) {
         let msg = format!("invalid symbol in encoding {} :{}", enc_info(enc).name, str_inspect(s));

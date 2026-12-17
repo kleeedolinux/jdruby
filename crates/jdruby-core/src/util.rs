@@ -261,6 +261,11 @@ pub fn sym_simple(b: &[u8]) -> bool {
 }
 pub fn sym_inspect(sym: Value) -> String {
     let b = sym_bytes(sym);
+    // compat12: a non-ASCII-compatible (UTF-16 ...) symbol is quoted like String#inspect
+    // of its characters (rb_sym_inspect)
+    if let Some(e) = sym_enc(sym).filter(|&e| !crate::string::enc_info(e).ascii) {
+        return format!(":{}", str_inspect(str_from_vec(b.to_vec(), e)));
+    }
     if let Some(e) = sym_enc(sym).filter(|&e| e == ENC_BINARY) {
         // a non-UTF-8 symbol: quoted, bytes escaped as in its encoding
         return format!(":{}", str_inspect_bytes(b, e));

@@ -217,6 +217,15 @@ fn pair_yield_ok(b: Value) -> bool {
 }
 fn h_each(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "each", &[]);
+    // compat12: CRuby each_pair_i yields one [k, v] to a lambda (arity 2 -> ArgumentError)
+    if is_proc(b) && rproc(b).lambda && rproc(b).native.is_some() && typed::<crate::proc_::MethodObj>(rproc(b).extra).is_some() && proc_arity(b) == 2 && hash_len(s) > 0 {
+        // a Method proc would splat the pair: report what the method call does in CRuby
+        return Err(raise_argc(th, 1, 2, 2));
+    }
+    if is_proc(b) && rproc(b).lambda && rproc(b).native.is_none() && proc_arity(b) == 2 {
+        hash_each(th, s, |th, k, v| yield1(th, b, ary_new(vec![k, v])).map(|_| ()))?;
+        return Ok(s);
+    }
     hash_each(th, s, |th, k, v| yield_pair(th, b, k, v).map(|_| ()))?;
     Ok(s)
 }
@@ -256,7 +265,9 @@ fn h_eq(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
         return Ok(Value::FALSE);
     }
-    if hash_len(s) != hash_len(o) {
+    // compat12 (hash_equal): a compare_by_identity Hash never equals a normal one
+    // (two empty ones are equal: hash_equal checks the size first)
+    if hash_len(s) != hash_len(o) || hash_len(s) > 0 && rhash(s).h.cmp_id != rhash(o).h.cmp_id {
         return Ok(Value::FALSE);
     }
     crate::array::exec_recursive(s, o, 1, Value::TRUE, || {
@@ -274,7 +285,7 @@ fn h_eql(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if s == o {
         return Ok(Value::TRUE);
     }
-    if !is_hash(o) || hash_len(s) != hash_len(o) {
+    if !is_hash(o) || hash_len(s) != hash_len(o) || hash_len(s) > 0 && rhash(s).h.cmp_id != rhash(o).h.cmp_id {
         return Ok(Value::FALSE);
     }
     crate::array::exec_recursive(s, o, 2, Value::TRUE, || {
@@ -338,6 +349,11 @@ fn dup_hash_extra(s: Value, extra: usize) -> Value {
 fn h_merge(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let extra: usize = a.iter().map(|&o| if is_hash(o) { hash_len(o) } else { 0 }).sum();
     let h = dup_hash_extra(s, extra);
+    // compat12: rb_hash_dup keeps the receiver's class (subclass#merge -> subclass)
+    let c = obj_class(s);
+    if c != vm().c.hash {
+        hdr(h).class = c;
+    }
     h_merge_into(th, h, a, b)?;
     Ok(h)
 }

@@ -1020,3 +1020,39 @@ table it is and why was not established. Footprint targets; evacuation
 with concurrent marking; `JDRUBY_GC_MEMLIMIT` has no unit test.
 `JDRUBY_GC_UNAGE_NOW` (whole header pass right after the pause) is an
 experiment switch left in.
+
+## Parked roots and barrier failures (2026-12-17)
+
+A suspended fiber's stack and a blocked thread's saved roots can change
+through another context. A registration or blocking sequence number alone
+cannot authorize skipping a scan. Young collections now compare actual
+words before reusing lookup results and revisit the thread roots at each
+termination attempt. The two `parked_` regressions exercise writes without
+resumption, both between collections and between slices. They also pass
+with `JDRUBY_GC_RANGE_PRESCAN=0`.
+
+If a marker cannot establish a process-wide barrier, markers stop taking
+work and paused slices finish the queue. A subprocess test forces the
+failure with two markers. `memlimit_parsing_and_nursery_budget` covers
+overflow, units and the 90% pressure threshold. The limit remains soft.
+
+On the [Rails comparison](../../docs/adr/0008-request-cpu-outside-the-collector.md#rails-server-build-2026-12-17)
+workload, a separate three-round run with `JDRUBY_GC_STATS=1` measured
+all pauses over the server lifetime, including boot and warm-up.
+
+| Build | p50 per run, ms | p99 per run, ms | Longest pause, ms |
+|---|---|---|---:|
+| Previous release | 0.092 / 0.080 / 0.087 | 0.725 / 0.706 / 0.701 | 8.205 |
+| Server PGO | 0.068 / 0.065 / 0.066 | 0.738 / 0.699 / 0.696 | 9.844 |
+
+The median pause fell, p99 was similar, and the largest pause grew. The
+new build accumulated more total pause time (1.09–1.19 s vs 0.90–0.99 s).
+The fixed-duration workload creates more posts at higher throughput.
+These runs compare whole builds and cannot isolate the collector's cost.
+With concurrent marking and verification enabled together, 770 warm-up
+and 3,405 measured requests completed with no bad status or verifier report.
+Verification re-marks the heap and is excluded from latency measurements.
+
+On `LIVE_MB=500 ITERS=4000` with `bench/gc/latency.rb`, one run per build
+gave p99 0.346 ms before and 0.333 ms with server PGO. Both matched CRuby
+on the heap walk (15937484) and checksum (12211488).

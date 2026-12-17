@@ -367,6 +367,7 @@ pub fn init(cfg: Config) {
         if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 2 { 1 } else { 0 }
     });
     drop(h);
+    #[cfg(unix)]
     collect::register_fork_handlers();
     collect::watch_init();
     collect::start_sweepers(n.min(8));
@@ -606,9 +607,8 @@ pub unsafe fn stack_range_set(key: usize, owner: *mut Header, lo: usize, hi: usi
 pub fn stack_range_remove(key: usize) {
     lock(&STACK_RANGES).remove(&key);
 }
-/// Registration number of `stack_range_set` calls: a range whose number did
-/// not change since a scan was not resumed in between (collect.rs
-/// `scan_ranges`, suspended-stack hit cache).
+/// Registration number for prescan scheduling. An unchanged number does
+/// not imply unchanged words: another context may write captured slots.
 static RANGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Highest scanned address of the calling thread's active stack.
 pub fn stack_base() -> usize {

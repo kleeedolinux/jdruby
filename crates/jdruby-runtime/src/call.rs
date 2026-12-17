@@ -524,11 +524,7 @@ pub fn invoke(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Valu
             // promoted (tramp + enter: ~57 instructions per call): install
             // the promoted code here as direct_fn does (JDRUBY_INVOKE_INSTALL=0: off)
             let f = if invoke_install() { direct_fn(me) } else { m.func };
-            let r = in_compiled(th, |th| unsafe { f(th.head_ptr(), recv, args.len(), args.as_ptr(), blk, me) });
-            if r.is_undef() {
-                crate::exc::fix_dead_break(th);
-            }
-            chk(r)
+            invoke_compiled(th, recv, me, args, blk, f)
         }
         MeKind::Builtin => {
             if m.arity != -1 && !arity_ok(m.arity, args.len()) {
@@ -601,6 +597,17 @@ pub fn invoke(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Valu
     }
 }
 
+/// Rust callers must restore rooting and normalise non-local breaks even
+/// when calling a cached compiled entry.
+#[inline(always)]
+fn invoke_compiled(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Value, f: JdFn) -> R {
+    let r = in_compiled(th, |th| unsafe { f(th.head_ptr(), recv, args.len(), args.as_ptr(), blk, me) });
+    if r.is_undef() {
+        crate::exc::fix_dead_break(th);
+    }
+    chk(r)
+}
+
 /// Caller `self` for protected checks.
 fn caller_self(th: &Thread) -> Value {
     let f = th.head.frame;
@@ -633,10 +640,13 @@ fn ntab_on() -> bool {
 fn ntab_slot(cls: Value, name: Value, flags: u64) -> *mut CallCache {
     let fl = flags & (CALL_FCALL | CALL_ASSIGN);
     let gen = crate::class::gc_gen();
-    let h = ((cls.0 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ name.0.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ fl) >> 53;
+    // Only the upper bits select the slot. Mix in visibility there too so
+    // send and public_send of the same name do not evict each other.
+    let h = ((cls.0 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ name.0.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (fl << 53)) >> 53;
     NTAB.with(|t| {
         let s = unsafe { &mut (*t.get())[h as usize & (NTAB_N - 1)] };
-        if s.name != name.0 || s.flags != fl || s.gen != gen || s.cc.words[0] != cls.0 {
+        // dispatch checks the class and serial in cc on every probe.
+        if s.name != name.0 || s.flags != fl || s.gen != gen {
             *s = NSlot { name: name.0, flags: fl, gen, cc: CallCache { words: [0; 4] } };
         }
         &mut s.cc as *mut CallCache
@@ -647,17 +657,27 @@ fn dispatch_direct_on() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| std::env::var("JDRUBY_DISPATCH_DIRECT").as_deref() != Ok("0"))
 }
-/// A filled cache's method entry, called: a builtin through the cache's code
-/// pointer (leaf or fast trampoline, as compiled call sites do: they do their
-/// own arity / stack-proc / trace checks and fall back to `invoke`), anything
-/// else through `invoke`.
+/// The cache serial covers code promotion and tracing changes as well as
+/// method redefinition. Builtin trampolines check arity, stack procs and
+/// tracing themselves. Compiled methods can also use the cached pointer if
+/// there are no keywords or stack procs for invoke to handle.
 #[inline(always)]
 fn hit_call(th: &mut Thread, recv: Value, w: [u64; 4], args: &[Value], blk: Value, kw: bool) -> R {
     let me = Value(w[2]);
-    if !kw && w[3] != 0 && rme(me).kind == MeKind::Builtin && dispatch_direct_on() && stack_ok(th) {
-        th.kw = false;
+    if !kw && w[3] != 0 && dispatch_direct_on() && stack_ok(th) {
         let f: JdFn = unsafe { std::mem::transmute::<usize, JdFn>(w[3] as usize) };
-        return chk(unsafe { f(th.head_ptr(), recv, args.len(), args.as_ptr(), blk, me) });
+        match rme(me).kind {
+            MeKind::Builtin => {
+                th.kw = false;
+                return chk(unsafe { f(th.head_ptr(), recv, args.len(), args.as_ptr(), blk, me) });
+            }
+            MeKind::Compiled if !is_stack_proc(blk) && !is_stack_proc(recv) => {
+                th.kw = false;
+                crate::cpx::bump(crate::cpx::C::invoke_compiled);
+                return invoke_compiled(th, recv, me, args, blk, f);
+            }
+            _ => {}
+        }
     }
     invoke(th, recv, me, args, blk, kw)
 }
@@ -668,26 +688,29 @@ pub fn dispatch(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: 
     // lexical refinements of the calling scope: such sites never fill the cache, so
     // compiled direct calls and cached lookups only ever see unrefined results
     let refs = if refinements_on() { site_refs(th) } else { Value::NIL };
-    // cpx4: calls without a site cache (runtime funcalls, operator slow paths,
-    // builtins calling Ruby) use a per-thread table of call caches keyed by
-    // (class, name, visibility-relevant flags)
-    // A missed site cache (polymorphic site) refills from the table too.
-    let tab = if refs.is_nil() && flags & CALL_ASSIGN == 0 && ntab_on() { ntab_slot(cls, name, flags) } else { std::ptr::null_mut() };
-    let cache = if cache.is_null() { tab } else { cache };
+    // Keyword and splat sends reach this path even on a monomorphic hit.
+    // Probe their site before touching the thread-local table.
     if !cache.is_null() && refs.is_nil() {
-        let cc = unsafe { &mut *cache };
+        let cc = unsafe { &*cache };
         if cc.words[0] == cls.0 && cc.words[1] == serial {
             crate::cpx::bump(crate::cpx::C::dispatch_hit);
             return hit_call(th, recv, cc.words, args, blk, kw);
         }
-        if !tab.is_null() && tab != cache {
-            let t = unsafe { &*tab };
-            if t.words[0] == cls.0 && t.words[1] == serial {
-                cc.words = t.words;
-                return hit_call(th, recv, t.words, args, blk, kw);
+    }
+    // Calls without a site or missing their site can use the per-thread
+    // table keyed by class, name and visibility-relevant flags.
+    let tab = if refs.is_nil() && flags & CALL_ASSIGN == 0 && ntab_on() { ntab_slot(cls, name, flags) } else { std::ptr::null_mut() };
+    if !tab.is_null() {
+        let t = unsafe { &*tab };
+        if t.words[0] == cls.0 && t.words[1] == serial {
+            if !cache.is_null() {
+                unsafe { (*cache).words = t.words };
             }
+            crate::cpx::bump(crate::cpx::C::dispatch_hit);
+            return hit_call(th, recv, t.words, args, blk, kw);
         }
     }
+    let cache = if cache.is_null() { tab } else { cache };
     if crate::cpx::stats_on() {
         use crate::cpx::{bump, C};
         bump(if !refs.is_nil() { C::dispatch_refined } else if cache.is_null() { C::dispatch_nocache } else { C::dispatch_miss });
@@ -921,7 +944,8 @@ pub fn to_block(th: &mut Thread, b: Value) -> R {
     };
     let p = match if refined_to_proc { Some(call(th, b, sym::TO_PROC, &[])?) } else { call_opt(th, b, sym::TO_PROC, &[])? } {
         Some(p) => p,
-        None => return Err(th.type_error(format!("wrong argument type {} (expected Proc)", class_name(obj_class(b))))),
+        // CRuby 4 (rb_convert_type in vm_to_proc): conversion wording
+        None => return Err(raise_conv(th, b, "Proc")),
     };
     if !is_proc(p) {
         let c = class_name(obj_class(b));
@@ -2405,11 +2429,19 @@ pub fn super_site(th: &mut Thread, fr: *mut Frame, args: &[Value], blk: Value, c
     Some(chk(r))
 }
 
+/// compat12: bare `super` in a define_method body (vm_super_outside / zsuper in bmethod).
+pub fn zsuper_bmethod_check(th: &mut Thread, me: Value, flags: u64) -> R<()> {
+    if flags & CALL_ZSUPER != 0 && is_internal(me, INT_ME) && rme(me).kind == MeKind::Bmethod {
+        return Err(th.runtime_error("implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly."));
+    }
+    Ok(())
+}
 pub fn super_call(th: &mut Thread, fr: *mut Frame, args: &[Value], blk: Value, flags: u64) -> R {
     let me = frame_me(fr);
     if !is_internal(me, INT_ME) {
         return Err(th.runtime_error("super called outside of method"));
     }
+    zsuper_bmethod_check(th, me, flags)?;
     let self_ = unsafe { (*fr).self_ };
     let name = rme(me).orig_name;
     // `super(&nil)` passes no block; only an absent block argument inherits

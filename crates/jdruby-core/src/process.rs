@@ -525,8 +525,7 @@ fn k_system(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 }
 fn k_backtick(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let cmd = expect_str(th, a[0])?;
-    let cmd = str_lossy(cmd);
-    let mut sp = parse_spawn(th, &[str_from(&cmd)])?;
+    let mut sp = parse_spawn(th, &[cmd])?;
     let mut fds = [0i32; 2];
     unsafe { sys::pipe2(fds.as_mut_ptr(), sys::O_CLOEXEC) };
     sp.redirs.push((1, Src::Fd(fds[1])));
@@ -550,7 +549,38 @@ fn k_backtick(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     }
     unsafe { sys::close(fds[0]) };
     waitpid(th, pid, 0)?;
-    Ok(str_from_vec(out, ENC_UTF8))
+    // compat12: the output is in Encoding.default_external (rb_f_backquote)
+    let de = call(th, vm().c.encoding, intern("default_external"), &[])?;
+    let e = crate::string::enc_from_value(th, de).unwrap_or(ENC_UTF8);
+    Ok(str_from_vec(out, e))
+}
+/// compat12: Kernel#syscall(num, *args) (rb_f_syscall): Integer or String (buffer
+/// pointer) arguments, at most 6; -1 raises the Errno.
+fn k_syscall(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    if a.is_empty() {
+        return Err(raise_argc(th, 0, 1, -1));
+    }
+    if a.len() > 7 {
+        return Err(th.arg_error("too many arguments for syscall"));
+    }
+    let num = expect_int(th, a[0])? as libc::c_long;
+    let mut v = [0 as libc::c_long; 6];
+    for (i, &x) in a[1..].iter().enumerate() {
+        v[i] = if is_string(x) {
+            if is_frozen(x) {
+                return Err(raise_frozen(th, x));
+            }
+            rstr(x).s.as_mut_ptr() as libc::c_long
+        } else {
+            expect_int(th, x)? as libc::c_long
+        };
+    }
+    let r = unsafe { libc::syscall(num, v[0], v[1], v[2], v[3], v[4], v[5]) };
+    if r == -1 {
+        let e = std::io::Error::last_os_error();
+        return Err(crate::exception::raise_errno(th, &e, ""));
+    }
+    Ok(Value::fixnum(r as i64))
 }
 fn k_exec(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
@@ -1046,7 +1076,7 @@ pub fn init() {
         def_mf(p, n, ar, f);
     }
     let k = c.kernel;
-    for (n, ar, f) in [("system", -1, k_system as RFn), ("`", 1, k_backtick), ("spawn", -1, k_spawn), ("exec", -1, k_exec), ("fork", 0, k_fork)] {
+    for (n, ar, f) in [("system", -1, k_system as RFn), ("`", 1, k_backtick), ("spawn", -1, k_spawn), ("exec", -1, k_exec), ("fork", 0, k_fork), ("syscall", -1, k_syscall)] {
         def_mf(k, n, ar, f);
     }
     // Process.detach result: waits lazily (no background threads yet)

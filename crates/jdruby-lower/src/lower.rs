@@ -1110,7 +1110,8 @@ impl<'pr> Lower<'pr> {
             }
             N::XStringNode { .. } => {
                 let s = n.as_x_string_node().unwrap();
-                let v = self.strv(s.unescaped(), false);
+                // compat12: the command literal is a frozen String (CRuby 3.4+ putobject)
+                let v = self.strv(s.unescaped(), true);
                 self.fsend(b"`", vec![v])
             }
             N::InterpolatedStringNode { .. } => {

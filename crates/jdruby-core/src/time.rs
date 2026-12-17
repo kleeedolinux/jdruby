@@ -564,7 +564,9 @@ fn sec_ns(th: &mut Thread, v: Value) -> R<(i64, i64)> {
     // like CRuby's num_exact ("can't convert Object into an exact number")
     // (CRuby num_exact: anything that responds to #to_r is accepted, e.g.
     // ActiveSupport::Duration through respond_to_missing?)
-    let to_r = v.truthy() && (is_a(v, vm().c.numeric) || call_str(th, v, "respond_to?", &[intern("to_r")])?.truthy());
+    // compat12: a Numeric without #to_r (ActiveSupport::Duration::Scalar) goes through
+    // rb_check_to_int (Numeric#to_int) like CRuby, not through a missing #to_r
+    let to_r = v.truthy() && (is_a(v, vm().c.rational) || is_float(v) || call_str(th, v, "respond_to?", &[intern("to_r")])?.truthy());
     // num_exact: an object without #to_r but with #to_int (rb_check_to_int)
     if !to_r && v.is_heap() && respond_to(v, intern("to_int"), true) {
         let i = call(th, v, intern("to_int"), &[])?;

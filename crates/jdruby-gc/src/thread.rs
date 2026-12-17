@@ -59,9 +59,8 @@ pub struct ThreadRec {
     pub regs: [u64; NREGS],
     pub state: AtomicU8,
     pub remset: Vec<*mut Header>,
-    /// Bumped by every `enter_blocking`: a thread still BLOCKING with the
-    /// number seen at an earlier scan did not run Ruby code in between, so
-    /// its stack above `sp` is unchanged (collect.rs `young_scan_skip`).
+    /// Bumped by every `enter_blocking` to identify a parked context.
+    /// Captured slots can still be written by other contexts.
     pub block_seq: AtomicU64,
 }
 

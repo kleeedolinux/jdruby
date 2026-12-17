@@ -185,7 +185,7 @@ pub(crate) fn on() -> bool {
         2 => false,
         _ => *ON.get_or_init(|| env_on("JDRUBY_GC_CONCURRENT")),
     };
-    want && !CHILD.load(Ordering::Relaxed)
+    want && !CHILD.load(Ordering::Relaxed) && !FENCE_FAILED.load(Ordering::Acquire)
 }
 /// Tests: 1 = on, 2 = off, 0 = from the environment.
 pub(crate) static FORCE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
@@ -227,8 +227,8 @@ pub(crate) fn ensure_started() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // (membarrier registration can take ~10 ms: done by the marker
-        // thread itself, not in the pause that starts it; `fence` falls
-        // back to the mprotect shootdown until it is done)
+        // thread itself, not in the pause that starts it)
+        #[cfg(unix)]
         register_fork_handlers();
         let n = markers();
         for i in 0..n {
@@ -301,13 +301,21 @@ pub(crate) fn finish(concurrent: bool) {
 }
 
 fn marker_loop() {
+    #[cfg(target_os = "linux")]
     static FENCE_INIT: std::sync::Once = std::sync::Once::new();
+    #[cfg(target_os = "linux")]
     FENCE_INIT.call_once(fence_init);
     let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ (std::thread::current().id().as_u64_hash());
     loop {
         let (stack, ranges) = {
             let mut g = lock(&Q);
             loop {
+                // Checked under the queue lock before claiming work:
+                // unfenced entries returned by any marker must be
+                // drained by the next stop-the-world pause.
+                if FENCE_FAILED.load(Ordering::Acquire) {
+                    return;
+                }
                 if g.active && !g.pause && !FORKING.load(Ordering::SeqCst) && g.has_work() {
                     break;
                 }
@@ -421,23 +429,31 @@ pub(crate) fn stress_point(s: &mut u64) {
 
 // ---- process-wide memory barrier ----------------------------------------
 
+static MB_OK: AtomicBool = AtomicBool::new(false);
+static FENCE_FAILED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 extern "C" {
     fn syscall(n: i64, ...) -> i64;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SYS_MEMBARRIER: i64 = 324;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const SYS_MEMBARRIER: i64 = 283;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 const SYS_MEMBARRIER: i64 = -1;
+#[cfg(target_os = "linux")]
 const MB_PRIVATE_EXPEDITED: i64 = 1 << 3;
+#[cfg(target_os = "linux")]
 const MB_REGISTER_PRIVATE_EXPEDITED: i64 = 1 << 4;
-static MB_OK: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
 static PAGE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
 static PAGE_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(target_os = "linux")]
 fn fence_init() {
     unsafe {
         if SYS_MEMBARRIER > 0 && std::env::var("JDRUBY_GC_MEMBARRIER").as_deref() != Ok("0") && syscall(SYS_MEMBARRIER, MB_REGISTER_PRIVATE_EXPEDITED, 0i64, 0i64) == 0 {
@@ -452,33 +468,69 @@ fn fence_init() {
     }
 }
 
-/// Every mutator thread executes a full memory barrier before this returns
-/// (their earlier stores are visible to the caller).
-pub(crate) fn fence() {
+/// Success guarantees every mutator's earlier stores are visible to the
+/// caller. Sleeping for a fixed duration cannot establish this ordering.
+/// If the OS cannot provide a barrier, permanently fall back to slices.
+pub(crate) fn fence() -> bool {
+    if FENCE_FAILED.load(Ordering::Acquire) {
+        return false;
+    }
     FENCES.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    let fail = std::env::var_os("JDGC_TEST_FAIL_FENCE").is_some();
+    #[cfg(not(test))]
+    let fail = false;
+    if !fail && process_barrier() {
+        return true;
+    }
+    FENCE_FAILED.store(true, Ordering::Release);
+    false
+}
+
+#[cfg(windows)]
+fn process_barrier() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FlushProcessWriteBuffers();
+    }
+    unsafe { FlushProcessWriteBuffers() };
+    true
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_barrier() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn process_barrier() -> bool {
     unsafe {
         if MB_OK.load(Ordering::Acquire) && syscall(SYS_MEMBARRIER, MB_PRIVATE_EXPEDITED, 0i64, 0i64) == 0 {
-            return;
+            return true;
         }
+        let _g = lock(&PAGE_LOCK);
         let p = PAGE.load(Ordering::Acquire) as *mut u8;
         if p.is_null() {
-            // no way to force it: wait out any store buffer
-            std::thread::sleep(std::time::Duration::from_micros(100));
-            return;
+            return false;
         }
         // FlushProcessWriteBuffers: downgrading a dirty, resident page makes
         // the kernel shoot down its TLB entry on every CPU running a thread
         // of this process (an IPI, which serialises those CPUs).
-        let _g = lock(&PAGE_LOCK);
         core::ptr::write_volatile(p, 1);
-        mprotect(p, 4096, 1);
-        mprotect(p, 4096, 3);
+        if mprotect(p, 4096, 1) != 0 || mprotect(p, 4096, 3) != 0 {
+            // Another marker could already be waiting on PAGE_LOCK.
+            // Never write to the page again if it may be read-only.
+            PAGE.store(0, Ordering::Release);
+            return false;
+        }
     }
     core::sync::atomic::fence(Ordering::SeqCst);
+    true
 }
 
 // ---- fork ------------------------------------------------------------------
 
+#[cfg(unix)]
 extern "C" fn fork_prepare() {
     FORKING.store(true, Ordering::SeqCst);
     let mut g = lock(&Q);
@@ -488,10 +540,12 @@ extern "C" fn fork_prepare() {
     }
     STOP.store(false, Ordering::SeqCst);
 }
+#[cfg(unix)]
 extern "C" fn fork_parent() {
     FORKING.store(false, Ordering::SeqCst);
     WORK_CV.notify_all();
 }
+#[cfg(unix)]
 extern "C" fn fork_child() {
     // no marker threads here: the queued work stays and the cycle finishes
     // in slices (`on()` is false, `take` still returns the queue)
@@ -503,6 +557,7 @@ extern "C" fn fork_child() {
     }
     IDLE.store(true, Ordering::SeqCst);
 }
+#[cfg(unix)]
 fn register_fork_handlers() {
     extern "C" {
         fn pthread_atfork(p: Option<extern "C" fn()>, a: Option<extern "C" fn()>, c: Option<extern "C" fn()>) -> i32;

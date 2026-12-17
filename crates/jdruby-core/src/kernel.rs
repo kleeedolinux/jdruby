@@ -1891,10 +1891,23 @@ fn check_ivar_name(th: &mut Thread, recv: Value, v: Value) -> R {
 }
 fn k_ivar_get(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = check_ivar_name(th, s, a[0])?;
-    Ok(ivar_get(s, n))
+    ivar_iso(th, s, n)?;
+    let v = ivar_get(s, n);
+    if is_class_or_module(s) && jdruby_runtime::vm::ractor_seen() {
+        jdruby_runtime::vm::ractor_iso_check(th, 3, s, n, v)?;
+    }
+    Ok(v)
+}
+/// compat12: ivars of a shareable unfrozen object (a Ractor) from a non-main Ractor
+fn ivar_iso(th: &mut Thread, s: Value, n: Value) -> R<()> {
+    if jdruby_runtime::vm::ractor_seen() && s.is_heap() && !is_frozen(s) && !is_class_or_module(s) {
+        jdruby_runtime::vm::ractor_iso_check(th, 4, s, n, s)?;
+    }
+    Ok(())
 }
 fn k_ivar_set(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = check_ivar_name(th, s, a[0])?;
+    ivar_iso(th, s, n)?;
     if !is_frozen(s) {
         crate::string::unchill(th, s)?;
     }
@@ -2310,7 +2323,16 @@ fn k_printf(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     Ok(Value::NIL)
 }
 fn k_binding(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
-    let b = crate::proc_::make_binding(th, caller_frame(th))?;
+    // compat12: obj.send(:binding) is the binding of send's caller (CRuby: send has no frame)
+    let mut fr = caller_frame(th);
+    for _ in 0..4 {
+        let me = if fr.is_null() { Value::NIL } else { frame_me(fr) };
+        if !(is_internal(me, INT_ME) && rme(me).kind == MeKind::Builtin && matches!(sym_str(rme(me).name), "send" | "__send__" | "public_send")) {
+            break;
+        }
+        fr = unsafe { (*fr).prev };
+    }
+    let b = crate::proc_::make_binding(th, fr)?;
     if let Some(l) = backtrace(th, 1).into_iter().next() {
         let (path, lno, _) = loc_parts(&l);
         let sl = ary_new(vec![str_from(path), fix(lno)]);

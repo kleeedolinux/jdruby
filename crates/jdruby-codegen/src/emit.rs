@@ -1071,6 +1071,12 @@ fn bind_inline_emit() -> bool {
     *V.get_or_init(|| std::env::var("JDRUBY_BIND_INLINE").map_or(true, |v| v != "0"))
 }
 
+/// Use the site's polymorphic inline cache for user-defined [] and []=.
+fn index_cache_emit() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_INDEX_CACHE").as_deref() != Ok("0"))
+}
+
 /// Register states inside a specialised version.
 const ST_UNK: u8 = 0;
 /// Tagged fixnum in `%r`.
@@ -2351,7 +2357,25 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.line(&format!("br label %{lc}"));
         self.start(&lc);
     }
-    fn array_index(&mut self, a: &str, i: &str, v: Option<&str>) -> String {
+    /// Plain operator fallback, with the same flags as entry.rs::op_call.
+    /// Use the already boxed operands (get() can allocate for a Float).
+    fn operator_call(&mut self, name: SymId, recv: &str, arg: &str, extra: Option<&str>) -> String {
+        let argc = if extra.is_some() { 2 } else { 1 };
+        self.max_args = self.max_args.max(argc);
+        self.line(&format!("store i64 {arg}, ptr %argbuf"));
+        if let Some(value) = extra {
+            let p = self.tmp();
+            self.line(&format!("{p} = getelementptr inbounds i64, ptr %argbuf, i64 1"));
+            self.line(&format!("store i64 {value}, ptr {p}"));
+        }
+        let cc = self.new_cc();
+        let args = ["%th".into(), recv.into(), self.sym(name), argc.to_string(), "%argbuf".into(), NIL.to_string(), "0".into(), cc.clone()];
+        self.dc_attr = false;
+        self.dc_self = false;
+        self.dc_pred = None;
+        self.direct_call(name, recv, &cc, argc, "%argbuf", &NIL.to_string(), &args)
+    }
+    fn array_index(&mut self, a: &str, i: &str, v: Option<&str>, name: SymId) -> String {
         let lslow = self.label();
         let lj = self.label();
         let rok = self.redef_ok(abi::REDEF_ARRAY_INDEX);
@@ -2443,6 +2467,35 @@ impl<'m, 'a> FnCx<'m, 'a> {
             }
         }
         self.start(&lslow);
+        // Keep the runtime's specialised Hash and Array operations, including
+        // copy-on-write, sparse storage and growth. For other heap receivers
+        // (e.g. subclasses overriding []), dispatch inline on cache hits.
+        if !self.compact() && index_cache_emit() {
+            let runtime = self.label();
+            let heap = self.label();
+            let send = self.label();
+            let h = self.heap_test(a);
+            self.line(&format!("br i1 {h}, label %{heap}, label %{runtime}, !prof !2"));
+            self.start(&heap);
+            let cls = self.load_field(a, 8);
+            let hash = self.load_field_g("%core", abi::CC_HASH);
+            let array = self.load_field_g("%core", abi::CC_ARRAY);
+            let is_hash = self.tmp();
+            let is_array = self.tmp();
+            let core = self.tmp();
+            self.line(&format!("{is_hash} = icmp eq i64 {cls}, {hash}"));
+            self.line(&format!("{is_array} = icmp eq i64 {cls}, {array}"));
+            self.line(&format!("{core} = or i1 {is_hash}, {is_array}"));
+            self.line(&format!("br i1 {core}, label %{runtime}, label %{send}"));
+            self.start(&send);
+            let result = self.operator_call(name, a, i, v);
+            self.check(&result);
+            let done = format!("L{}", self.t);
+            self.line(&format!("br label %{lj}"));
+            // Like jd_rt_op_aset, return the RHS after a successful store.
+            fast.push((v.map_or(result, str::to_owned), done));
+            self.start(&runtime);
+        }
         let sv = match v {
             None => self.call("jd_rt_op_aref", &["%th".into(), a.to_string(), i.to_string()]),
             Some(val) => self.call("jd_rt_op_aset", &["%th".into(), a.to_string(), i.to_string(), val.to_string()]),
@@ -2460,7 +2513,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
     /// `a << v`: inline append for a plain Array with spare capacity (store at
     /// ptr + 8 * len, len += 1, write barrier on the array); otherwise a send
     /// through the site's CallCache (String#<< and friends). Unchecked.
-    fn array_push(&mut self, a: &str, v: &str, name: SymId, arg: Reg) -> String {
+    fn array_push(&mut self, a: &str, v: &str, name: SymId) -> String {
         let lslow = self.label();
         let lj = self.label();
         let rok = self.redef_ok(abi::REDEF_ARRAY_INDEX);
@@ -2509,12 +2562,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.start(&ld);
         self.line(&format!("br label %{lj}"));
         self.start(&lslow);
-        let cc = self.new_cc();
-        let n = self.sym(name);
-        let av = self.argv(&[arg]);
-        let send_args = ["%th".to_string(), a.to_string(), n, "1".into(), av.clone(), NIL.to_string(), "0".into(), cc.clone()];
-        self.dc_attr = false;
-        let sv = self.direct_call(name, a, &cc, 1, &av, &NIL.to_string(), &send_args);
+        let sv = self.operator_call(name, a, v, None);
         let lx = self.label();
         self.line(&format!("br label %{lx}"));
         self.start(&lx);
@@ -3308,7 +3356,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 if opfn == Some("jd_rt_op_lshift") && !self.compact() {
                     let a = self.get(*recv);
                     let v = self.get(args[0]);
-                    let res = self.array_push(&a, &v, *name, args[0]);
+                    let res = self.array_push(&a, &v, *name);
                     self.check(&res);
                     self.set(*dst, &res);
                     return;
@@ -3317,7 +3365,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     let a = self.get(*recv);
                     let i = self.get(args[0]);
                     let v = if args.len() == 2 { Some(self.get(args[1])) } else { None };
-                    let res = self.array_index(&a, &i, v.as_deref());
+                    let res = self.array_index(&a, &i, v.as_deref(), *name);
                     self.set(*dst, &res);
                     return;
                 }
@@ -4916,13 +4964,15 @@ impl<'m, 'a> FnCx<'m, 'a> {
         } else {
             let n = pr.slot_count().max(1);
             let _ = writeln!(o, "  %locals = alloca [{n} x i64]");
-            // cpx2: only required/optional positionals (and `&blk`), called
+            // Required/optional positionals, optional keywords and `&blk`, called
             // without keywords and with an argument count in range: the fast
             // path of args.rs bind_args, inline (no call, the frame stays
             // unlinked): ~10k of the ~11k binder calls of a Rails request.
             // A lenient block that may auto-splat its one argument, any
             // keyword flag and any other count take the call.
-            if !pr.rest && pr.post == 0 && pr.kw.is_empty() && !pr.kwrest && !pr.no_kwargs && !pr.forward_all && bind_inline_emit() {
+            if !pr.rest && pr.post == 0 && !pr.kw.iter().any(|&(_, required)| required)
+                && !pr.kwrest && !pr.no_kwargs && !pr.forward_all && bind_inline_emit()
+            {
                 let (req, opt) = (pr.req, pr.opt);
                 let _ = writeln!(pc, "  %bkw = getelementptr inbounds i8, ptr %th, i64 {THREAD_KW_OFFSET}");
                 pc.push_str("  %bkv = load i8, ptr %bkw\n  %bk0 = icmp eq i8 %bkv, 0\n");
@@ -4945,8 +4995,14 @@ impl<'m, 'a> FnCx<'m, 'a> {
                         let _ = writeln!(pc, "bhj{i}:\n  %bo{i} = phi i64 [ %bv{i}, %bhy{i} ], [ {UNDEF}, %bhn{i} ]\n  store i64 %bo{i}, ptr %bl{i}");
                     }
                 }
+                // The call supplied no keywords. Leave their default
+                // expressions to the Ruby prologue, exactly as bind_args does.
+                let after_kw = req + opt + pr.kw.len() as u32;
+                for i in req + opt..after_kw {
+                    let _ = writeln!(pc, "  %bl{i} = getelementptr inbounds i64, ptr %locals, i64 {i}\n  store i64 {UNDEF}, ptr %bl{i}");
+                }
                 if pr.block {
-                    let _ = writeln!(pc, "  %blb = getelementptr inbounds i64, ptr %locals, i64 {}\n  store i64 %blk, ptr %blb", req + opt);
+                    let _ = writeln!(pc, "  %blb = getelementptr inbounds i64, ptr %locals, i64 {after_kw}\n  store i64 %blk, ptr %blb");
                 }
                 pc.push_str("  br label %bound\nbslow:\n");
             }

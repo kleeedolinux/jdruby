@@ -196,7 +196,9 @@ fn p_curry(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
     if rproc(s).lambda && !a.is_empty() && ar < 0 {
         // rb_proc_min_max_arity: min = required, max = required + optional (no rest)
-        let ps = call_str(th, s, "parameters", &[])?;
+        // a Method proc: the method's own parameters (compat12)
+        let src = if rproc(s).native.is_some() && typed::<MethodObj>(rproc(s).extra).is_some() { rproc(s).extra } else { s };
+        let ps = call_str(th, src, "parameters", &[])?;
         let (mut req, mut opt, mut rest) = (0usize, 0usize, false);
         for &p in ary_ref(ps).iter() {
             match sym_str(ary_ref(p)[0]) {
@@ -303,8 +305,13 @@ fn m_to_proc(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 fn m_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let m = mo(s);
     let owner = rme(m.me).owner;
-    let sep = if cdata(owner).singleton { "." } else { "#" };
-    let oname = if cdata(owner).singleton { inspect_str(th, cdata(owner).attached)? } else { class_name(owner) };
+    // compat12: an UnboundMethod of a singleton method shows the singleton class
+    // ("#<Class:K>#z"), a Method its receiver ("K.z")
+    let (sep, oname) = if cdata(owner).singleton {
+        if m.bound { (".", inspect_str(th, cdata(owner).attached)?) } else { ("#", inspect_str(th, owner)?) }
+    } else {
+        ("#", class_name(owner))
+    };
     // method_inspect: a receiver whose singleton class is attached to a class/module
     // is described by that singleton class (#<Class:String>)
     let recv_cls = if m.bound {
@@ -596,6 +603,16 @@ pub fn init() {
     }
     let c = &vm().c;
     let p = c.proc_;
+    // compat12: copy with self = the argument (lib/jdruby/ractor.rb shareable_proc self:)
+    def_private(p, "__jd_with_self", 1, |_, s, a, _| {
+        if rproc(s).native.is_some() {
+            return Ok(s);
+        }
+        let q = proc_dup(s);
+        rproc(q).self_ = a[0];
+        wb(q, a[0]);
+        Ok(q)
+    });
     // compat11: rb_undef_alloc_func (allocate raises TypeError, not NoMethodError)
     def_s(p, "allocate", 0, |th, s, _, _| Err(th.type_error(format!("allocator undefined for {}", class_name(s)))));
     def_s(p, "new", -1, |th, s, a, b| {
@@ -608,10 +625,16 @@ pub fn init() {
             }
             return Ok(b);
         }
-        // a subclass: a copy of the block's proc of that class, then #initialize(*args)
-        let np = proc_dup(b);
-        hdr(np).class = s;
-        wb(np, s);
+        // a subclass: a copy of the block's proc of that class, then #initialize(*args);
+        // a proc already of exactly that class is reused (proc_new, compat12)
+        let np = if obj_class(b) == s {
+            b
+        } else {
+            let np = proc_dup(b);
+            hdr(np).class = s;
+            wb(np, s);
+            np
+        };
         call_blk(th, np, intern("initialize"), a, b)?;
         Ok(np)
     });
@@ -644,7 +667,9 @@ pub fn init() {
             // exists only while it runs): describe it with the meta of the
             // nearest env-owning ancestor, not the block's own meta.
             let em = if p.meta.is_null() { p.meta } else { unsafe { (*p.meta).parent } };
-            let b = binding_new(p.self_, p.env, em, p.cref);
+            // compat12: a Method#to_proc proc binds the method's receiver
+            let self_ = if p.native.is_some() && typed::<MethodObj>(p.extra).is_some() { mo(p.extra).recv } else { p.self_ };
+            let b = binding_new(self_, p.env, em, p.cref);
             // yj8: $~ of code evaluated on it = the block's home frame
             binding_payload(b).unwrap().svar = p.home;
             if !p.meta.is_null() {

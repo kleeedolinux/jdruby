@@ -447,6 +447,21 @@ pub const ERRNO_NAMES: &[(&str, i32)] = &[
     ("ETIMEDOUT", 110), ("ECONNREFUSED", 111), ("EHOSTDOWN", 112), ("EHOSTUNREACH", 113),
     ("EALREADY", 114), ("EINPROGRESS", 115), ("ESTALE", 116), ("EDQUOT", 122), ("ECANCELED", 125),
     ("EOWNERDEAD", 130), ("ENOTRECOVERABLE", 131),
+    // compat12: the rest of Linux's errno set (CRuby defines all of them)
+    ("ECHRNG", 44), ("EL2NSYNC", 45), ("EL3HLT", 46), ("EL3RST", 47), ("ELNRNG", 48), ("EUNATCH", 49),
+    ("ENOCSI", 50), ("EL2HLT", 51), ("EBADE", 52), ("EBADR", 53), ("EXFULL", 54), ("ENOANO", 55),
+    ("EBADRQC", 56), ("EBADSLT", 57), ("EBFONT", 59), ("ENONET", 64), ("ENOPKG", 65), ("EREMOTE", 66),
+    ("EADV", 68), ("ESRMNT", 69), ("ECOMM", 70), ("EDOTDOT", 73), ("ENOTUNIQ", 76), ("EBADFD", 77),
+    ("EREMCHG", 78), ("ELIBACC", 79), ("ELIBBAD", 80), ("ELIBSCN", 81), ("ELIBMAX", 82), ("ELIBEXEC", 83),
+    ("ERESTART", 85), ("ESTRPIPE", 86), ("EUCLEAN", 117), ("ENOTNAM", 118), ("ENAVAIL", 119),
+    ("EISNAM", 120), ("EREMOTEIO", 121), ("ENOMEDIUM", 123), ("EMEDIUMTYPE", 124), ("ENOKEY", 126),
+    ("EKEYEXPIRED", 127), ("EKEYREVOKED", 128), ("EKEYREJECTED", 129), ("ERFKILL", 132), ("EHWPOISON", 133),
+];
+/// Errno classes CRuby defines with Errno 0 on Linux (other platforms' codes).
+pub const ERRNO_ZERO_NAMES: &[&str] = &[
+    "EAUTH", "EBADARCH", "EBADEXEC", "EBADMACHO", "EBADRPC", "ECAPMODE", "EDEVERR", "EDOOFUS", "EFTYPE",
+    "EIPSEC", "ELAST", "ENEEDAUTH", "ENOATTR", "ENOPOLICY", "ENOTCAPABLE", "EPROCLIM", "EPROCUNAVAIL",
+    "EPROGMISMATCH", "EPROGUNAVAIL", "EPWROFF", "EQFULL", "ERPCMISMATCH", "ESHLIBVERS",
 ];
 pub fn errno_name(code: i32) -> Option<&'static str> {
     ERRNO_NAMES.iter().find(|(_, c)| *c == code).map(|(n, _)| *n)

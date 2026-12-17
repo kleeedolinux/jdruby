@@ -507,10 +507,28 @@ fn check_init(th: &mut Thread, v: Value) -> R<()> {
     }
     Ok(())
 }
+/// compat12: Onigmo rejects `\x` without a hex digit (Oniguruma reads it as `x`).
+fn bad_hex_escape(src: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 1 < src.len() {
+        if src[i] == b'\\' {
+            if src[i + 1] == b'x' && !src.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit()) {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
 pub fn regexp_new(th: &mut Thread, src: &[u8], opts: i64) -> R {
-    match compile(src, opts) {
+    let res = if bad_hex_escape(src) { Err("invalid hex escape".to_string()) } else { compile(src, opts) };
+    match res {
         Ok(r) => Ok(typed_new(vm().c.regexp, Kind::Regexp, Box::new(r))),
         Err(e) => {
+            // Onigmo's wording for a trailing backslash
+            let e = if e == "end pattern at escape" { "too short escape sequence".to_string() } else { e };
             let msg = format!("{}: /{}/", e, String::from_utf8_lossy(src));
             Err(th.raise(vm().c.regexp_error, msg))
         }
@@ -1381,13 +1399,19 @@ pub fn init() {
         if a.is_empty() {
             return Ok(m);
         }
-        // compat11: the argument is checked even without a match (match_backref_number)
-        if !(is_symbol(a[0]) || is_string(a[0])) {
-            let i = expect_int(th, a[0])?;
-            return if m.is_nil() { Ok(Value::NIL) } else { call(th, m, sym::AREF, &[fix(i)]) };
-        }
+        // CRuby 4.0 rb_reg_s_last_match: no match -> nil before any argument check
         if m.is_nil() {
             return Ok(Value::NIL);
+        }
+        if !(is_symbol(a[0]) || is_string(a[0])) {
+            let i = expect_int(th, a[0])?;
+            return call(th, m, sym::AREF, &[fix(i)]);
+        }
+        // a name that is not a group of the match: IndexError (match_backref_number)
+        let names = call_str(th, m, "names", &[])?;
+        let nm = if is_symbol(a[0]) { sym_str(a[0]).to_string() } else { str_lossy(a[0]) };
+        if is_array(names) && !ary_ref(names).iter().any(|&x| is_string(x) && str_lossy(x) == nm) {
+            return Err(th.index_error(format!("undefined group name reference: {}", nm)));
         }
         call(th, m, sym::AREF, a)
     });
@@ -1408,7 +1432,8 @@ pub fn init() {
     def(r, "to_s", 0, r_to_s);
     def(r, "inspect", 0, r_inspect);
     // FIXEDENCODING (16) is part of #options whenever #fixed_encoding? is true (/あ/ -> 16)
-    def(r, "options", 0, |_, s, _, _| {
+    def(r, "options", 0, |th, s, _, _| {
+        check_init(th, s)?;
         let ro = re(s).opts;
         let mut o = ro & !(0xf << LIT_ENC_SHIFT) & 0xffff_ffff;
         // Regexp.union of fixed ASCII-8BIT pieces: compiled byte-wise, reported FIXED only
@@ -1492,7 +1517,8 @@ pub fn init() {
         let cn = class_name(obj_class(v));
         Err(th.type_error(format!("can't convert {} to Regexp ({}#to_regexp gives {})", cn, cn, class_name(obj_class(x)))))
     });
-    def(r, "hash", 0, |_, s, _, _| Ok(Value::fixnum((jdruby_runtime::fx::hash_bytes(&re(s).src) >> 2) as i64)));
+    // compat12 (rb_reg_hash): source and the i/x/m options
+    def(r, "hash", 0, |_, s, _, _| Ok(Value::fixnum(((jdruby_runtime::fx::hash_bytes(&re(s).src) ^ ((re(s).opts as u64 & 7) << 9)) >> 2) as i64)));
     def(r, "freeze", 0, |_, s, _, _| Ok(freeze(s)));
     undef_method(singleton_class_of(m).unwrap(), sym::NEW);
     def(m, "[]", -1, m_aref);

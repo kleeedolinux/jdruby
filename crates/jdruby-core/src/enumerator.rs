@@ -181,19 +181,50 @@ fn stop_iteration(th: &mut Thread) -> Exc {
 fn ext_body(th: &mut Thread, s: Value, _arg: Value) -> R {
     if typed::<Lazy>(s).is_some() {
         // a Lazy has its own payload: external iteration walks its #each
-        return with_block(th, &mut |th, xs| coro_yield(th, pack_args(xs)), |th, p| call_blk(th, s, sym::EACH, &[], p));
+        return with_block(th, &mut |th, xs| { set_vals(s, xs); coro_yield(th, pack_args(xs)) }, |th, p| call_blk(th, s, sym::EACH, &[], p));
     }
     let e = en(s);
     let (r, m, args) = (e.recv, e.meth, e.args());
     if e.recv.is_nil() && e.buffer.truthy() {
         let buf = e.buffer;
         for v in ary_ref(buf).to_vec() {
+            set_vals(s, &[v]);
             coro_yield(th, v)?;
         }
         return Ok(Value::NIL);
     }
     let kw = ivar_get(s, intern("__kw")).truthy();
-    with_block(th, &mut |th, xs| coro_yield(th, pack_args(xs)), |th, p| call_kw(th, r, m, &args, p, kw))
+    with_block(th, &mut |th, xs| { set_vals(s, xs); coro_yield(th, pack_args(xs)) }, |th, p| call_kw(th, r, m, &args, p, kw))
+}
+// the raw yielded values of the last external step (next_values / peek_values)
+fn set_vals(s: Value, xs: &[Value]) {
+    ivar_set_raw(s, intern("__vals"), ary_new(xs.to_vec()));
+}
+fn take_vals(s: Value, v: Value) -> Value {
+    let vs = ivar_get(s, intern("__vals"));
+    if is_array(vs) { vs } else { ary_new(vec![v]) }
+}
+fn e_next_values(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    uninit(th, s)?;
+    let pk = ivar_get(s, intern("__peek"));
+    if is_array(pk) {
+        ivar_set_raw(s, intern("__peek"), Value::NIL);
+        let p = ary_ref(pk);
+        return Ok(if p.len() > 1 { ary_new(ary_ref(p[1]).to_vec()) } else { ary_new(vec![p[0]]) });
+    }
+    let v = ext_advance(th, s)?;
+    Ok(take_vals(s, v))
+}
+fn e_peek_values(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    let pk = ivar_get(s, intern("__peek"));
+    if is_array(pk) {
+        let p = ary_ref(pk);
+        return Ok(if p.len() > 1 { ary_new(ary_ref(p[1]).to_vec()) } else { ary_new(vec![p[0]]) });
+    }
+    let v = ext_advance(th, s)?;
+    let vs = take_vals(s, v);
+    ivar_set_raw(s, intern("__peek"), ary_new(vec![v, vs]));
+    Ok(ary_new(ary_ref(vs).to_vec()))
 }
 fn ext_advance(th: &mut Thread, s: Value) -> R {
     if ivar_get(s, intern("__done")).truthy() {
@@ -220,8 +251,9 @@ fn ext_advance(th: &mut Thread, s: Value) -> R {
     let v = coro_resume(th, co, fed);
     if !coro_alive(co) {
         ivar_set_raw(s, intern("__coro"), Value::NIL);
-        ivar_set_raw(s, intern("__done"), Value::TRUE);
+        // compat12: an exception ends this iteration only; the next #next restarts
         let v = v?;
+        ivar_set_raw(s, intern("__done"), Value::TRUE);
         ivar_set_raw(s, intern("__result"), v);
         let e = exc_new(vm().c.stop_iteration, "iteration reached an end");
         ivar_set_raw(e, sym::IV_RESULT, v);
@@ -244,12 +276,12 @@ fn e_peek(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         return Ok(ary_ref(pk)[0]);
     }
     let v = ext_advance(th, s)?;
-    let box_ = ary_new(vec![v]);
+    let box_ = ary_new(vec![v, take_vals(s, v)]);
     ivar_set_raw(s, intern("__peek"), box_);
     Ok(v)
 }
 pub fn e_rewind_ext(s: Value) {
-    for n in ["__coro", "__peek", "__done", "__result", "__feed"] {
+    for n in ["__coro", "__peek", "__done", "__result", "__feed", "__vals"] {
         ivar_set_raw(s, intern(n), Value::NIL);
     }
 }
@@ -260,7 +292,14 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         return Ok(Value::NIL);
     }
     if e.size.truthy() {
-        return if is_proc(e.size) { call_proc(th, e.size, &[], Value::NIL) } else { Ok(e.size) };
+        // compat12: any size object answering #call is called (enumerator_size)
+        if is_proc(e.size) {
+            return call_proc(th, e.size, &[], Value::NIL);
+        }
+        if e.size.is_heap() && !is_integer(e.size) && !is_float(e.size) && respond_to(e.size, intern("call"), true) {
+            return call_str(th, e.size, "call", &[]);
+        }
+        return Ok(e.size);
     }
     let (r, m) = (e.recv, sym_str(e.meth));
     match m {
@@ -663,6 +702,10 @@ fn chain_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         if n.is_nil() {
             return Ok(Value::NIL);
         }
+        // enum_chain_total_size: Infinity (or any non-Integer) ends the sum
+        if !is_integer(n) {
+            return Ok(if is_float(n) && float_val(n).is_infinite() { n } else { Value::NIL });
+        }
         acc = call_str(th, acc, "+", &[n])?;
     }
     Ok(acc)
@@ -685,7 +728,10 @@ fn list_inspect(th: &mut Thread, s: Value, name: &str) -> R {
     for e in ary_ref(enums).clone() {
         parts.push(inspect_str(th, e)?);
     }
-    Ok(str_from(format!("#<Enumerator::{}: [{}]>", name, parts.join(", "))))
+    // compat12: the receiver's class path (a subclass shows its own name)
+    let c = obj_class(s);
+    let cn = if c == hidden_class(name) { format!("Enumerator::{}", name) } else { inspect_str(th, c)? };
+    Ok(str_from(format!("#<{}: [{}]>", cn, parts.join(", "))))
 }
 
 // ---- Lazy ----------------------------------------------------------------------------------
@@ -1219,6 +1265,19 @@ pub fn init() {
     let prc = define_class_under(e, "Product", e);
     def_private(prc, "initialize", -1, |th, s, a, _| list_initialize(th, s, a, "ProductSource"));
     def(prc, "size", 0, product_size);
+    // compat12: enum_product_rewind calls #rewind on each enumerable, in order
+    def(prc, "rewind", 0, |th, s, _, _| {
+        e_rewind_ext(s);
+        let enums = ivar_get(src_of(s), intern("enums"));
+        if is_array(enums) {
+            for e in ary_ref(enums).to_vec() {
+                if respond_to(e, intern("rewind"), true) {
+                    call_str(th, e, "rewind", &[])?;
+                }
+            }
+        }
+        Ok(s)
+    });
     def_private(prc, "initialize_copy", 1, |th, s, a, _| {
         let o = a[0];
         if s == o {
@@ -1226,6 +1285,9 @@ pub fn init() {
         }
         if is_frozen(s) {
             return Err(raise_frozen(th, s));
+        }
+        if obj_class(o) != obj_class(s) {
+            return Err(th.type_error("initialize_copy should take same class object"));
         }
         let enums = typed::<Enum>(o).map(|e| e.recv).filter(|r| r.is_heap()).map(|r| ivar_get(r, intern("enums")));
         let Some(enums) = enums.filter(|v| is_array(*v)) else { return Err(th.arg_error("uninitialized product")) };
@@ -1266,8 +1328,8 @@ pub fn init() {
         }
         Ok(s)
     });
-    def(e, "next_values", 0, |th, s, a, b| { let v = e_next(th, s, a, b)?; Ok(if is_array(v) { v } else { ary_new(vec![v]) }) });
-    def(e, "peek_values", 0, |th, s, a, b| { let v = e_peek(th, s, a, b)?; Ok(if is_array(v) { v } else { ary_new(vec![v]) }) });
+    def(e, "next_values", 0, e_next_values);
+    def(e, "peek_values", 0, e_peek_values);
     def(e, "size", 0, e_size);
     def(e, "with_index", -1, e_with_index);
     def(e, "each_with_index", 0, |th, s, _, b| e_with_index(th, s, &[], b));
@@ -1333,7 +1395,19 @@ pub fn init() {
     def(lzc, "grep", 1, |th, s, a, b| lazy_add(th, s, 12, ary_new(vec![a[0], b])));
     def(lzc, "grep_v", 1, |th, s, a, b| lazy_add(th, s, 13, ary_new(vec![a[0], b])));
     def(lzc, "compact", 0, |th, s, _, _| lazy_add(th, s, 10, Value::NIL));
-    def(lzc, "zip", -1, |th, s, a, _| lazy_add(th, s, 11, ary_new(a.to_vec())));
+    def(lzc, "zip", -1, |th, s, a, b| {
+        // compat12 (lazy_zip): non-lists must respond to #each; a block makes it eager
+        for &x in a {
+            if !is_array(x) && !respond_to(x, sym::EACH, true) {
+                return Err(th.type_error(format!("wrong argument type {} (must respond to :each)", class_name(obj_class(x)))));
+            }
+        }
+        if b.truthy() {
+            let e = make_enum(th, s, sym::EACH, vec![], Value::NIL)?;
+            return call_blk(th, e, intern("zip"), a, b);
+        }
+        lazy_add(th, s, 11, ary_new(a.to_vec()))
+    });
     def(lzc, "first", -1, lazy_first);
     let sls = define_class_under(e, "SlicerSource", c.object);
     def(sls, "each", 0, slicer_each);

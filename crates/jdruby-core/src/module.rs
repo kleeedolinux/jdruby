@@ -386,6 +386,11 @@ fn m_define_method(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     define_method_impl(th, s, a, b)
 }
 fn m_alias_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    // compat12: a broken String name raises EncodingError (rb_to_id)
+    if is_string(a[0]) || !is_symbol(a[0]) && respond_to(a[0], intern("to_str"), true) {
+        let s = expect_str(th, a[0])?;
+        crate::string::str_to_sym(th, s)?;
+    }
     let new = expect_sym(th, a[0])?;
     let old = expect_sym(th, a[1])?;
     modify_check(th, s)?;
@@ -535,6 +540,8 @@ fn m_module_function(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         // rspec-mocks only stashes/restores methods owned by the singleton class
         rme(m2).owner = sc;
         add_method(sc, n, m2);
+        // compat12: the singleton copy fires singleton_method_added (rb_mod_modfunc)
+        jdruby_runtime::entry::method_added_hook(th, sc, n)?;
         set_visibility(th, s, n, Visi::Private)?;
     }
     Ok(if a.len() == 1 { a[0] } else { ary_new(a.to_vec()) })
@@ -763,6 +770,9 @@ fn m_nesting(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
     Ok(out)
 }
 fn m_const_missing(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    // compat12: a String name is converted first (rb_to_id)
+    let n0 = if is_string(a[0]) { crate::string::str_to_sym(th, a[0])? } else { a[0] };
+    let a = &[n0][..];
     // CRuby: the receiver's #name, or #inspect when that is nil (user overrides count)
     if s != vm().c.object && is_class_or_module(s) && a[0].is_static_sym() {
         let n = call_str(th, s, "name", &[])?;
@@ -976,10 +986,23 @@ fn c_new(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let kw = th.take_kw();
     new_instance(th, s, a, b, kw)
 }
+/// compat12: the allocator of an uninitialized class (Class.allocate)
+fn uninit_alloc(th: &mut Thread, _c: Value) -> R {
+    Err(th.type_error("can't instantiate uninitialized class"))
+}
 fn c_allocate(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    // Class.allocate: a class object that is not initialized yet (CRuby rb_class_s_alloc)
+    if s == vm().c.class {
+        let k = class_new(vm().c.object);
+        cdata(k).alloc = Some(uninit_alloc);
+        return Ok(k);
+    }
     alloc_instance(th, s)
 }
-fn c_superclass(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+fn c_superclass(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    if cdata(s).alloc == Some(uninit_alloc as AllocFn) {
+        return Err(th.type_error("uninitialized class"));
+    }
     let sup = cdata(s).superclass;
     if cdata(s).singleton {
         return Ok(sup);
@@ -1141,7 +1164,13 @@ pub fn init() {
     def_private(cl, "inherited", 1, |_, _, _, _| Ok(Value::NIL));
     def_s(cl, "new", -1, c_class_new);
     // Class.new builds the class itself; #initialize only sees initialized classes
-    def_private(cl, "initialize", -1, |th, _, _, _| Err(th.type_error("already initialized class")));
+    def_private(cl, "initialize", -1, |th, s, a, _| {
+        // compat12: an allocated class given Class itself (rb_check_inheritable)
+        if cdata(s).alloc == Some(uninit_alloc as AllocFn) && a.first() == Some(&vm().c.class) {
+            return Err(th.type_error("can't make subclass of Class"));
+        }
+        Err(th.type_error("already initialized class"))
+    });
     undef_method(cl, intern("module_function"));
     undef_method(cl, intern("append_features"));
     undef_method(cl, intern("prepend_features"));

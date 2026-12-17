@@ -53,6 +53,11 @@ pub unsafe extern "C" fn jd_rt_send(th: *mut ThreadHead, recv: Value, name: Valu
 pub unsafe extern "C" fn jd_rt_super(th: *mut ThreadHead, fr: *mut Frame, argc: usize, argv: *const Value, blk: Value, flags: u64) -> Value {
     let th = t(th);
     let args = sl(argv, argc);
+    if flags & CALL_ZSUPER != 0 && !fr.is_null() {
+        if zsuper_bmethod_check(th, frame_me(fr), flags).is_err() {
+            return Value::UNDEF;
+        }
+    }
     // cpx: plain `super(a, b)` / bare `super` from compiled code (the
     // arguments live in the caller's frame, which the GC scans)
     if flags & (CALL_SPLAT | CALL_BLOCK_PASS | CALL_KWARGS) == 0 {
@@ -214,6 +219,15 @@ unsafe fn env_heap(parent: Value, n: u64) -> Value {
 // idx < flags >> 32, see `obj_inline_cap`) never hits for them.
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_ivar_get(_th: *mut ThreadHead, self_: Value, name: Value, cache: *mut SlotCache) -> Value {
+    // compat12: a class/module ivar holding an unshareable value, read from a non-main
+    // Ractor (classes never take the compiled inline path: their cache key has bit 0)
+    if self_.is_heap() && crate::vm::ractor_seen() && is_class_or_module(self_) {
+        let v = ivar_get(self_, name);
+        if crate::vm::ractor_iso_check(t(_th), 3, self_, name, v).is_err() {
+            return Value::UNDEF;
+        }
+        return v;
+    }
     if self_.is_heap() && !cache.is_null() {
         let c = &mut *cache;
         let key = ivar_cache_key(self_);
@@ -890,7 +904,8 @@ pub fn method_added_hook(th: &mut Thread, cls: Value, name: Value) -> R<()> {
         let a = d.attached;
         match find_method(class_of(a), sym::SINGLETON_METHOD_ADDED) {
             Some(m) => {
-                if rme(m).kind != MeKind::Builtin {
+                // Numeric#singleton_method_added is a builtin that raises (num_sadded)
+                if rme(m).kind != MeKind::Builtin || rme(m).owner == vm().c.numeric {
                     call(th, a, sym::SINGLETON_METHOD_ADDED, &[name])?;
                 }
             }
@@ -935,6 +950,12 @@ pub unsafe extern "C" fn jd_rt_def_method(th: *mut ThreadHead, fr: *mut Frame, n
     let in_method = !fr.is_null() && is_internal((*fr).data, INT_ME);
     let (visi, mf) = if in_method { (Visi::Public, false) } else { (c.visi, c.module_func) };
     let cls = c.klass;
+    // compat12: instance_eval/instance_exec on an object without a singleton class
+    // (Integer, Float, Symbol): `def` raises (CRuby cref of such an eval has no class)
+    if !in_method && c.eval_block && !fr.is_null() && { let o = (*fr).self_; singleton_class_of(o).is_none() || is_bignum(o) || is_float(o) } {
+        th.raise(vm().c.type_error, "can't define singleton");
+        return Value::UNDEF;
+    }
     if is_frozen(cls) {
         raise_frozen(th, cls);
         return Value::UNDEF;
@@ -1057,7 +1078,13 @@ pub unsafe extern "C" fn jd_rt_exec_body(th: *mut ThreadHead, fr: *mut Frame, mo
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_alias(th: *mut ThreadHead, fr: *mut Frame, new: Value, old: Value) -> Value {
     let th = t(th);
-    let k = rcref(cref_of(fr)).klass;
+    let c = rcref(cref_of(fr));
+    // compat12: as for def, an instance_eval on Integer/Symbol/Float has no class
+    if c.eval_block && !fr.is_null() && !is_internal((*fr).data, INT_ME) && { let o = (*fr).self_; singleton_class_of(o).is_none() || is_bignum(o) || is_float(o) } {
+        th.raise(vm().c.type_error, "can't define singleton");
+        return Value::UNDEF;
+    }
+    let k = c.klass;
     match alias_method(th, k, new, old) {
         Ok(()) => Value::NIL,
         Err(_) => Value::UNDEF,
@@ -1538,7 +1565,9 @@ fn cmp_op(th: *mut ThreadHead, a: Value, b: Value, name: Value, f: fn(std::cmp::
     if red & REDEF_INT_CMP == 0 && is_integer(a) && is_integer(b) {
         return Value::from_bool(f(int_cmp(a, b)));
     }
-    if red & REDEF_FLOAT_CMP == 0 && (is_float(a) && (is_float(b) || is_integer(b)) || red & REDEF_INT_CMP == 0 && is_integer(a) && is_float(b)) {
+    // compat12: an Integer outside +-2**53 is not exact as a double: Integer#<=> is
+    let inexact = |v: Value| is_integer(v) && !(v.is_fixnum() && v.as_fixnum().unsigned_abs() < (1u64 << 53));
+    if red & REDEF_FLOAT_CMP == 0 && !inexact(a) && !inexact(b) && (is_float(a) && (is_float(b) || is_integer(b)) || red & REDEF_INT_CMP == 0 && is_integer(a) && is_float(b)) {
         let (x, y) = (num_to_f64(a).unwrap(), num_to_f64(b).unwrap());
         return match x.partial_cmp(&y) {
             Some(o) => Value::from_bool(f(o)),

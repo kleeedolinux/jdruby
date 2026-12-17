@@ -276,9 +276,8 @@ pub struct Visitor {
     /// objects traced by drains inside card scans (`scan_cards_from`), added
     /// to the collection's `marked` count by the caller
     marked_extra: u64,
-    /// young collection: stacks already scanned by it that cannot have
-    /// changed since: thread records (BLOCKING, `block_seq`) and suspended
-    /// ranges (registration number), keyed `rec | 1` / range key
+    /// Registrations already prescanned in this young collection. This only
+    /// schedules work. Captured variables can change even while parked.
     scanned: std::collections::HashMap<usize, u64>,
     /// gcx5: granule (address >> 20) -> block chunk holding it, for
     /// conservative words in young collections (`visit_conservative_ptr`).
@@ -814,13 +813,7 @@ impl Visitor {
     /// A word that may or may not be a reference (stack slot, C struct field):
     /// keeps the object it points into alive and pins it.
     pub fn visit_conservative(&mut self, word: u64) {
-        self.visit_conservative_found(word);
-    }
-    /// `visit_conservative`; true if `word` hit an object (that was not
-    /// skipped as an old-block word).
-    #[inline]
-    fn visit_conservative_found(&mut self, word: u64) -> bool {
-        !self.visit_conservative_ptr(word).is_null()
+        self.visit_conservative_ptr(word);
     }
     /// `visit_conservative`; the object `word` hit (null: none, or skipped
     /// as an old-block word).
@@ -1519,16 +1512,16 @@ unsafe fn scan_thread(r: *mut ThreadRec, v: &mut Visitor) {
     }
     let t0 = Instant::now();
     let p0 = v.pinned.len();
-    if v.is_young() && range_cache_on() && (*r).state.load(Ordering::Acquire) == crate::thread::BLOCKING {
+    if v.is_young() && (*r).state.load(Ordering::Acquire) == crate::thread::BLOCKING {
         // blocked since `enter_blocking`: its stack above `sp` is that of a
-        // suspended context (see `RangeHits`), keyed by the record
-        scan_range(v, r as usize | 1, a, base, (*r).block_seq.load(Ordering::Relaxed), true);
+        // suspended context (see `scan_range`), keyed by the record
+        scan_range(v, r as usize | 1, a, base, (*r).block_seq.load(Ordering::Relaxed));
     } else {
         let mut skips = stack_skips(r);
         if skips.is_empty() && v.is_young() && v.epoch != 0 && v.verify.is_none() && !v.evac && stack_delta_on() {
             scan_words_delta(v, r as usize | 2, a, base, None);
         } else if skips.is_empty() {
-            scan_words(v, a, base, None);
+            scan_words(v, a, base);
         } else {
             skips.sort_unstable();
             let mut lo = a;
@@ -1539,11 +1532,11 @@ unsafe fn scan_thread(r: *mut ThreadRec, v: &mut Visitor) {
                 if s >= e {
                     continue;
                 }
-                scan_words(v, lo, s, None);
+                scan_words(v, lo, s);
                 lo = e;
             }
             if lo < base {
-                scan_words(v, lo, base, None);
+                scan_words(v, lo, base);
             }
         }
     }
@@ -2055,20 +2048,24 @@ pub(crate) fn wake_sweepers() {
 /// never touches `SWEEP_GEN`, which a helper may have held at fork time).
 static FORKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static SWEEP_BUSY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(unix)]
 extern "C" fn fork_prepare() {
     FORKING.store(true, Ordering::SeqCst);
     while SWEEP_BUSY.load(Ordering::SeqCst) != 0 {
         std::thread::yield_now();
     }
 }
+#[cfg(unix)]
 extern "C" fn fork_parent() {
     FORKING.store(false, Ordering::SeqCst);
 }
+#[cfg(unix)]
 extern "C" fn fork_child() {
     SWEEPERS.store(0, Ordering::SeqCst);
     SWEEP_BUSY.store(0, Ordering::SeqCst);
     FORKING.store(false, Ordering::SeqCst);
 }
+#[cfg(unix)]
 pub(crate) fn register_fork_handlers() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -2716,10 +2713,6 @@ unsafe fn pause_begin(h: &mut Heap, kind: u8) -> Pause {
     // (`unage_lazy_on`): no pause may see them
     UNAGED_FORCED[1].fetch_add(h.aged_pending.len().saturating_sub(h.aged_hdr) as u64, Ordering::Relaxed);
     unage_headers(h, usize::MAX);
-    if kind != P_YOUNG && kind != P_WALK {
-        // full collections free and move old objects: cached hits are void
-        lock(&RANGE_CACHE).clear();
-    }
     for &r in tg.list.iter() {
         crate::heap::close_tlab(&mut (*r).tlab);
     }
@@ -2871,31 +2864,12 @@ unsafe fn scan_providers(v: &mut Visitor) {
     }
 }
 
-/// Roots + stacks + owner-gated coroutine stacks, marking to completion or
-/// until the budget runs out. Returns true if marking is complete.
-/// Suspended coroutine stacks (`stack_range_set`) in young collections: the
-/// words of a range that was not resumed since its last scan (same
-/// registration number) are unchanged, so only the words that hit an object
-/// then are visited again (marking young referents again, pinning). A word
-/// that hit nothing cannot have become a reference meanwhile: the
-/// coroutine did not run. Words skipped then as pointers into old-only
-/// blocks (`old_block_word`) point to old objects, which young collections
-/// do not free. Full collections scan every range and empty the cache.
-/// Rails: fiber stacks were ~45% of the stack words of every young pause.
-/// `JDRUBY_GC_RANGE_CACHE=0` disables it.
-struct RangeHits {
-    seq: u64,
-    lo: usize,
-    hi: usize,
-    hits: Vec<u64>,
-}
-static RANGE_CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, RangeHits>>> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-/// Words of suspended stacks not looked at thanks to `RANGE_CACHE` (stats).
+/// Suspended stack words settled by comparing the current word with the
+/// preceding scan. Even an unresumed stack can be written via a closure.
 pub(crate) static RANGE_CACHED_WORDS: AtomicU64 = AtomicU64::new(0);
 /// An exiting thread's cached stack hits (`unregister_thread`): a new
 /// thread may get the same record address and stack.
 pub(crate) fn range_cache_forget_thread(rec: usize) {
-    lock(&RANGE_CACHE).remove(&(rec | 1));
     stack_prev_forget(rec | 1);
     stack_prev_forget(rec | 2);
 }
@@ -2906,9 +2880,9 @@ fn range_cache_on() -> bool {
 
 /// Conservative scan of the words `[lo, hi)` with the heap span check done
 /// here, in the loop (a word outside every granule ever used costs a load
-/// and two compares); words that hit an object go to `hits` if given.
+/// and two compares).
 #[inline(never)]
-unsafe fn scan_words(v: &mut Visitor, lo: usize, hi: usize, mut hits: Option<&mut Vec<u64>>) {
+unsafe fn scan_words(v: &mut Visitor, lo: usize, hi: usize) {
     let (plo, phi) = ((*v.idx).pages.lo, (*v.idx).pages.hi);
     let mut a = lo;
     while a < hi {
@@ -2918,48 +2892,27 @@ unsafe fn scan_words(v: &mut Visitor, lo: usize, hi: usize, mut hits: Option<&mu
         if k < plo || k > phi {
             continue;
         }
-        if v.visit_conservative_found(w) {
-            if let Some(h) = hits.as_deref_mut() {
-                h.push(w);
-            }
-        }
+        v.visit_conservative(w);
     }
 }
 
-unsafe fn scan_range(v: &mut Visitor, key: usize, lo: usize, hi: usize, seq: u64, use_cache: bool) {
+/// A registration number is a hint for cache locality, never a guarantee
+/// of immutability. Re-read all words, including in repeated termination
+/// attempts, regardless of pre-scanning or incremental marking settings.
+unsafe fn scan_range(v: &mut Visitor, key: usize, lo: usize, hi: usize, seq: u64) {
     let n = hi.saturating_sub(lo) / 8;
     if key & 1 == 0 {
         // (thread stacks are counted by `scan_thread`)
         STACK_WORDS.fetch_add(n as u64, Ordering::Relaxed);
     }
     STACK_DIAG[5].fetch_add(1, Ordering::Relaxed);
-    if !use_cache {
-        STACK_DIAG[6].fetch_add(1, Ordering::Relaxed);
-        STACK_DIAG[7].fetch_add(n as u64, Ordering::Relaxed);
-        scan_words(v, lo, hi, None);
-        return;
-    }
-    let mut c = lock(&RANGE_CACHE);
-    if let Some(e) = c.get(&key) {
-        if e.seq == seq && e.lo == lo && e.hi == hi {
-            for &w in e.hits.iter() {
-                v.visit_conservative(w);
-            }
-            RANGE_CACHED_WORDS.fetch_add(n as u64, Ordering::Relaxed);
-            return;
-        }
-    }
     STACK_DIAG[6].fetch_add(1, Ordering::Relaxed);
     STACK_DIAG[7].fetch_add(n as u64, Ordering::Relaxed);
-    let mut hits = Vec::new();
-    if v.epoch != 0 && v.verify.is_none() && !v.evac && range_delta_on() {
-        // the range ran since its last scan (new `seq`), but a parked
-        // coroutine mostly holds the words it held then
-        scan_words_delta(v, key, lo, hi, Some(&mut hits));
+    if v.is_young() && v.epoch != 0 && !v.evac && (range_cache_on() || young_scan_skip_on()) {
+        scan_words_delta(v, key, lo, hi, Some(seq));
     } else {
-        scan_words(v, lo, hi, Some(&mut hits));
+        scan_words(v, lo, hi);
     }
-    c.insert(key, RangeHits { seq, lo, hi, hits });
 }
 
 /// gcx3: the previous conservative scan of a stack range (a running thread's
@@ -2968,12 +2921,11 @@ unsafe fn scan_range(v: &mut Visitor, key: usize, lo: usize, hi: usize, seq: u64
 struct PrevScan {
     /// young collection (`Visitor::epoch`) of that scan, the full-cycle
     /// count (`FULL_STARTS`), the page-set generation (`PAGES_GEN`) and the
-    /// heap page span it is valid for
+    /// registration number of the suspended stack, if any.
+    seq: Option<u64>,
     epoch: u64,
     fulls: u64,
     pgen: u64,
-    plo: usize,
-    phi: usize,
     hi: usize,
     /// Entry `i` describes the word at `hi - 8 * (i + 1)` (indexed from the
     /// stack base, so a moving `sp` keeps the indices): the word, and the
@@ -3038,22 +2990,23 @@ pub(crate) fn stack_prev_forget(key: usize) {
 /// (`FL_STACK`) live in these words and are covered word by word; the
 /// precise frame walk of `scan_thread` is not affected. Not used by the
 /// verifier (`Visitor::verify`) nor by full cycles, which look up every
-/// word. `hits`: the words that hit an object (for `RANGE_CACHE`).
-unsafe fn scan_words_delta(v: &mut Visitor, key: usize, lo: usize, hi: usize, mut hits: Option<&mut Vec<u64>>) {
+/// word. `seq` is None for the active stack.
+unsafe fn scan_words_delta(v: &mut Visitor, key: usize, lo: usize, hi: usize, seq: Option<u64>) {
     let (plo, phi) = ((*v.idx).pages.lo, (*v.idx).pages.hi);
     let fulls = FULL_STARTS.load(Ordering::Relaxed);
     let pgen = crate::heap::PAGES_GEN.load(Ordering::Relaxed);
     let n = hi.saturating_sub(lo) / 8;
     let mut c = lock(&STACK_PREV);
-    let p = c.entry(key).or_insert_with(|| PrevScan { epoch: 0, fulls: 0, pgen: 0, plo: 0, phi: 0, hi: 0, ents: Vec::new() });
-    // entries usable at all (classes 0 and 4 need the same page set), and
-    // their object pointers (this or the previous young collection, no
-    // full cycle in between)
-    // (classes 0 and 4 are re-checked against the current span / page set
-    // below, so entries stay usable when those change)
-    let valid = if p.hi == hi { p.ents.len().min(n) } else { 0 };
-    let same = p.epoch == v.epoch;
-    let objs_ok = p.fulls == fulls && (same || p.epoch + 1 == v.epoch);
+    let p = c.entry(key).or_insert_with(|| PrevScan { seq, epoch: 0, fulls: 0, pgen: 0, hi: 0, ents: Vec::new() });
+    let same = p.fulls == fulls && p.epoch == v.epoch;
+    let objs_ok = p.fulls == fulls && p.epoch + 1 == v.epoch;
+    let reuse_parked = if same { young_scan_skip_on() } else { range_cache_on() };
+    let reuse = seq.is_none() || (reuse_parked && (p.seq == seq || range_delta_on()));
+    let valid = if reuse && p.hi == hi { p.ents.len().min(n) } else { 0 };
+    // No page entered the heap since this scan, so every non-heap
+    // classification remains valid. A miss *within* a heap page (2) still
+    // needs a lookup: a new object could have been allocated there.
+    let pages_unchanged = p.pgen == pgen;
     if p.ents.len() < n {
         p.ents.resize(n, (0, 3));
     }
@@ -3071,17 +3024,13 @@ unsafe fn scan_words_delta(v: &mut Visitor, key: usize, lo: usize, hi: usize, mu
             let k = (w as usize) >> crate::heap::PAGE_SHIFT;
             // still outside the span / still not a heap granule?
             let still = match cl {
+                0 | 4 if pages_unchanged => true,
                 0 => k < plo || k > phi,
                 4 => !(*v.idx).pages.contains(k),
                 _ => false,
             };
             if still || (cl == 1 && same) {
                 skipped += 1;
-                if cl == 1 {
-                    if let Some(h) = hits.as_deref_mut() {
-                        h.push(w);
-                    }
-                }
                 continue;
             }
             if cl == 1 && objs_ok {
@@ -3093,9 +3042,6 @@ unsafe fn scan_words_delta(v: &mut Visitor, key: usize, lo: usize, hi: usize, mu
                 }
                 v.mark(o);
                 skipped += 1;
-                if let Some(h) = hits.as_deref_mut() {
-                    h.push(w);
-                }
                 continue;
             }
         }
@@ -3110,9 +3056,6 @@ unsafe fn scan_words_delta(v: &mut Visitor, key: usize, lo: usize, hi: usize, mu
             if o.is_null() {
                 2
             } else {
-                if let Some(h) = hits.as_deref_mut() {
-                    h.push(w);
-                }
                 o as usize | 1
             }
         };
@@ -3123,47 +3066,38 @@ unsafe fn scan_words_delta(v: &mut Visitor, key: usize, lo: usize, hi: usize, mu
     p.epoch = v.epoch;
     p.fulls = fulls;
     p.pgen = pgen;
-    p.plo = plo;
-    p.phi = phi;
+    p.seq = seq;
     p.hi = hi;
     DELTA_SKIPPED.fetch_add(skipped, Ordering::Relaxed);
     DELTA_VISITED.fetch_add(visited, Ordering::Relaxed);
+    if seq.is_some() {
+        RANGE_CACHED_WORDS.fetch_add(skipped, Ordering::Relaxed);
+        if n != 0 && skipped == n as u64 {
+            STACK_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
-/// `JDRUBY_GC_YOUNG_SCAN_SKIP=0` turns off the per-collection skip of
-/// unchanged stacks (`mark_from_roots`).
+/// `JDRUBY_GC_YOUNG_SCAN_SKIP=0` disables same-collection word reuse.
 fn young_scan_skip_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::young_roots_switch("JDRUBY_GC_YOUNG_SCAN_SKIP"))
 }
-/// Stacks not rescanned by `young_scan_skip` (stats).
+/// Parked stacks fully settled by comparing words (stats).
 pub(crate) static STACK_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 unsafe fn mark_from_roots(h: &mut Heap, v: &mut Visitor, tg: &Threads, b: &mut Budget, marked: &mut u64) -> bool {
     v.stack_objs.clear();
     timed(h, PH_ROOTS, |_| scan_providers(v));
-    // Young collections: a stack this collection already scanned that
-    // cannot have changed since (a thread BLOCKING ever since, a suspended
-    // range not resumed) is not scanned again; its referents stay marked
-    // until the collection ends (`young_scan_skip`). (Deferring range scans
-    // to later pauses when over budget was tried: +40% pauses, +60% young
-    // GC CPU on Rails from failed termination attempts; not kept.)
-    let skip = v.is_young() && young_scan_skip_on();
+    // BLOCKING protects the machine context, but does not prevent
+    // another thread from updating an environment or pending exception.
     timed(h, PH_STACKS, |_| {
         for &r in tg.list.iter() {
-            if skip && (*r).state.load(Ordering::Acquire) == crate::thread::BLOCKING {
-                let seq = (*r).block_seq.load(Ordering::Relaxed);
-                if v.scanned.get(&(r as usize | 1)) == Some(&seq) {
-                    STACK_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                v.scanned.insert(r as usize | 1, seq);
-            }
             scan_thread(r, v);
         }
     });
     let ranges: Vec<(usize, usize, usize, usize, u64)> = lock(&STACK_RANGES).iter().map(|(&k, &(o, lo, hi, s))| (k, o, lo, hi, s)).collect();
-    let use_cache = v.is_young() && range_cache_on();
+    let prescan = v.is_young() && range_prescan_on();
     let mut done = vec![false; ranges.len()];
     loop {
         if !timed(h, PH_MARK, |_| v.drain(b, marked)) {
@@ -3184,46 +3118,15 @@ unsafe fn mark_from_roots(h: &mut Heap, v: &mut Visitor, tg: &Threads, b: &mut B
                     continue;
                 }
             }
-            if skip && key & 1 == 0 && v.scanned.get(&key) == Some(&seq) {
-                done[i] = true;
-                if range_prescan_on() && v.epoch != 0 && v.verify.is_none() && !v.evac {
-                    // gcx5: scanned earlier in this collection and not
-                    // resumed since, but NOT necessarily unchanged: code
-                    // running elsewhere writes captured variables of a
-                    // parked frame through env pointers (found by the
-                    // verifier in a Rails soak: a fresh Hash reachable
-                    // only from a parked stack). Words that still hold
-                    // what the earlier scan saw are settled by its record,
-                    // the others are looked up (`scan_words_delta`).
-                    progress = true;
-                    scan_words_delta(v, key, lo, hi, None);
-                } else {
-                    STACK_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
-            }
             done[i] = true;
             progress = true;
-            scan_range(v, key, lo, hi, seq, use_cache);
-            if skip && key & 1 == 0 {
+            scan_range(v, key, lo, hi, seq);
+            if prescan && key & 1 == 0 {
                 v.scanned.insert(key, seq);
             }
         }
         h.stats.phase_ns[PH_STACKS] += t.elapsed().as_nanos() as u64;
         if !progress {
-            // ranges left unscanned (owner unreachable): their cached hits
-            // may be freed by this collection
-            let mut c = lock(&RANGE_CACHE);
-            for (i, r) in ranges.iter().enumerate() {
-                if !done[i] {
-                    c.remove(&r.0);
-                }
-            }
-            if c.len() > ranges.len() + tg.list.len() {
-                let live: HashSet<usize> = ranges.iter().map(|r| r.0).chain(tg.list.iter().map(|&r| r as usize | 1)).collect();
-                c.retain(|k, _| live.contains(k));
-            }
-            drop(c);
             // previous scans of ranges this collection did not scan (owner
             // unreachable) and of ranges / threads that are gone
             let mut sp = lock(&STACK_PREV);
@@ -3684,17 +3587,7 @@ unsafe fn prescan_range(v: &mut Visitor) {
             .map(|(&k, &(_, lo, hi, s))| (k, lo, hi, s))
     };
     if let Some((key, lo, hi, seq)) = pick {
-        // through `scan_words_delta`: it records every word and what it
-        // hit, and the terminating pause compares against that record
-        // (`mark_from_roots`) instead of trusting the range to be unchanged
-        if v.epoch != 0 && v.verify.is_none() && !v.evac {
-            STACK_WORDS.fetch_add((hi.saturating_sub(lo) / 8) as u64, Ordering::Relaxed);
-            // (a record of an earlier collection is not reused)
-            stack_prev_forget(key);
-            scan_words_delta(v, key, lo, hi, None);
-        } else {
-            scan_range(v, key, lo, hi, seq, range_cache_on());
-        }
+        scan_range(v, key, lo, hi, seq);
         v.scanned.insert(key, seq);
         RANGE_PRESCANS.fetch_add(1, Ordering::Relaxed);
     }
@@ -4226,10 +4119,8 @@ fn adapt_young_limit(h: &mut Heap) {
         // limit after everything else that is resident
         let rss = rss_bytes();
         if rss != 0 {
-            // (the young space just collected is resident and gets reused)
-            let non_young = rss.saturating_sub(h.young_limit);
-            max = max.min(lim.saturating_sub(non_young).max(MEMLIMIT_MIN_YOUNG));
-            let over = rss > lim - lim / 10;
+            let (cap, over) = memlimit_budget(lim, rss, h.young_limit);
+            max = max.min(cap);
             if over && !h.over_limit {
                 MEMLIMIT_HITS.fetch_add(1, Ordering::Relaxed);
             }
@@ -4303,17 +4194,44 @@ fn young_scale_cap() -> usize {
 /// the limit the program keeps running, with more GC work.
 pub(crate) fn memlimit() -> Option<usize> {
     static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        let s = std::env::var("JDRUBY_GC_MEMLIMIT").ok()?;
-        let s = s.trim().to_ascii_lowercase();
-        let (num, sh) = match s.strip_suffix(['k', 'm', 'g']) {
-            Some(n) => (n, if s.ends_with('k') { 10 } else if s.ends_with('m') { 20 } else { 30 }),
-            None => (s.as_str(), 20),
-        };
-        num.trim().parse::<usize>().ok().filter(|&n| n != 0).map(|n| n << sh)
-    })
+    *N.get_or_init(|| parse_memlimit(&std::env::var("JDRUBY_GC_MEMLIMIT").ok()?))
+}
+fn parse_memlimit(s: &str) -> Option<usize> {
+    let s = s.trim().to_ascii_lowercase();
+    let (num, sh) = match s.strip_suffix(['k', 'm', 'g']) {
+        Some(n) => (n, if s.ends_with('k') { 10 } else if s.ends_with('m') { 20 } else { 30 }),
+        None => (s.as_str(), 20),
+    };
+    // A shift silently truncates high bits even in debug builds. Treat an
+    // unrepresentable limit like other malformed settings.
+    num.trim().parse::<usize>().ok().filter(|&n| n != 0)?.checked_mul(1 << sh)
 }
 const MEMLIMIT_MIN_YOUNG: usize = 1 << 20;
+/// The nursery just collected is resident and can be reused. Only the
+/// remaining RSS counts against the budget for the next nursery.
+fn memlimit_budget(limit: usize, rss: usize, nursery: usize) -> (usize, bool) {
+    let non_young = rss.saturating_sub(nursery);
+    (limit.saturating_sub(non_young).max(MEMLIMIT_MIN_YOUNG), rss >= limit - limit / 10)
+}
+
+#[test]
+fn memlimit_parsing_and_nursery_budget() {
+    const MB: usize = 1 << 20;
+    for s in ["128", " 128 M ", "131072k"] {
+        assert_eq!(parse_memlimit(s), Some(128 * MB));
+    }
+    assert_eq!(parse_memlimit("1G"), Some(1024 * MB));
+    for s in ["", "0", "0m", "-1g", "128mb"] {
+        assert_eq!(parse_memlimit(s), None);
+    }
+    assert_eq!(parse_memlimit(&format!("{}g", (usize::MAX >> 30) + 1)), None);
+    assert_eq!(memlimit_budget(100 * MB, 89 * MB, 8 * MB), (19 * MB, false));
+    assert_eq!(memlimit_budget(100 * MB, 90 * MB, 8 * MB), (18 * MB, true));
+    assert_eq!(memlimit_budget(100 * MB, 105 * MB, 8 * MB), (3 * MB, true));
+    assert_eq!(memlimit_budget(100 * MB, 120 * MB, 8 * MB), (MB, true));
+    assert_eq!(memlimit_budget(100 * MB, MB, 8 * MB), (100 * MB, false));
+}
+
 /// Times the process came within 10% of `JDRUBY_GC_MEMLIMIT`.
 pub(crate) static MEMLIMIT_HITS: AtomicU64 = AtomicU64::new(0);
 /// Resident set size of the process in bytes (0 if unknown).
@@ -4450,17 +4368,23 @@ pub(crate) unsafe fn conc_mark(stack: Vec<usize>, ranges: Vec<(usize, usize)>, r
         // (rt24: not under the index read lock: membarrier takes ~0.4 ms
         // and heap growth waited for it)
         drop(guard);
-        fence();
+        let ordered = fence();
         guard = INDEX.read().unwrap_or_else(|e| e.into_inner());
         v.idx = &*guard;
+        if !ordered {
+            // No marker may consume these entries. The next pause takes
+            // the queue back and supplies the synchronization instead.
+            break;
+        }
         core::mem::swap(&mut ready, &mut v.stack);
         v.ranges.append(&mut v.ranges_fresh);
     }
     v.cur = core::ptr::null_mut();
     drop(guard);
     if !v.stack.is_empty() || !v.ranges_fresh.is_empty() {
-        // handed back as ready: fence them first
-        fence();
+        // Handed back as ready only on success. On failure, fence()
+        // disables marker dequeue before this work is published.
+        let _ = fence();
     }
     let mut rest: Vec<usize> = ready.into_iter().map(|p| p as usize).collect();
     rest.extend(v.stack.drain(..).map(|p| p as usize));

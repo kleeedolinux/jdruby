@@ -2995,11 +2995,10 @@ pub fn init() {
             }
             return yield1(th, b, r);
         }
-        if is_string(p) && str_bytes(p).first() == Some(&b'|') {
-            let cmd = str_from_vec(str_bytes(p)[1..].to_vec(), str_enc(p));
-            let mut args = vec![cmd];
-            args.extend_from_slice(&a[1..]);
-            return call_kw(th, vm().c.io, intern("popen"), &args, b, kw);
+        // compat12: Ruby 4.0 removed "|cmd" from Kernel#open (it names a file now), and
+        // a path that is not String-like is a TypeError (FilePathValue), not an fd
+        if !is_string(p) && !respond_to(p, intern("to_path"), true) && !respond_to(p, intern("to_str"), true) {
+            return Err(raise_conv(th, p, "String"));
         }
         // rb_f_open calls rb_io_s_open(rb_cFile) directly, not a redefinable File.open
         // (thor's specs mock File.open and expect Kernel#open to bypass it)

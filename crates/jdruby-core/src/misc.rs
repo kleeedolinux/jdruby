@@ -979,7 +979,8 @@ pub fn init(args: &[String]) {
     });
     // Kernel#__dir__ as a real method (the lowering inlines bare __dir__ except inside eval,
     // which then calls this): dirname of the caller's file, realpath'ed when it exists.
-    def_private(c.kernel, "__dir__", 0, |th, _, _, _| {
+    // (a module function: Kernel.__dir__ is public, compat12)
+    def_mf(c.kernel, "__dir__", 0, |th, _, _, _| {
         let (f, _) = current_location(th);
         if f == "-" || f.starts_with('(') {
             return Ok(Value::NIL);

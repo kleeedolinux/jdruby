@@ -524,8 +524,10 @@ fn i_aref(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         if re.is_nil() {
             return bit_slice(th, s, b, None);
         }
-        let e = expect_int(th, re)? + if ex { 0 } else { 1 };
-        if e < b {
+        let er = expect_int(th, re)?;
+        let e = er + if ex { 0 } else { 1 };
+        // an upper bound below the lower one is ignored (5328[0..-1] == 5328)
+        if e < b || er < b {
             return bit_slice(th, s, b, None);
         }
         return bit_slice(th, s, b, Some(e - b));
@@ -588,6 +590,15 @@ fn i_chr(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let name = crate::string::enc_info(enc).name;
     let invalid = |th: &mut Thread| th.range_error(format!("invalid codepoint 0x{:X} in {}", i, name));
     let b: Vec<u8> = match name {
+        // compat12: CESU-8 writes a supplementary character as two 3-byte surrogates
+        "CESU-8" if (0x10000..=0x10ffff).contains(&i) => {
+            let v = i - 0x10000;
+            let mut out = Vec::with_capacity(6);
+            for s in [0xD800 + (v >> 10), 0xDC00 + (v & 0x3ff)] {
+                out.extend_from_slice(&[0xE0 | (s >> 12) as u8, 0x80 | ((s >> 6) & 0x3f) as u8, 0x80 | (s & 0x3f) as u8]);
+            }
+            out
+        }
         "UTF-8" | "UTF8-MAC" | "CESU-8" => match char::from_u32(i) {
             Some(c) => c.to_string().into_bytes(),
             None if i > 0x10ffff => return Err(th.range_error(format!("{} out of char range", i))),
@@ -1187,6 +1198,13 @@ fn f_divmod(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn f_cmp_op(th: &mut Thread, s: Value, b: Value, name: Value, f: fn(std::cmp::Ordering) -> bool) -> R {
     let x = float_val(s);
+    // compat12: Float vs Integer is exact (rb_integer_float_cmp)
+    if is_integer(b) {
+        return Ok(match int_float_cmp(b, x) {
+            Some(o) => bool_v(f(o.reverse())),
+            None => Value::FALSE,
+        });
+    }
     match num_to_f64(b).or_else(|| typed::<Rat>(b).map(|_| rat_to_f(b))) {
         Some(y) => Ok(match x.partial_cmp(&y) {
             Some(o) => bool_v(f(o)),
@@ -1689,12 +1707,23 @@ pub fn init() {
         let f = float_new(expect_f64(th, s)?);
         call(th, f, sym::DIV, &[a[0]])
     });
+    // compat12: num_sadded (numerics take no singleton methods)
+    def(num, "singleton_method_added", 1, |th, s, a, _| {
+        let n = if is_symbol(a[0]) { sym_str(a[0]).to_string() } else { String::new() };
+        // rb_remove_method_id(rb_singleton_class(x), mid): immediates raise there
+        let sc = singleton_class(th, s)?;
+        if is_symbol(a[0]) && cdata(sc).mtable.remove(&a[0].0).is_some() {
+            vm().method_serial += 1;
+            jdruby_runtime::assume::method_changed(a[0]);
+        }
+        Err(th.type_error(format!("can't define singleton method \"{}\" for {}", n, class_name(obj_class(s)))))
+    });
     def(num, "quo", 1, |th, s, a, _| {
         if is_float(a[0]) {
             return call_str(th, s, "fdiv", &[a[0]]);
         }
         let r = call_str(th, s, "to_r", &[])?;
-        if typed::<Rat>(r).is_none() && !is_integer(r) {
+        if typed::<Rat>(r).is_none() {
             return Err(th.type_error(format!("can't convert {} to Rational ({}#to_r gives {})", class_name(obj_class(s)), class_name(obj_class(s)), class_name(obj_class(r)))));
         }
         call(th, r, sym::DIV, &[a[0]])
@@ -1755,7 +1784,7 @@ pub fn init() {
     def(int, "to_r", 0, |_, s, _, _| Ok(rat_make(big_of(s), BigInt::one())));
     def(int, "numerator", 0, |_, s, _, _| Ok(s));
     def(int, "denominator", 0, |_, _, _, _| Ok(Value::fixnum(1)));
-    def(int, "rationalize", -1, |_, s, _, _| Ok(rat_make(big_of(s), BigInt::one())));
+    def(int, "rationalize", -1, |th, s, a, _| { check_args(th, a, 0, 1)?; Ok(rat_make(big_of(s), BigInt::one())) });
     def(int, "chr", -1, i_chr);
     def(int, "ord", 0, |_, s, _, _| Ok(s));
     def(int, "times", 0, i_times);
@@ -1779,7 +1808,7 @@ pub fn init() {
     def(int, "gcdlcm", 1, |th, s, a, b| { let g = i_gcd(th, s, a, b)?; let l = i_lcm(th, s, a, b)?; Ok(ary_new(vec![g, l])) });
     def(int, "digits", -1, i_digits);
     def(int, "bit_length", 0, i_bit_length);
-    def(int, "size", 0, |_, s, _, _| Ok(Value::fixnum(if s.is_fixnum() { 8 } else { ((big_of(s).bits() + 63) / 64 * 8) as i64 })));
+    def(int, "size", 0, |_, s, _, _| Ok(Value::fixnum(if s.is_fixnum() { 8 } else { ((big_of(s).bits() + 7) / 8) as i64 })));
     def(int, "floor", -1, |th, s, a, _| int_round_digits(th, s, a, 'f'));
     def(int, "ceil", -1, |th, s, a, _| int_round_digits(th, s, a, 'c'));
     def(int, "round", -1, |th, s, a, _| int_round_digits(th, s, a, 'r'));
@@ -1811,7 +1840,21 @@ pub fn init() {
     def_alias(flt, "quo", "fdiv"); // compat11: Float#quo is an alias of fdiv
     def(flt, "%", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Mod, sym::MOD));
     def_alias(flt, "modulo", "%");
-    def(flt, "**", 1, |th, s, a, _| { let y = expect_f64(th, a[0])?; Ok(float_new(float_val(s).powf(y))) });
+    def(flt, "**", 1, |th, s, a, _| {
+        let y = expect_f64(th, a[0])?;
+        let x = float_val(s);
+        // compat12 (flo_pow): a negative base to a non-integer power is Complex
+        // (rb_dbl_complex_new_polar_pi(pow(-x, y), y))
+        if x < 0.0 && y.is_finite() && y.fract() != 0.0 {
+            let cc = const_get_own(vm().c.object, intern("Complex")).unwrap_or(Value::NIL);
+            if cc.truthy() {
+                let r = (-x).powf(y);
+                let t = std::f64::consts::PI * y;
+                return call_str(th, cc, "polar", &[float_new(r), float_new(t)]);
+            }
+        }
+        Ok(float_new(x.powf(y)))
+    });
     def(flt, "pow", 1, |th, s, a, _| { let y = expect_f64(th, a[0])?; Ok(float_new(float_val(s).powf(y))) });
     def(flt, "-@", 0, |_, s, _, _| Ok(float_new(-float_val(s))));
     def(flt, "divmod", 1, f_divmod);
@@ -1860,7 +1903,11 @@ pub fn init() {
     def(flt, "negative?", 0, |_, s, _, _| Ok(bool_v(float_val(s) < 0.0)));
     def(flt, "hash", 0, f_hash);
     def(flt, "eql?", 1, f_eql);
-    def(flt, "coerce", 1, |th, s, a, _| { let y = expect_f64(th, a[0])?; Ok(ary_new(vec![float_new(y), s])) });
+    // num_coerce: other non-Numeric values go through Kernel#Float ("2.5" -> 2.5)
+    def(flt, "coerce", 1, |th, s, a, _| {
+        let y = if is_string(a[0]) { call_str(th, vm().c.kernel, "Float", &[a[0]])? } else { float_new(expect_f64(th, a[0])?) };
+        Ok(ary_new(vec![y, s]))
+    });
     def(flt, "next_float", 0, |_, s, _, _| { let f = float_val(s); Ok(float_new(if f.is_nan() || f == f64::INFINITY { f } else if f == 0.0 { f64::from_bits(1) } else if f > 0.0 { f64::from_bits(f.to_bits() + 1) } else { f64::from_bits(f.to_bits() - 1) })) });
     def(flt, "prev_float", 0, |_, s, _, _| { let f = float_val(s); Ok(float_new(if f.is_nan() || f == f64::NEG_INFINITY { f } else if f == 0.0 { -f64::from_bits(1) } else if f > 0.0 { f64::from_bits(f.to_bits() - 1) } else { f64::from_bits(f.to_bits() + 1) })) });
     for (n, v) in [("INFINITY", f64::INFINITY), ("NAN", f64::NAN), ("EPSILON", f64::EPSILON), ("MAX", f64::MAX), ("MIN", f64::MIN_POSITIVE)] {

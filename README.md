@@ -33,6 +33,13 @@ own low-pause garbage collector (JDGC).
 
 ## Where it stands
 
+On 2026-12-17, the Rails 8.1 development server handled **73.0 requests/s**
+with a profile-guided build, up from 68.2 with the previous release build.
+CRuby 4.0.9 with YJIT handled 65.4. These are medians of three runs with six
+local clients. Peak server RSS was 233–248 MiB with PGO and 197–199 MiB with
+YJIT. The result depends on the workload and build. See the
+[individual runs and build commands](docs/adr/0008-request-cpu-outside-the-collector.md#rails-server-build-2026-12-17).
+
 Measured on 2026-12-15 on one shared 32-vCPU x86-64 Linux machine. These are
 our own benchmarks (`bench/`), run with `tools/bench.py --runs 5`: wall time of
 the whole process including start-up, best of five, output checked against
@@ -113,7 +120,7 @@ library), a C compiler for building C extensions.
 ```sh
 export LLVM_SYS_181_PREFIX=/usr/lib/llvm-18
 cargo build --release
-./target/release/jdruby -e 'puts "hello from #{RUBY_ENGINE} #{RUBY_VERSION}"'
+./target/release/jdruby -e 'puts RUBY_DESCRIPTION'
 ```
 
 The standard library files that JDRuby does not ship itself are read from a
@@ -138,6 +145,8 @@ Useful switches:
 | `JDRUBY_GC_STATS=1` | print collector statistics and pause percentiles at exit |
 | `JDRUBY_MEM_STATS=1` | print a memory breakdown at exit |
 | `JDRUBY_GC_STRESS=1`, `JDRUBY_GC_VERIFY=1`, `JDRUBY_GC_CHECK=1` | collector stress and self-checking modes |
+| `JDRUBY_GC_MEMLIMIT=256m` | soft RSS target for the nursery controller, subject to the live set and non-GC memory |
+| `JDRUBY_GC_CONCURRENT=1` | experimental concurrent marking, with a fallback to paused slices if the process barrier fails |
 | `JDRUBY_RELEASE_HIR=0` | keep the compiler IR of run-once bodies (default: released, rebuilt from source if entered again) |
 | `JDRUBY_PRECOMP=0` / `=path` | do not use / use this precompiled library (see below) |
 
@@ -189,7 +198,7 @@ use it).
   making the result independent of an installed JDRuby and of LLVM is in
   progress.
 - Lower memory use: heap sizing, promotion policy, a smaller object header.
-- Concurrent marking in JDGC.
+- Further validation of concurrent marking in JDGC.
 - The rest of `ruby/spec` and of the Rails test suites.
 - Optional static typing syntax that leaves ordinary Ruby untouched.
 - A faster parser of our own.
