@@ -75,6 +75,8 @@ pub struct ArithSeq {
     pub excl: bool,
     pub from_range: bool,
     pub pct: bool,
+    /// compat11: no step argument was given (inspect omits it, as CRuby).
+    pub nostep: bool,
 }
 impl InlinePayload for ArithSeq {
     const TAG: u8 = 8;
@@ -277,7 +279,7 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
             }
             Err(th.type_error(format!("can't iterate from {}", class_name(obj_class(en_)))))
         }
-        "each" | "map" | "each_with_index" | "each_with_object" | "select" | "reject" | "filter_map" | "flat_map" | "each_entry" | "collect" | "filter" | "sort_by" | "min_by" | "max_by" | "group_by" | "partition" | "each_index" | "reverse_each" | "each_char" | "chars" | "each_codepoint" | "select!" | "filter!" | "reject!" | "keep_if" | "delete_if" | "transform_values" | "transform_values!" | "transform_keys" | "transform_keys!" | "each_pair" | "each_key" | "each_value" | "map!" | "collect!" | "sort_by!" => {
+        "each" | "map" | "each_with_index" | "each_with_object" | "with_index" | "with_object" | "minmax_by" | "select" | "reject" | "filter_map" | "flat_map" | "each_entry" | "collect" | "filter" | "sort_by" | "min_by" | "max_by" | "group_by" | "partition" | "each_index" | "reverse_each" | "each_char" | "chars" | "each_codepoint" | "select!" | "filter!" | "reject!" | "keep_if" | "delete_if" | "transform_values" | "transform_values!" | "transform_keys" | "transform_keys!" | "each_pair" | "each_key" | "each_value" | "map!" | "collect!" | "sort_by!" => {
             if is_array(r) || is_hash(r) || is_string(r) {
                 return call(th, r, sym::SIZE, &[]);
             }
@@ -748,6 +750,18 @@ fn lazy_add(th: &mut Thread, s: Value, op: u8, x: Value) -> R {
 }
 /// Runs the pipeline, calling `sink` for each surviving value (return false to stop).
 fn lazy_run(th: &mut Thread, s: Value, sink: &mut dyn FnMut(&mut Thread, Value) -> R<bool>) -> R<()> {
+    lazy_run_args(th, s, &[], sink)
+}
+/// compat11: map/take_while/drop_while/filter_map see every value of a multi-value yield (CRuby LAZY_MEMO_PACKED)
+/// until a stage replaces the value.
+fn lz_yield(th: &mut Thread, b: Value, v: Value, multi: &Option<Vec<Value>>) -> R {
+    match multi {
+        Some(m) => yield_(th, b, m),
+        None => yield1(th, b, v),
+    }
+}
+/// `eargs` are passed to the source's each (Lazy#force(*args)).
+fn lazy_run_args(th: &mut Thread, s: Value, eargs: &[Value], sink: &mut dyn FnMut(&mut Thread, Value) -> R<bool>) -> R<()> {
     let l = lz(s);
     let (src, ops) = (l.src, l.ops.clone());
     let mut counters: Vec<i64> = vec![0; ops.len()];
@@ -757,29 +771,33 @@ fn lazy_run(th: &mut Thread, s: Value, sink: &mut dyn FnMut(&mut Thread, Value) 
     for (op, _) in ops.iter() {
         ary_push(state, if *op == 9 { hash_new() } else { Value::NIL });
     }
-    crate::enumerable::each_val(th, src, &mut |th, v| {
-        let mut v = v;
+    iterate(th, src, sym::EACH, eargs, &mut |th, args| {
+        let mut v = pack_args(args);
+        let mut multi: Option<Vec<Value>> = if args.len() > 1 { Some(args.to_vec()) } else { None };
         for (i, (op, x)) in ops.iter().enumerate() {
             match op {
-                0 => v = yield1(th, *x, v)?,
+                0 => {
+                    v = lz_yield(th, *x, v, &multi)?;
+                    multi = None;
+                }
                 1 => {
                     if !yield1(th, *x, v)?.truthy() {
-                        return Ok(());
+                        return Ok(Value::NIL);
                     }
                 }
                 2 => {
                     if yield1(th, *x, v)?.truthy() {
-                        return Ok(());
+                        return Ok(Value::NIL);
                     }
                 }
                 3 => {
-                    if !yield1(th, *x, v)?.truthy() {
+                    if !lz_yield(th, *x, v, &multi)?.truthy() {
                         return Err(iter_break(th, Value::NIL));
                     }
                 }
                 4 => {
-                    if dropping[i] && yield1(th, *x, v)?.truthy() {
-                        return Ok(());
+                    if dropping[i] && lz_yield(th, *x, v, &multi)?.truthy() {
+                        return Ok(Value::NIL);
                     }
                     dropping[i] = false;
                 }
@@ -790,16 +808,17 @@ fn lazy_run(th: &mut Thread, s: Value, sink: &mut dyn FnMut(&mut Thread, Value) 
                     counters[i] += 1;
                 }
                 6 => {
-                    let r = yield1(th, *x, v)?;
+                    let r = lz_yield(th, *x, v, &multi)?;
+                    multi = None;
                     if !r.truthy() {
-                        return Ok(());
+                        return Ok(Value::NIL);
                     }
                     v = r;
                 }
                 7 => {
                     if counters[i] < x.as_fixnum() {
                         counters[i] += 1;
-                        return Ok(());
+                        return Ok(Value::NIL);
                     }
                 }
                 8 => {
@@ -809,6 +828,7 @@ fn lazy_run(th: &mut Thread, s: Value, sink: &mut dyn FnMut(&mut Thread, Value) 
                     let idx = int_binop(th, IntOp::Add, off, fix(counters[i]))?;
                     counters[i] += 1;
                     if blk.is_nil() {
+                        multi = None;
                         v = ary_new(vec![v, idx]);
                     } else {
                         yield_(th, blk, &[v, idx])?;
@@ -818,13 +838,13 @@ fn lazy_run(th: &mut Thread, s: Value, sink: &mut dyn FnMut(&mut Thread, Value) 
                     let k = if x.is_nil() { v } else { yield1(th, *x, v)? };
                     let seen = ary_ref(state)[i];
                     if hash_get(th, seen, k)?.is_some() {
-                        return Ok(());
+                        return Ok(Value::NIL);
                     }
                     hash_set(th, seen, k, Value::TRUE)?;
                 }
                 10 => {
                     if v.is_nil() {
-                        return Ok(());
+                        return Ok(Value::NIL);
                     }
                 }
                 11 => {
@@ -844,16 +864,18 @@ fn lazy_run(th: &mut Thread, s: Value, sink: &mut dyn FnMut(&mut Thread, Value) 
                         ary_push(row, item);
                     }
                     counters[i] += 1;
+                    multi = None;
                     v = row;
                 }
                 12 | 13 => {
                     let (pat, blk) = (ary_ref(*x)[0], ary_ref(*x)[1]);
                     let m = call(th, pat, intern("==="), &[v])?.truthy();
                     if m != (*op == 12) {
-                        return Ok(());
+                        return Ok(Value::NIL);
                     }
                     if !blk.is_nil() {
                         v = yield1(th, blk, v)?;
+                        multi = None;
                     }
                 }
                 _ => {}
@@ -868,7 +890,7 @@ fn lazy_run(th: &mut Thread, s: Value, sink: &mut dyn FnMut(&mut Thread, Value) 
                 return Err(iter_break(th, Value::NIL));
             }
         }
-        Ok(())
+        Ok(Value::NIL)
     })?;
     Ok(())
 }
@@ -888,12 +910,12 @@ fn to_sym_arg(th: &mut Thread, v: Value) -> R<Value> {
     let i = inspect_str(th, v)?;
     Err(th.type_error(format!("{} is not a symbol nor a string", i)))
 }
-fn lazy_to_a(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+fn lazy_to_a(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let out = ary_new(vec![]);
     if lz(s).ops.iter().any(|(o, x)| *o == 5 && x.as_fixnum() == 0) {
         return Ok(out);
     }
-    lazy_run(th, s, &mut |_, v| {
+    lazy_run_args(th, s, a, &mut |_, v| {
         ary_push(out, v);
         Ok(true)
     })?;
@@ -915,6 +937,12 @@ fn lazy_first(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     })
 }
 fn lazy_each(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
+    // compat11: no stages: the source's yields reach the block unpacked (multi-value yields)
+    if lz(s).ops.is_empty() && !lz(s).src.is_nil() && !b.is_nil() {
+        let src = lz(s).src;
+        call_blk(th, src, sym::EACH, _a, b)?;
+        return Ok(s);
+    }
     lazy_run(th, s, &mut |th, v| {
         yield1(th, b, v)?;
         Ok(true)
@@ -1070,11 +1098,16 @@ fn lazy_flat_src_each(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
 // ---- ArithmeticSequence ---------------------------------------------------------------------
 pub fn arith_seq(beg: Value, end: Value, step: Value, excl: bool, from_range: bool) -> Value {
     let c = const_get_own(vm().c.enumerator, intern("ArithmeticSequence")).unwrap();
-    inline_new(c, Kind::Enumerator, ArithSeq { beg, end, step, excl, from_range, pct: false })
+    inline_new(c, Kind::Enumerator, ArithSeq { beg, end, step, excl, from_range, pct: false, nostep: false })
 }
 pub fn arith_seq_pct(beg: Value, end: Value, step: Value, excl: bool) -> Value {
     let v = arith_seq(beg, end, step, excl, true);
     aseq(v).pct = true;
+    v
+}
+/// compat11: mark a sequence as built without an explicit step.
+pub fn arith_seq_nostep(v: Value) -> Value {
+    aseq(v).nostep = true;
     v
 }
 fn aseq(v: Value) -> &'static mut ArithSeq {
@@ -1158,7 +1191,15 @@ fn as_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let bs = inspect_str(th, b)?;
     let es = if e.is_nil() { String::new() } else { inspect_str(th, e)? };
     let ss = inspect_str(th, st)?;
-    Ok(str_from(if fr { format!("(({}{}{}).{}({}))", bs, if ex { "..." } else { ".." }, es, if q.pct { "%" } else { "step" }, ss) } else { format!("({}.step({}, {}))", bs, if e.is_nil() { "nil".to_string() } else { es }, ss) }))
+    let ns = q.nostep;
+    Ok(str_from(if fr {
+        let r = format!("({}{}{})", bs, if ex { "..." } else { ".." }, es);
+        if ns { format!("({}.step)", r) } else { format!("({}.{}({}))", r, if q.pct { "%" } else { "step" }, ss) }
+    } else if ns {
+        format!("({}.step({}))", bs, if e.is_nil() { "nil".to_string() } else { es })
+    } else {
+        format!("({}.step({}, {}))", bs, if e.is_nil() { "nil".to_string() } else { es }, ss)
+    }))
 }
 
 pub fn init() {
@@ -1266,7 +1307,7 @@ pub fn init() {
     def(lzc, "uniq", 0, |th, s, _, b| lazy_add(th, s, 9, b));
     def(lzc, "size", 0, |th, s, _, _| {
         let l = lz(s);
-        if l.src.is_nil() || !l.ops.iter().all(|(o, _)| matches!(o, 0 | 5 | 8 | 11)) {
+        if l.src.is_nil() || !l.ops.iter().all(|(o, _)| matches!(o, 0 | 5 | 7 | 8 | 11)) {
             return Ok(Value::NIL);
         }
         let ops = l.ops.clone();
@@ -1280,6 +1321,11 @@ pub fn init() {
         for (o, x) in ops {
             if o == 5 && !sz.is_nil() && call(th, x, intern("<"), &[sz])?.truthy() {
                 sz = x;
+            }
+            // compat11 lazy_drop_size: max(receiver size - n, 0)
+            if o == 7 && !sz.is_nil() {
+                let d = call(th, sz, sym::MINUS, &[x])?;
+                sz = if call(th, d, sym::LT, &[Value::fixnum(0)])?.truthy() { Value::fixnum(0) } else { d };
             }
         }
         Ok(sz)
@@ -1320,14 +1366,15 @@ pub fn init() {
     def(lzc, "to_enum", -1, lte);
     def(lzc, "enum_for", -1, lte);
     def(lzc, "to_a", 0, lazy_to_a);
-    def(lzc, "force", 0, lazy_to_a);
+    def(lzc, "force", -1, lazy_to_a);
     def(lzc, "each", 0, lazy_each);
     def(lzc, "lazy", 0, |_, s, _, _| Ok(s));
-    def(lzc, "eager", 0, |th, s, _, _| { let a = lazy_to_a(th, s, &[], Value::NIL)?; make_enum(th, a, sym::EACH, vec![], Value::NIL) });
+    def(lzc, "eager", 0, |th, s, _, _| make_enum(th, s, sym::EACH, vec![], Value::NIL)); // compat11: no enumeration until used
     def(lzc, "inspect", 0, |th, s, _, _| { let src = lz(s).src; if src.is_nil() { return Ok(str_from("#<Enumerator::Lazy: uninitialized>")); } Ok(str_from(format!("#<Enumerator::Lazy: {}>", inspect_str(th, src)?))) });
     let asc = define_class_under(e, "ArithmeticSequence", e);
     undef_method(singleton_class_of(asc).unwrap(), sym::NEW);
-    undef_method(singleton_class_of(asc).unwrap(), intern("allocate"));
+    // compat11: CRuby rb_undef_alloc_func: allocate exists and raises TypeError
+    def_s(asc, "allocate", 0, |th, s, _, _| Err(th.type_error(format!("allocator undefined for {}", class_name(s)))));
     def(asc, "each", 0, as_each);
     def(asc, "inspect", 0, as_inspect);
     def(asc, "to_s", 0, as_inspect);
@@ -1349,6 +1396,13 @@ pub fn init() {
         Ok(bool_v(x1 == x2 && rb_eq(th, b1, b2)? && rb_eq(th, e1, e2)? && rb_eq(th, s1, s2)?))
     });
     def(asc, "exclude_end?", 0, |_, s, _, _| Ok(bool_v(aseq(s).excl)));
+    // compat11: hash from begin, end, step and exclude_end? (CRuby arith_seq_hash)
+    def(asc, "hash", 0, |th, s, _, _| {
+        let q = aseq(s);
+        let (b, e, st, x) = (q.beg, q.end, q.step, q.excl);
+        let a = ary_new(vec![bool_v(x), b, e, st]);
+        call(th, a, intern("hash"), &[])
+    });
     def(asc, "size", 0, as_size);
     def(asc, "next", 0, |th, s, _, _| { let _ = s; Err(th.raise(vm().c.not_implemented_error, "ArithmeticSequence#next is not supported yet")) });
 }

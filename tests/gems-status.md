@@ -103,6 +103,21 @@ Run on the box with `tools/gemtest.sh <gem> [version]` (one gem) or
 | debug | 1.11.2 | ok (mkmf, after ruby/debug.h debug inspector in jdruby-capi debug.rs) | (loaded by Rails apps' Gemfile, require "debug/prelude") | not smoked | - | - |
 | pg | 1.7.1 | **fails**: extconf.rb finds no libpq (no headers/packages on the box, not installable here) | - | - | blocker: libpq | - |
 
+## Gems (compat11, 2026-12-17, final binary ~/compat11w/bin4 c4026768, logs ~/compat11w/logs/final-4)
+
+- redis-server CAN be built without sudo: redis 8.12.2 from download.redis.io built with
+  `make BUILD_TLS=no MALLOC=libc` in ~/compat11w/redis-src (only the redisearch module fails;
+  the server builds). `tools/compat11_redis_smoke.sh` starts it on port 28501, runs
+  redis-client 0.31 (call/pipelined/multi), redis 6.1 and sidekiq 8.1.8 (perform_async +
+  Sidekiq::Queue) under CRuby (~/cmp1) and jdruby, stops it: SAME (pipe size 8192). The gems'
+  own suites were not run against it (redis-client's needs toxiproxy and several servers).
+- rspec-support EncodedString cause fixed in the core: "\x80" is invalid Emacs-Mule now
+  (string.rs MbKind::EmacsMule; valid_encoding?, scrub, encode(invalid: :replace)). The
+  rspec-support suite itself was not rerun.
+- Symbol#to_proc#parameters is [[:req], [:rest]] (proc_.rs); visibility already matched.
+- Not done: TLS session resumption in lib/openssl.rb (puma ssl_session 8 E), sqlite3's
+  TracePoint :c_call failure.
+
 ## Gem suites + Rails (compat10, 2026-12-17, final binary ~/compat10w/bin5 15664fdf, logs ~/compat10w/logs/final-5)
 
 One frozen binary for every row (`tools/compat10_final.sh 5 <test_ractor.rb>`; gem home
@@ -110,7 +125,26 @@ One frozen binary for every row (`tools/compat10_final.sh 5 <test_ractor.rb>`; g
 fork/pipe suites (`pipe_size=`): it fell from 65536 to 8192 during this run (other processes
 on the box), so the puma/rspec-core rows below are NOT comparable with 64 KiB runs.
 
-ROWS_PLACEHOLDER
+| suite | CRuby 4.0.9 | compat9 bin4 | compat10 bin5 | note |
+|---|---|---|---|---|
+| nokogiri | 1 F 4 E | 2 F 0 E | 2 F 0 E | jd-only: html4 SAX `Parser::ENCODINGS` deprecation warning (deprecated constant reached through a subclass: fixed in the tree after bin5, runtime entry.rs) |
+| oj (SEED=7) | 30 F 18 E | 31 F 19 E | 31 F 19 E | test_range_object: oj's test helper keys on the first word of RUBY_DESCRIPTION ("jdruby"), jdruby's Oj output equals CRuby's (naming question for the lead) |
+| sqlite3 | 0 F | 1 F | 1 F | (unchanged) |
+| bcrypt / rake / dry-types / minitest | 0 | 0 | 0 | - |
+| msgpack | 475 ex 13 F | 473 ex 13 F | 473 ex 13 F | (unchanged) |
+| rspec-support / -expectations / -mocks | 0 / 0 / 2 F | 1 / 0 / 2 | 1 / 0 / 2 | rspec-support: EncodedString with Emacs-Mule ("\x80" counts as valid in jdruby) |
+| rspec-core | timeout (rc 124, 1129 ex at kill) | timeout | timeout (both sides) | pipe_size 8192 at start, 65536 at end: not comparable |
+| nio4r x3 | 112 ex 0 F | = | = | - |
+| puma (68 files) | see log | as compat9 | same rows as compat9 except test_puma_server 1 F (test_request_body_wait: 702 ms < 900 ms under load 15-18) and test_integration_pumactl 2 F (control_unparsed_request in development: passed on rerun; prune_bundler 1 F as before) | pipe_size 65536 at start, 8192 at end |
+| puma test_integration_ssl_session | 0 | 8 E | 8 E | no TLS session resumption in lib/openssl.rb / tls.rs (open) |
+| Rails 12 components (sqlite3) | - | AS 1F, AV 12E, AP 3F/3E, AC 1E, AR 0F/2E, RT 1F, AST 1E, ATX 12E | same | identical rows (rails-suite-c10f5) |
+| activerecord PostgreSQL | 0 | 0F 1E | 0F 1E (56 files, 776 runs) | range_test RubyVM::AbstractSyntaxTree (unchanged) |
+| sinatra v4.2.2 own suite | 986 runs 0 F 3 E | not run | 993 runs 0 F 3 E | see below |
+| bootstraptest test_ractor (tools/compat7_btest.rb) | 115/154 | 77/154 | 77/154 | Ractor isolation work not done this round |
+
+Gate on bin5: conform 288/288 at tiers 0/1/2 and with JDRUBY_GC_STRESS=1 at tiers 1/2, stdlib
+206/206, native 26/26, capi 13/13, openssl 13, gem_rails_app cold and warm fails: 0. Crash
+campaign app_flow 100: 0 bad, 0 crashes (load 14).
 
 Real test suites run this round: sinatra v4.2.2 (`tools/compat10_gem_suite.sh`, test/*_test.rb
 without the integration tests, which need sinatra-contrib's runner; rack-protection/lib and

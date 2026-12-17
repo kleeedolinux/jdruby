@@ -312,6 +312,9 @@ fn a_fetch(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         Some(v) => Ok(v),
         None => {
             if b.truthy() {
+                if a.len() > 1 {
+                    crate::kernel::warn_at_caller(th, "block supersedes default value argument", false)?;
+                }
                 return yield1(th, b, a[0]);
             }
             if a.len() > 1 {
@@ -365,6 +368,7 @@ fn a_lshift(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(s)
 }
 fn a_pop(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    check_args(th, a, 0, 1)?;
     modify(th, s)?;
     match take_n(th, a)? {
         None => Ok(ary(s).pop().unwrap_or(Value::NIL)),
@@ -376,6 +380,7 @@ fn a_pop(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
 }
 fn a_shift(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    check_args(th, a, 0, 1)?;
     modify(th, s)?;
     match take_n(th, a)? {
         None => Ok(if ary(s).is_empty() { Value::NIL } else { ary(s).remove(0) }),
@@ -770,7 +775,6 @@ fn a_delete_if(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     Ok(s)
 }
 fn a_delete(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
-    modify(th, s)?;
     let mut found = Value::UNDEF;
     let mut keep = Vec::new();
     for v in ary(s).clone() {
@@ -780,7 +784,11 @@ fn a_delete(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
             keep.push(v);
         }
     }
-    ary_replace(s, keep);
+    // compat11: a frozen Array raises only when something would be deleted
+    if !found.is_undef() {
+        modify(th, s)?;
+        ary_replace(s, keep);
+    }
     if found.is_undef() {
         return if b.truthy() { yield1(th, b, a[0]) } else { Ok(Value::NIL) };
     }
@@ -1210,7 +1218,9 @@ fn a_values_at(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn a_assoc(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     for v in ary(s).clone() {
-        if is_array(v) && len(v) > 0 && rb_eq(th, ary(v)[0], a[0])? {
+        // compat11: elements are converted with to_ary (rb_check_array_type)
+        let Some(v) = check_ary(th, v)? else { continue };
+        if len(v) > 0 && rb_eq(th, ary(v)[0], a[0])? {
             return Ok(v);
         }
     }
@@ -1218,7 +1228,9 @@ fn a_assoc(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn a_rassoc(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     for v in ary(s).clone() {
-        if is_array(v) && len(v) > 1 && rb_eq(th, ary(v)[1], a[0])? {
+        // compat11: elements are converted with to_ary (rb_check_array_type)
+        let Some(v) = check_ary(th, v)? else { continue };
+        if len(v) > 1 && rb_eq(th, ary(v)[1], a[0])? {
             return Ok(v);
         }
     }

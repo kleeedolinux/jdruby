@@ -66,7 +66,8 @@ pub fn method_object(th: &mut Thread, recv: Value, name: Value, public_only: boo
     match find_method_at_caller(th, class_of(recv), name) {
         Some(me) if !public_only || rme(me).visi == Visi::Public => Ok(inline_new(vm().c.method, Kind::Method, MethodObj { recv, me, name, bound: true })),
         _ => {
-            if call(th, recv, sym::RESPOND_TO_MISSING, &[name, Value::TRUE])?.truthy() {
+            if call(th, recv, sym::RESPOND_TO_MISSING, &[name, bool_v(!public_only)])?.truthy() {
+                // (compat11: public_method asks respond_to_missing? with include_all = false)
                 let me = me_new(class_of(recv), name, MeKind::Builtin, Visi::Public);
                 rme(me).rfn = Some(|th, s, a, b| {
                     let me = frame_me(th.frame());
@@ -595,7 +596,8 @@ pub fn init() {
     }
     let c = &vm().c;
     let p = c.proc_;
-    undef_method(singleton_class_of(p).unwrap(), sym::ALLOCATE);
+    // compat11: rb_undef_alloc_func (allocate raises TypeError, not NoMethodError)
+    def_s(p, "allocate", 0, |th, s, _, _| Err(th.type_error(format!("allocator undefined for {}", class_name(s)))));
     def_s(p, "new", -1, |th, s, a, b| {
         if b.is_nil() {
             return Err(th.arg_error("tried to create Proc object without a block"));
@@ -624,7 +626,7 @@ pub fn init() {
         ("to_proc", 0, |_, s, _, _| Ok(s)),
         ("lambda?", 0, |_, s, _, _| Ok(bool_v(rproc(s).lambda))),
         ("arity", 0, |_, s, _, _| Ok(Value::fixnum(proc_arity(s) as i64))),
-        ("parameters", -1, |th, s, a, _| { let (_, kw) = kwargs(th, a); let l = kw_get(th, kw, "lambda")?.map_or(rproc(s).lambda, |v| v.truthy()); Ok(params_list(rproc(s).meta, l)) }),
+        ("parameters", -1, |th, s, a, _| { let (_, kw) = kwargs(th, a); let l = kw_get(th, kw, "lambda")?.map_or(rproc(s).lambda, |v| v.truthy()); if rproc(s).meta.is_null() && rproc(s).native.is_some() && rproc(s).arity == -2 { return Ok(ary_new(vec![ary_new(vec![intern("req")]), ary_new(vec![intern("rest")])])); } Ok(params_list(rproc(s).meta, l)) }), // compat11: Symbol#to_proc (arity -2): [[:req], [:rest]]
         // compat9: outer locals the block uses (lowering), for Ractor.new's isolation check
         ("__jd_outer_vars", 0, |_, s, _, _| Ok(ary_new(proc_outer_names(rproc(s).meta).iter().map(|n| intern(n)).collect()))),
         ("curry", -1, p_curry),

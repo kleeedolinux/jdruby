@@ -22,8 +22,16 @@ fn h_init(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         rhash(s).h.default = arg(&a, 0);
         wb(s, arg(&a, 0));
     }
-    let _ = kw;
-    Ok(Value::NIL)
+    // compat11: only capacity: is accepted; initialize returns self
+    if let Some(h) = kw {
+        for (k, _) in hash_pairs(h) {
+            if !(is_symbol(k) && sym_str(k) == "capacity") {
+                let ks = inspect_str(th, k)?;
+                return Err(th.arg_error(format!("unknown keyword: {}", ks)));
+            }
+        }
+    }
+    Ok(s)
 }
 fn h_s_aref(th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
     let h = hash_new_class(c);
@@ -143,6 +151,9 @@ fn h_fetch(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         return Ok(v);
     }
     if b.truthy() {
+        if a.len() > 1 {
+            crate::kernel::warn_at_caller(th, "block supersedes default value argument", false)?;
+        }
         return yield1(th, b, a[0]);
     }
     if a.len() > 1 {
@@ -482,7 +493,9 @@ fn h_to_h(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     let h = hash_new();
     for (k, v) in hash_pairs(s) {
         let p = yield_pair2(th, b, k, v)?;
-        let p = expect_ary(th, p)?;
+        let Some(p) = check_ary(th, p)? else {
+            return Err(th.type_error(format!("wrong element type {} (expected array)", class_name(obj_class(p)))));
+        };
         if ary(p).len() != 2 {
             return Err(th.arg_error(format!("element has wrong array length (expected 2, was {})", ary(p).len())));
         }
@@ -762,7 +775,7 @@ pub fn init() {
         ("filter_map", 0, h_filter_map),
         ("map", 0, h_map),
         ("collect", 0, h_map),
-        ("rehash", 0, |th, s, _, _| { hash_rehash(th, s)?; Ok(s) }),
+        ("rehash", 0, |th, s, _, _| { modify(th, s)?; hash_rehash(th, s)?; Ok(s) }),
         ("compact", 0, |th, s, _, _| {
             let h = hash_new();
             if rhash(s).h.cmp_id {
@@ -783,7 +796,16 @@ pub fn init() {
         ("sum", -1, |th, s, a, b| { let arr = h_to_a(th, s, &[], Value::NIL)?; call_blk(th, arr, intern("sum"), a, b) }),
         ("flatten", -1, |th, s, a, _| { let pairs = ary_new(vec![]); for (k, v) in hash_pairs(s) { ary_push(pairs, k); ary_push(pairs, v); } let d = if a.is_empty() { 1 } else { expect_int(th, a[0])? }; if d - 1 > 0 { return call_str(th, pairs, "flatten", &[Value::fixnum(d - 1)]); } if d < 0 { return call_str(th, pairs, "flatten", &[]); } Ok(pairs) }),
         ("rassoc", 1, |th, s, a, _| { for (k, v) in hash_pairs(s) { if rb_eq(th, v, a[0])? { return Ok(ary_new(vec![k, v])); } } Ok(Value::NIL) }),
-        ("assoc", 1, |th, s, a, _| Ok(match hash_get(th, s, a[0])? { Some(v) => ary_new(vec![a[0], v]), None => Value::NIL })),
+        // compat11: the first pair whose key == the argument (CRuby rb_hash_assoc), stored key
+        ("assoc", 1, |th, s, a, _| {
+            for (k, v) in hash_pairs(s) {
+                let eq = k == a[0] || rb_eq(th, k, a[0])?;
+                if eq {
+                    return Ok(ary_new(vec![k, v]));
+                }
+            }
+            Ok(Value::NIL)
+        }),
         ("deconstruct_keys", 1, |_, s, _, _| Ok(s)),
     ] {
         def(hc, n, ar, f);

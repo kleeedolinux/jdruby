@@ -1175,7 +1175,8 @@ fn decode(m: &Module, fi: usize) -> Code {
                 }
                 Inst::Send { dst, recv, name, args, blk, flags } => {
                     let nm = rt::sym::sym_str(m.syms[name.0 as usize]);
-                    let plain = blk.is_none() && !flags.splat && !flags.kwargs;
+                    // compat11: an fcall (self[k] op= v) keeps the visibility-free send path
+                    let plain = blk.is_none() && !flags.splat && !flags.kwargs && !flags.fcall;
                     if let (Some(k), true) = (op_kind(nm, args.len()), plain) {
                         Op::Bin(k, *dst, *recv, args[0])
                     } else if nm == "[]=" && args.len() == 2 && plain {

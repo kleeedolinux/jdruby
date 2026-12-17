@@ -38,6 +38,42 @@ All 1241 files of the main set load and pass under the reference: 18374 examples
 0 failures, 0 errors. Specs guarded out for 4.0 / linux by `ruby_version_is` /
 `platform_is` are not run by either side and not counted.
 
+## compat11 round (2026-12-17: c11a..c11d = ~/compat11w/bin0..bin3, c11f4 = ~/compat11w/bin4 final, md5 c4026768)
+
+Same tools as compat10 (copies: `tools/compat11_hist.py`, `tools/compat11_spec1.sh`,
+`tools/compat11_cmp.sh`); `python3 tools/compat11_causes.py <jd.json> <ref.json> [prefix]` lists
+every file with a gap and its failure causes. Final run: `tools/compat11_final.sh 4`.
+
+| set | CRuby | compat10 c10f5 (bin5) | compat11 c11a (tree at start) | compat11 c11f4 (bin4) |
+|---|---|---|---|---|
+| main (1241 files) | 18374 | 18011 (98.0%) | 18023 (98.1%) | 18109 (98.6%) |
+| widened (2448 files) | 14250 | 13545 (95.1%) | 13548 (95.1%) | 13629 (95.6%) |
+
+Fixed (tests/lang/compat11_*.rb and tests/stdlib/compat11_*.rb, equal to CRuby at tiers 0/2):
+Enumerator::Lazy multi-value yields (map/take_while/drop_while/filter_map, Lazy#each), force
+args, drop size, eager; ArithmeticSequence inspect/hash/allocate; with_index/with_object/
+minmax_by sizes; Kernel#Array, clone(freeze:), public_method, __method__/__callee__ through
+send/eval, singleton_class of fstrings, Process.exit!/abort; Module hooks method_removed/
+method_undefined, class_variables(false), module_eval arity, public_instance_method,
+included_modules, append_features frozen; Hash assoc/initialize/new kw/rehash/fetch warn/
+to_h; Array assoc/rassoc/delete/fetch/pop/shift; Range eql?/inspect/last; Proc.allocate;
+Regexp.last_match args, aliases (Regexp.escape, Float#quo, nil/false#^); MatchData names/
+named_captures(symbolize_names:); String UTF-8 invalid-sequence lengths, ord, index $~,
+casecmp? folding, partition/rpartition, allocate/force_encoding("internal"), unpack offset,
+Emacs-Mule and GBK/Big5/GB18030 validity + scrub/encode replace; Symbol#inspect of ASCII
+symbols; to_set(klass); self[k] op= v with private []/[]= (lowering + interp); __dir__ for -e;
+Coverage.result stop/clear; Time exact offsets, deconstruct_keys, +/- via #to_r, <=>,
+US-ASCII to_s/inspect/zone; ObjectSpace.trace_object_allocations (Class#new objects);
+Marshal.dump depth limit and port checks; Thread.ignore_deadlock/allocate/fetch; IO.try_convert.
+
+Open (main): core/kernel 38 (eval/binding/lambda literal-block, require/load paths),
+core/string 22 (encoding compatibility errors), core/enumerator 20 (next_values/peek_values
+need unpacked args, Product/Chain details), core/module 20 (autoload threads, prepend chains,
+private/public toggle inside eval), core/regexp 14 (Onigmo error messages, timeouts),
+language singleton_class hierarchy of metaclasses, defined?/yield in eval. Widened: Coverage
+branches/methods modes and CRuby's line-event set (80), Time zone objects and sub-second
+Rational offsets (54), IO (48), Thread (39).
+
 ## compat10 round (2026-12-17: c10a..c10d = ~/compat10w/bin1..bin4, c10f5 = ~/compat10w/bin5 final, md5 15664fdf)
 
 Gap histogram per directory (CRuby passed - JDRuby passed): `python3 tools/compat10_hist.py

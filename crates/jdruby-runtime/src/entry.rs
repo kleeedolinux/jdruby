@@ -293,7 +293,13 @@ pub unsafe extern "C" fn jd_rt_cvar_get(th: *mut ThreadHead, fr: *mut Frame, nam
     }
     match cvar_lookup_checked(th, k, name) {
         Err(_) => Value::UNDEF,
-        Ok(Some((_, v))) => v,
+        Ok(Some((owner, v))) => {
+            // compat11: non-main Ractors can not read unshareable class variables
+            if crate::vm::ractor_seen() && crate::vm::ractor_iso_check(th, 0, owner, name, v).is_err() {
+                return Value::UNDEF;
+            }
+            v
+        }
         Ok(None) => {
             raise_name_error(th, format!("uninitialized class variable {} in {}", sym_str(name), class_name(k)), name, k);
             Value::UNDEF
@@ -477,6 +483,13 @@ pub unsafe extern "C" fn jd_rt_const_get(th: *mut ThreadHead, fr: *mut Frame, na
         }
     }
     let r = unr(const_get_lexical(t(th), fr, name));
+    // compat11: with Ractors, every read is checked and nothing is cached
+    if crate::vm::ractor_seen() {
+        if !r.is_undef() && crate::vm::ractor_iso_check(t(th), 1, rcref(const_cref(fr)).klass, name, r).is_err() {
+            return Value::UNDEF;
+        }
+        return r;
+    }
     if !cache.is_null() && !r.is_undef() && !rcref(cref_of(fr)).dynamic && vm().const_serial == serial && !autoloads_active() {
         (*cache).words = [serial, r.0];
     }
@@ -484,6 +497,13 @@ pub unsafe extern "C" fn jd_rt_const_get(th: *mut ThreadHead, fr: *mut Frame, na
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_const_get_from(th: *mut ThreadHead, base: Value, name: Value) -> Value {
+    if crate::vm::ractor_seen() {
+        let v = const_get_from_slow(th, base, name);
+        if !v.is_undef() && crate::vm::ractor_iso_check(t(th), 1, base, name, v).is_err() {
+            return Value::UNDEF;
+        }
+        return v;
+    }
     if let Some(v) = gconst_hit(base, name, 1) {
         return v;
     }
@@ -600,6 +620,13 @@ unsafe fn const_get_from_slow(th: *mut ThreadHead, base: Value, name: Value) -> 
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_const_get_top(th: *mut ThreadHead, name: Value) -> Value {
     let obj = vm().c.object;
+    if crate::vm::ractor_seen() {
+        let v = const_get_top_slow(th, name);
+        if !v.is_undef() && crate::vm::ractor_iso_check(t(th), 1, obj, name, v).is_err() {
+            return Value::UNDEF;
+        }
+        return v;
+    }
     if let Some(v) = gconst_hit(obj, name, 2) {
         return v;
     }
@@ -663,6 +690,9 @@ pub unsafe extern "C" fn jd_rt_const_set(th: *mut ThreadHead, fr: *mut Frame, ba
         return Value::UNDEF;
     }
     if const_redefine_warn(th, k, name).is_err() {
+        return Value::UNDEF;
+    }
+    if crate::vm::ractor_seen() && crate::vm::ractor_iso_check(th, 2, k, name, val).is_err() {
         return Value::UNDEF;
     }
     const_set(k, name, val);
@@ -1102,6 +1132,14 @@ pub fn fstring_intern(s: Value, cap: usize) -> Option<Value> {
     m.insert((rstr(f).s.to_vec(), enc), f);
     unsafe { (*(&raw mut FSTRING_ROOTS)).push(f) };
     Some(f)
+}
+/// compat11: is `s` the fstring-table entry for its content (a deduplicated String)?
+pub fn is_fstring(s: Value) -> bool {
+    let m = unsafe { &*(&raw const FSTRINGS) };
+    match m.as_ref() {
+        Some(m) => m.get(&(rstr(s).s.to_vec(), str_enc(s))) == Some(&s),
+        None => false,
+    }
 }
 /// Interned frozen String for a `frozen_string_literal` literal: the same
 /// object for equal content and encoding (CRuby fstring table).

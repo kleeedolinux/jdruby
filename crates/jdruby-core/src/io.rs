@@ -3338,7 +3338,18 @@ pub fn init() {
     def_s(vm().c.kernel, "select", -1, s_select);
     def_s(ioc, "copy_stream", -1, s_copy_stream);
     def_s(ioc, "sysopen", -1, |th, _, a, _| { let p = path_arg(th, a[0])?; let md = mode_arg(th, a.get(1).copied(), None, "r")?; let perm = if a.len() > 2 { expect_int(th, a[2])? as u32 } else { 0o666 }; let fd = sys_open(th, &p, &md, perm)?; sys::set_cloexec(fd, false); Ok(fix(fd as i64)) });
-    def_s(ioc, "try_convert", 1, |th, _, a, _| { if io(a[0]).is_some() { return Ok(a[0]); } Ok(call_opt(th, a[0], intern("to_io"), &[])?.unwrap_or(Value::NIL)) });
+    def_s(ioc, "try_convert", 1, |th, _, a, _| {
+        if io(a[0]).is_some() {
+            return Ok(a[0]);
+        }
+        let r = call_opt(th, a[0], intern("to_io"), &[])?.unwrap_or(Value::NIL);
+        // compat11: rb_check_convert_type: a non-IO result is a TypeError
+        if !r.is_nil() && io(r).is_none() {
+            let (c, rc) = (class_name(obj_class(a[0])), class_name(obj_class(r)));
+            return Err(th.type_error(format!("can't convert {} to IO ({}#to_io gives {})", c, c, rc)));
+        }
+        Ok(r)
+    });
     def_s(ioc, "popen", -1, crate::process::popen);
     // File
     def_private(fc, "initialize", -1, file_initialize);

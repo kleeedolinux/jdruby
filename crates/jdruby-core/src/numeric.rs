@@ -711,7 +711,8 @@ fn n_step(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         if num_to_f64(st) == Some(0.0) && !is_float(st) {
             return Err(th.arg_error("step can't be 0"));
         }
-        return Ok(crate::enumerator::arith_seq(s, lim, st, false, false));
+        let q = crate::enumerator::arith_seq(s, lim, st, false, false);
+        return Ok(if a.len() < 2 && kw.is_none() { crate::enumerator::arith_seq_nostep(q) } else { q });
     }
     if num_step && (is_float(s) || is_float(lim) || is_float(st)) {
         let (x, step) = (expect_f64(th, s)?, expect_f64(th, st)?);
@@ -1603,6 +1604,9 @@ pub fn init() {
                 if f == Value::FALSE {
                     return Err(th.arg_error(format!("can't unfreeze {}", class_name(obj_class(s)))));
                 }
+                if !(f.is_nil() || f == Value::TRUE) {
+                    return Err(th.arg_error(format!("unexpected value for freeze: {}", class_name(obj_class(f)))));
+                }
             }
         }
         Ok(s)
@@ -1803,8 +1807,8 @@ pub fn init() {
     def(flt, "-", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Sub, sym::MINUS));
     def(flt, "*", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Mul, sym::MUL));
     def(flt, "/", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Div, sym::DIV));
-    def(flt, "quo", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Div, sym::DIV));
     def(flt, "fdiv", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Div, sym::DIV));
+    def_alias(flt, "quo", "fdiv"); // compat11: Float#quo is an alias of fdiv
     def(flt, "%", 1, |th, s, a, _| f_arith(th, s, a[0], IntOp::Mod, sym::MOD));
     def_alias(flt, "modulo", "%");
     def(flt, "**", 1, |th, s, a, _| { let y = expect_f64(th, a[0])?; Ok(float_new(float_val(s).powf(y))) });

@@ -441,6 +441,11 @@ fn k_array(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
         if is_array(x) {
             return Ok(x);
         }
+        // compat11: rb_check_to_array: a non-nil non-Array result is a TypeError
+        if !x.is_nil() {
+            let (c, xc) = (class_name(obj_class(v)), class_name(obj_class(x)));
+            return Err(th.type_error(format!("can't convert {} to Array ({}#to_a gives {})", c, c, xc)));
+        }
     }
     Ok(ary_new(vec![v]))
 }
@@ -797,8 +802,31 @@ fn k_caller(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     Ok(ary_collect(all.into_iter().skip(start).take(n).map(str_from)))
 }
 fn k_method_name(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
-    let me = frame_me(caller_frame(th));
+    let me = method_name_me(th);
     Ok(if is_internal(me, INT_ME) { rme(me).orig_name } else { Value::NIL })
+}
+/// compat11: the method entry __method__/__callee__ report: frames of send/__send__/
+/// public_send and of eval strings are looked through (CRuby skips C frames).
+fn method_name_me(th: &Thread) -> Value {
+    let is_b = |me: Value, names: &[&str]| is_internal(me, INT_ME) && rme(me).kind == MeKind::Builtin && names.iter().any(|n| *n == sym_str(rme(me).name));
+    let mut fr = caller_frame(th);
+    for _ in 0..8 {
+        if fr.is_null() {
+            return Value::NIL;
+        }
+        let me = frame_me(fr);
+        let prev = unsafe { (*fr).prev };
+        if is_b(me, &["send", "__send__", "public_send"]) {
+            fr = prev;
+            continue;
+        }
+        if me.is_nil() && !prev.is_null() && is_b(frame_me(prev), &["eval"]) {
+            fr = unsafe { (*prev).prev };
+            continue;
+        }
+        return me;
+    }
+    Value::NIL
 }
 // Deadlines (Timeout.timeout without threads): a stack of [monotonic_deadline, exception]
 // pairs in the hidden global `$%deadlines`; blocking waits (sleep, IO.select ...) stop at
@@ -1322,6 +1350,11 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
             }
         }
         None => {
+            // cpx7: CRuby rb_str_dup_m: a bare String (class String itself, no ivars)
+            // is duplicated without initialize_dup / initialize_copy, even redefined
+            if kind_of_heap(v) == Kind::String as u8 && class_of(v) == vm().c.string && jdruby_runtime::class::ivar_list(v).is_empty() {
+                return Ok(n);
+            }
             // cg27: the default Kernel#initialize_dup only calls initialize_copy:
             // call that directly (Rails: ~770k dup per server run, two lookups
             // each). Not while c_call/c_return are traced (the event would go).
@@ -1332,6 +1365,24 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
                 && !trace_on(trace_ev::C_CALL | trace_ev::C_RETURN)
                 && find_method(class_of(n), idup).is_some_and(|me| rme(me).kind == MeKind::Builtin && rme(me).owner == vm().c.kernel);
             let fast_me = if fast { find_method(class_of(n), sym::INITIALIZE_COPY) } else { None };
+            // cpx6: the builtin initialize_copy of String / Array and Kernel's default
+            // have nothing left to do on the copy made above (String#initialize_copy
+            // = replace even un-shared the copy-on-write dup and copied the bytes
+            // twice): not called. cpx7: default OFF (JDRUBY_DUP_SKIP_ICOPY=1 enables):
+            // -195 instr per Object#dup, but no gain on the fixed Rails load (46.98 M/req
+            // both ways) once bare String#dup skips initialize_copy as CRuby does (above)
+            static SK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let fast_me = match fast_me {
+                Some(me) if *SK.get_or_init(|| std::env::var("JDRUBY_DUP_SKIP_ICOPY").is_ok_and(|v| v == "1")) && rme(me).kind == MeKind::Builtin => {
+                    let (o, k) = (rme(me).owner, kind_of_heap(v));
+                    let c = &vm().c;
+                    if (o == c.string && k == Kind::String as u8) || (o == c.array && k == Kind::Array as u8) || (o == c.kernel && (k == Kind::Object as u8 || k == Kind::String as u8 || k == Kind::Array as u8)) {
+                        return Ok(n);
+                    }
+                    Some(me)
+                }
+                x => x,
+            };
             match fast_me {
                 Some(me) => {
                     let _g = root_scope();
@@ -1352,6 +1403,11 @@ fn k_dup(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 fn k_clone(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (_, kw) = kwargs(th, a);
     let fr = kw_get(th, kw, "freeze")?;
+    if let Some(v) = fr {
+        if !(v.is_nil() || v == Value::TRUE || v == Value::FALSE) {
+            return Err(th.arg_error(format!("unexpected value for freeze: {}", class_name(obj_class(v)))));
+        }
+    }
     if !s.is_heap() || is_bignum(s) || is_float(s) {
         if fr == Some(Value::FALSE) {
             return Err(th.arg_error(format!("can't unfreeze {}", class_name(obj_class(s)))));
@@ -1501,6 +1557,10 @@ fn k_untrace_var(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 }
 fn k_singleton_class(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     if is_bignum(s) || is_float(s) {
+        return Err(th.type_error("can't define singleton"));
+    }
+    // compat11: a deduplicated (fstring) String has no singleton class
+    if is_string(s) && is_frozen(s) && jdruby_runtime::entry::is_fstring(s) {
         return Err(th.type_error("can't define singleton"));
     }
     // a singleton class of a chilled String unchills it (CRuby chilled_string_warn)
@@ -2538,7 +2598,7 @@ pub fn init() {
         ("caller", -1, k_caller),
         ("__method__", 0, k_method_name),
         ("__callee__", 0, |th, _, _, _| {
-            let me = frame_me(caller_frame(th));
+            let me = method_name_me(th);
             Ok(if is_internal(me, INT_ME) { rme(me).name } else { Value::NIL })
         }),
         ("sleep", -1, k_sleep),
@@ -2601,6 +2661,9 @@ pub fn init() {
         def(cl, "^", 1, xor_op);
         def(cl, "===", 1, k_equal);
     }
+    // compat11: NilClass#^ and FalseClass#^ are aliases of #| (same result for nil/false)
+    def_alias(n, "^", "|");
+    def_alias(f, "^", "|");
     for cl in [n, t, f] {
         undef_method(singleton_class_of(cl).unwrap(), sym::NEW);
     }

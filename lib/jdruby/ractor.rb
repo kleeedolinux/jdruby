@@ -8,12 +8,12 @@
 # PARALLEL. A block using outer locals raises CRuby's "can not isolate a Proc" ArgumentError
 # (compat9: names recorded by lowering, Proc#__jd_outer_vars).
 class Ractor
-  class Error < StandardError; end
+  class Error < RuntimeError; end
   class RemoteError < Error
     attr_reader :ractor
   end
   class ClosedError < StopIteration; end
-  class IsolationError < ArgumentError; end
+  class IsolationError < Error; end
   class MovedError < Error; end
   class UnsafeError < Error; end
   # what the sender's object becomes after send(obj, move: true) (CRuby ractor.c)
@@ -29,6 +29,9 @@ class Ractor
   @warned = false
   @live = 0
   class << self
+    # compat11: Ractor.allocate / #dup / #clone raise as CRuby (rb_undef_alloc_func)
+    alias __jd_alloc allocate # :nodoc:
+    def allocate = raise(TypeError, "allocator undefined for Ractor")
     attr_reader :mutex # :nodoc:
     def __next_id # :nodoc:
       @mutex.synchronize { @next_id += 1 }
@@ -66,14 +69,15 @@ class Ractor
       Kernel.warn("Ractor API is experimental and may change in future versions of Ruby.", uplevel: 1, category: :experimental)
     end
     loc = caller_locations(1, 1).first
-    r = allocate.__send__(:__init, __next_id, name, loc && "#{loc.path}:#{loc.lineno}")
+    r = __jd_alloc.__send__(:__init, __next_id, name, loc && "#{loc.path}:#{loc.lineno}")
     args = args.map { |a| Ractor.__copy(a) }
     __live(1)
     r.instance_variable_set(:@__thread, Thread.new do
       Thread.current.thread_variable_set(:__jd_ractor, r)
       Fiber[:__jd_ractor] = r
       begin
-        r.instance_variable_set(:@__value, Ractor.__copy(r.instance_exec(*args, &block)))
+        # (compat11: the value is moved to the successor, not copied: same object)
+        r.instance_variable_set(:@__value, r.instance_exec(*args, &block))
         r.__send__(:__finish, :exited)
       rescue Exception => e # rubocop:disable Lint/RescueException
         r.instance_variable_set(:@__exc, e)
@@ -99,7 +103,9 @@ class Ractor
   end
   private :__finish
 
-  MAIN = allocate.__send__(:__init, 1, nil, nil)
+  MAIN = __jd_alloc.__send__(:__init, 1, nil, nil)
+  def dup = raise(TypeError, "allocator undefined for Ractor")
+  def clone(freeze: nil) = raise(TypeError, "allocator undefined for Ractor")
   def self.current
     t = Thread.current
     t.thread_variable_get(:__jd_ractor) || Fiber[:__jd_ractor] || MAIN
@@ -109,6 +115,26 @@ class Ractor
     return if (Thread.current.thread_variable_get(:__jd_ractor) || Fiber[:__jd_ractor]).nil?
     bt = caller(1).reject { |l| l.start_with?(__FILE__) }
     raise Ractor::IsolationError, "can not access global variable #{name} from non-main Ractor", bt
+  end
+  # :nodoc: compat11, runtime vm.rs ractor_iso_check: kind 0 class variable read, 1 constant
+  # read, 2 constant write from a non-main Ractor with an unshareable value
+  def self.__jd_iso_check(kind, base, name, val)
+    return if (Thread.current.thread_variable_get(:__jd_ractor) || Fiber[:__jd_ractor]).nil?
+    return if shareable?(val)
+    # the standard IOs (and ENV) are per-Ractor / special in CRuby
+    return if kind == 1 && %i[STDIN STDOUT STDERR ENV ARGF].include?(name)
+    # require/load from a Ractor runs as on the main Ractor in CRuby 4.0
+    return if caller_locations.any? { |l| (lb = l.label.to_s).include?("<top (required)>") || lb.end_with?("#require", "#require_relative", "#load") }
+    bt = caller(1).reject { |l| l.start_with?(__FILE__) }
+    case kind
+    when 0
+      raise Ractor::IsolationError, "can not access class variables from non-main Ractors (#{name} from #{base})", bt
+    when 1
+      owner = ([base] + base.ancestors + [Object]).find { |m| m.const_defined?(name, false) } || base
+      raise Ractor::IsolationError, "can not access non-shareable objects in constant #{owner}::#{name} by non-main Ractor.", bt
+    else
+      raise Ractor::IsolationError, "can not set constants with non-shareable objects by non-main Ractors", bt
+    end
   end
   def self.main = MAIN
   def self.main? = current.equal?(MAIN)
@@ -140,6 +166,7 @@ class Ractor
       when Struct then o.each_pair { |k, v| n[k] = cp.(v) }
       end
       o.instance_variables.each { |iv| n.instance_variable_set(iv, cp.(o.instance_variable_get(iv))) }
+      n.freeze if o.frozen? # compat11: the copy of a frozen object is frozen (elements as they are)
       n
     end
     cp.(obj)
@@ -170,6 +197,7 @@ class Ractor
     def send(obj, move: false)
       raise Ractor::ClosedError, "The port was already closed" if @closed
       c = Ractor.__copy(obj)
+      c.freeze if move && obj.frozen? # compat11: a moved object keeps its frozen state
       # move: the receiver gets the object, the sender's reference becomes a MovedObject
       ObjectSpace.__jd_move(obj, Ractor::MovedObject) if move && !c.equal?(obj)
       @q << c
@@ -189,7 +217,8 @@ class Ractor
   end
 
   def default_port
-    Ractor.mutex.synchronize { @__default_port ||= Port.allocate.tap { |p| p.__send__(:__own, self) } }
+    # compat11: the port of a terminated Ractor is closed (send raises Ractor::ClosedError)
+    Ractor.mutex.synchronize { @__default_port ||= Port.allocate.tap { |p| p.__send__(:__own, self); p.close if @__status == "terminated" } }
   end
   class Port
     def __own(r) # :nodoc:
@@ -227,6 +256,10 @@ class Ractor
   end
   def value
     raise Ractor::Error, "Ractor#value cannot be called on the main Ractor" if equal?(MAIN)
+    # compat11: the first Ractor taking the value is its only successor
+    me = Ractor.current
+    ok = Ractor.mutex.synchronize { (@__taker ||= me).equal?(me) }
+    raise Ractor::Error, "Only the successor ractor can take a value" unless ok
     join
     @__value
   end
@@ -244,7 +277,7 @@ class Ractor
       @__status == "terminated"
     end
     port.send(@__exc ? :aborted : :exited) if done
-    true
+    !done # compat11: false for an already terminated Ractor (CRuby)
   end
   def unmonitor(port)
     Ractor.mutex.synchronize { @__monitors.delete(port) }
@@ -270,19 +303,23 @@ class Ractor
 
   def self.shareable_proc(self: nil, &b)
     raise ArgumentError, "tried to create Proc object without a block" unless b
-    make_shareable(b)
+    make_shareable(b, __jd_self: false)
   end
   def self.shareable_lambda(self: nil, &b)
     raise ArgumentError, "tried to create Proc object without a block" unless b
-    make_shareable(lambda(&b))
+    make_shareable(lambda(&b), __jd_self: false)
   end
 
   def self.[](k) = current.__send__(:__locals)[k.to_sym]
   def self.[]=(k, v)
     current.__send__(:__locals)[k.to_sym] = v
   end
-  def [](k) = __locals[k.to_sym]
+  def [](k)
+    raise Ractor::Error, "Cannot get ractor local storage for non-current ractor" unless equal?(Ractor.current)
+    __locals[k.to_sym]
+  end
   def []=(k, v)
+    raise Ractor::Error, "Cannot set ractor local storage for non-current ractor" unless equal?(Ractor.current)
     __locals[k.to_sym] = v
   end
   def __locals = (@__locals ||= {}) # :nodoc:
@@ -293,7 +330,7 @@ class Ractor
   end
 
   # Deep-freezes obj (CRuby rb_ractor_make_shareable); copy: true deep-copies first.
-  def self.make_shareable(obj, copy: false)
+  def self.make_shareable(obj, copy: false, __jd_self: true)
     obj = Marshal.load(Marshal.dump(obj)) if copy && !shareable?(obj)
     seen = {}.compare_by_identity
     stack = [obj]
@@ -302,6 +339,11 @@ class Ractor
       next if seen[o] || o.is_a?(Module) || o.is_a?(Ractor) || o.is_a?(Ractor::Port)
       seen[o] = true
       case o
+      when Proc
+        rs = __jd_self ? (o.binding.receiver rescue nil) : nil
+        raise Ractor::IsolationError, "Proc's self is not shareable: #{o.inspect}" unless shareable?(rs)
+      when Method
+        raise Ractor::Error, "can not make shareable object for #{o.inspect} because it refers unshareable objects" unless shareable?(o.receiver)
       when Array then stack.concat(o)
       when Hash
         o.each_pair { |k, v| stack << k << v }
@@ -314,6 +356,27 @@ class Ractor
     end
     obj
   end
+
+  # :nodoc: compat11: a non-main Ractor sees only shareable objects in ObjectSpace.each_object
+  ObjectSpace.singleton_class.prepend(Module.new do
+    def each_object(*a, &b)
+      return super if b.nil? || Ractor.main?
+      super(*a) { |o| b.call(o) if Ractor.shareable?(o) }
+    end
+  end)
+
+  # :nodoc: compat11: trap from a non-main Ractor needs an isolated handler (CRuby)
+  module TrapIsolation
+    def trap(*a, &b)
+      if b && !Ractor.main? && !(outer = b.__jd_outer_vars).empty?
+        raise ArgumentError, "can not isolate a Proc because it accesses outer variables (#{outer.join(", ")})."
+      end
+      super
+    end
+    private :trap
+  end
+  Kernel.prepend(TrapIsolation)
+  Signal.singleton_class.prepend(TrapIsolation)
 
   def self.shareable?(obj)
     # Ractors and ports are shareable by definition

@@ -183,6 +183,12 @@ impl Re {
     /// matches bytes (binary).
     pub fn for_enc(&self, enc: u64) -> (&Regex, bool, i64) {
         let kind = self.opts >> LIT_ENC_SHIFT & 0xf;
+        // cpx6: a UTF-8 / US-ASCII subject (nearly every match) is neither wide, nor
+        // Japanese multibyte, nor single-byte: the answer of the code below without
+        // its encoding-name comparisons (84 instructions per match)
+        if enc == ENC_UTF8 || enc == ENC_ASCII {
+            return (&self.re, self.opts & OPT_N != 0, kind);
+        }
         if let Some(wk) = wide_kind(enc).filter(|_| xenc(self.opts) == Some(enc)) {
             // UTF-16/32 regexp on a string of that encoding: Onigmo's own wide encoding
             if let Some(r) = self.wide.get_or_init(|| compile_wide(&self.src, self.opts, wk)) {
@@ -575,6 +581,12 @@ fn enc_match_check(th: &mut Thread, rr: &Re, s: Value) -> R<()> {
     if se == ree {
         return Ok(());
     }
+    // cpx6: UTF-8 / US-ASCII subject (ASCII-compatible, not dummy) and a US-ASCII
+    // regexp (never fixed): Ok below, decided here without the table lookups.
+    // (cpx7: was any regexp without the OPT_FIXED bit: missed /é/ and /\xE3/n)
+    if ree == ENC_ASCII && rr.opts & OPT_FIXED == 0 && (se == ENC_UTF8 || se == ENC_ASCII) {
+        return Ok(());
+    }
     let n = |e: u64| crate::string::enc_msg_name(e);
     let err = |th: &mut Thread| -> Exc { th.raise(crate::string::compat_error_class(), format!("incompatible encoding regexp match ({} regexp with {} string)", n(ree), n(se))) };
     let si = crate::string::enc_info(se);
@@ -584,7 +596,8 @@ fn enc_match_check(th: &mut Thread, rr: &Re, s: Value) -> R<()> {
     if !si.ascii && !si.dummy {
         return Err(err(th));
     }
-    if rr.opts & OPT_FIXED == 0 {
+    // cpx7: fixed as #fixed_encoding? says (/é/, /\xE3/n carry no OPT_FIXED bit)
+    if !re_fixed(rr) {
         return Ok(());
     }
     let ascii7 = si.ascii && rstr(s).s.is_ascii();
@@ -595,7 +608,9 @@ fn enc_match_check(th: &mut Thread, rr: &Re, s: Value) -> R<()> {
         // a fixed UTF-8 / BINARY regexp still matches strings of compatible content
         // (jdruby keeps no coderange: only clear encoding conflicts raise)
         let k = (rr.opts >> LIT_ENC_SHIFT) & 0xf;
-        if xenc(rr.opts).is_some() || k == 2 || k == 3 {
+        // cpx7: a fixed regexp against non-ASCII content of another encoding
+        // raises too (rb_reg_prepare_enc: enc != reg enc and cr != 7BIT)
+        if xenc(rr.opts).is_some() || k == 2 || k == 3 || !ascii7 {
             return Err(err(th));
         }
     }
@@ -690,6 +705,23 @@ pub fn re_test(th: &mut Thread, r: Value, s: Value, pos: usize) -> R<bool> {
     let rr = re(r);
     enc_match_check(th, rr, s)?;
     let (rx, binary, kind) = rr.for_enc(str_enc(s));
+    // cpx6: a test needs no group spans: search with a NULL region (no
+    // onig_region_clear / resize per call). JDRUBY_RE_TEST_NOREGION=0: old.
+    static NR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (cpx7: behind re_fast(), which also applies JDRUBY_ONIG_STACK_SAVE before
+    // the first search)
+    if re_fast() && *NR.get_or_init(|| std::env::var("JDRUBY_RE_TEST_NOREGION").as_deref() != Ok("0")) {
+        use onig::EncodedChars;
+        let eb = enc_bytes_k(b, binary, kind);
+        // the onig crate's Regex is a single OnigRegex pointer (asserted at onig_find)
+        let raw = unsafe { *(rx as *const Regex as *const onig_sys::OnigRegex) };
+        if eb.encoding() != unsafe { onig_sys::onig_get_encoding(raw) } {
+            return Ok(false);
+        }
+        let (beg, end) = (eb.start_ptr(), eb.limit_ptr());
+        let r = unsafe { onig_sys::onig_search(raw, beg, end, beg.add(pos), end, std::ptr::null_mut(), 0) };
+        return Ok(r >= 0);
+    }
     Ok(onig_find(rx, enc_bytes_k(b, binary, kind), pos, b.len(), false, |_| ()).is_some())
 }
 /// Anchored match at byte `pos`.
@@ -1220,11 +1252,14 @@ fn m_captures(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let n = md(s).regs().len();
     Ok(ary_collect((1..n).map(|i| md_group(s, i))))
 }
-fn m_named_captures(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+fn m_named_captures(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    // compat11: named_captures(symbolize_names: true)
+    let (_, kw) = kwargs(th, a);
+    let symk = kw_get(th, kw, "symbolize_names")?.is_some_and(|v| v.truthy());
     let h = hash_new();
     for (n, i) in md(s).names().to_vec() {
         let v = md_group(s, i);
-        let k = str_from(&n);
+        let k = if symk { intern(&n) } else { str_from(&n) };
         if v.truthy() || hash_get(th, h, k)?.is_none() {
             hash_set(th, h, k, v)?;
         }
@@ -1337,10 +1372,25 @@ pub fn init() {
         Err(th.type_error("already initialized regexp"))
     });
     def_s(r, "compile", -1, r_new);
-    def_s(r, "escape", 1, |th, _, a, _| { let s = if a[0].is_static_sym() { str_from(sym_str(a[0])) } else { expect_str(th, a[0])? }; let e = escape(&rstr(s).s); let enc = if e.is_ascii() && crate::string::enc_info(str_enc(s)).ascii { ENC_ASCII } else { str_enc(s) }; Ok(str_from_vec(e, enc)) });
     def_s(r, "quote", 1, |th, _, a, _| { let s = if a[0].is_static_sym() { str_from(sym_str(a[0])) } else { expect_str(th, a[0])? }; let e = escape(&rstr(s).s); let enc = if e.is_ascii() && crate::string::enc_info(str_enc(s)).ascii { ENC_ASCII } else { str_enc(s) }; Ok(str_from_vec(e, enc)) });
+    def_alias(singleton_class_of(r).unwrap(), "escape", "quote"); // compat11: an alias, as CRuby
     def_s(r, "union", -1, r_union);
-    def_s(r, "last_match", -1, |th, _, a, _| { let m = last_match(th); if a.is_empty() || m.is_nil() { Ok(m) } else { call(th, m, sym::AREF, a) } });
+    def_s(r, "last_match", -1, |th, _, a, _| {
+        check_args(th, a, 0, 1)?;
+        let m = last_match(th);
+        if a.is_empty() {
+            return Ok(m);
+        }
+        // compat11: the argument is checked even without a match (match_backref_number)
+        if !(is_symbol(a[0]) || is_string(a[0])) {
+            let i = expect_int(th, a[0])?;
+            return if m.is_nil() { Ok(Value::NIL) } else { call(th, m, sym::AREF, &[fix(i)]) };
+        }
+        if m.is_nil() {
+            return Ok(Value::NIL);
+        }
+        call(th, m, sym::AREF, a)
+    });
     for (n, v) in [("IGNORECASE", OPT_I), ("EXTENDED", OPT_X), ("MULTILINE", OPT_M), ("FIXEDENCODING", OPT_FIXED), ("NOENCODING", OPT_N)] {
         const_set(r, intern(n), Value::fixnum(v));
     }
@@ -1490,7 +1540,8 @@ pub fn init() {
         if g.is_nil() { return Ok(Value::NIL); }
         Ok(usz(String::from_utf8_lossy(&rstr(g).s).chars().count()))
     });
-    def(m, "names", 0, |_, s, _, _| Ok(ary_collect(md(s).names().iter().map(|(n, _)| str_from(n)))));
+    // compat11: each name once (duplicate group names)
+    def(m, "names", 0, |_, s, _, _| { let mut v: Vec<String> = Vec::new(); for (n, _) in md(s).names().iter() { if !v.contains(n) { v.push(n.clone()); } } Ok(ary_collect(v.into_iter().map(str_from))) });
     def(m, "pre_match", 0, m_pre);
     def(m, "post_match", 0, m_post);
     def(m, "begin", 1, m_begin);

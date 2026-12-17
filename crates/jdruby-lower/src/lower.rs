@@ -2008,6 +2008,9 @@ impl<'pr> Lower<'pr> {
         }
         let (rn, wn) = (self.sym(b"[]"), self.sym(b"[]="));
         let Args { regs, flags, blk, .. } = a;
+        // compat11: `self[k] op= v` ignores visibility (receiver self: an fcall, as CRuby)
+        let self_recv = recv.as_ref().map(|x| x.as_self_node().is_some()).unwrap_or(true);
+        let flags = CallFlags { fcall: flags.fcall || self_recv, ..flags };
         self.op_assign(
             op,
             value,
@@ -2676,7 +2679,8 @@ impl<'pr> Lower<'pr> {
         if name == b"freeze" && n.arguments().is_none() && n.block().is_none() && recv_node.as_ref().is_some_and(|r| r.as_string_node().is_some()) {
             return self.send(recv, b"-@", vec![]);
         }
-        if name == b"__dir__" && recv_node.is_none() && n.arguments().is_none() && n.block().is_none() && self.fs[0].f.kind != FuncKind::Eval {
+        if name == b"__dir__" && recv_node.is_none() && n.arguments().is_none() && n.block().is_none() && self.fs[0].f.kind != FuncKind::Eval && std::path::Path::new(&self.file).exists() {
+            // (compat11: not for -e / missing files: Kernel#__dir__ answers "." there)
             // Kernel#__dir__ == File.dirname(File.realpath(__FILE__))
             let file = self.const_top(b"File");
             let mut fname = self.file.clone();

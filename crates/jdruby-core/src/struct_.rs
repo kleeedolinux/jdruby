@@ -543,6 +543,14 @@ pub fn init_data() {
     def(d, "inspect", 0, d_inspect);
     def(d, "to_s", 0, d_inspect);
     def(d, "with", -1, d_with);
+    // cpx7: CRuby rb_data_init_copy: the copy (dup too) is frozen like the original
+    def_private(d, "initialize_copy", 1, |th, s, a, _| {
+        if s != a[0] && obj_class(s) != obj_class(a[0]) {
+            return Err(th.type_error("initialize_copy should take same class object"));
+        }
+        freeze(s);
+        Ok(s)
+    });
     unsafe { jdruby_runtime::obj::STRUCT_SET_HOOK = Some(struct_set_raw) };
 }
 /// RSTRUCT_SET from C: writes member `i` directly (CRuby writes the T_STRUCT slot; frozen

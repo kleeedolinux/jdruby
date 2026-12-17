@@ -684,6 +684,25 @@ fn gvar_resolve(name: Value) -> u64 {
 /// variable $x from non-main Ractor"). Globals with hooks ($stdout, $~ ...) are Ractor-local.
 pub static RACTOR_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static RACTOR_GV_HOOK: std::sync::OnceLock<fn(&mut Thread, Value) -> R<()>> = std::sync::OnceLock::new();
+/// compat11: isolation checks of non-main Ractors once a Ractor exists (kind 0 class variable
+/// read, 1 constant read, 2 constant write; `base` the owner, `v` the value): the hook
+/// (jdruby-core misc.rs -> Ractor.__jd_iso_check) raises Ractor::IsolationError.
+pub static RACTOR_ISO_HOOK: std::sync::OnceLock<fn(&mut Thread, u8, Value, Value, Value) -> R<()>> = std::sync::OnceLock::new();
+#[inline]
+pub fn ractor_seen() -> bool {
+    RACTOR_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cold]
+pub fn ractor_iso_check(th: &mut Thread, kind: u8, base: Value, name: Value, v: Value) -> R<()> {
+    // immediates, classes/modules and frozen plain Strings are shareable: no Ruby call
+    if !v.is_heap() || is_class_or_module(v) || (is_string(v) && is_frozen(v) && ivar_list(v).is_empty()) {
+        return Ok(());
+    }
+    match RACTOR_ISO_HOOK.get() {
+        Some(f) => f(th, kind, base, name, v),
+        None => Ok(()),
+    }
+}
 #[cold]
 fn ractor_gv_check(th: &mut Thread, name: Value) -> R<()> {
     let s = sym_str(name);

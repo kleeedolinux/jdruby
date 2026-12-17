@@ -842,7 +842,7 @@ pub fn init() {
     // caller's Thread::Backtrace::Location objects; returns nil.
     def_s(tc, "each_caller_location", -1, |th, _, a, b| {
         if !b.truthy() {
-            return Err(th.raise(vm().c.local_jump_error, "no block given (yield)"));
+            return Err(th.raise(vm().c.local_jump_error, "no block given"));
         }
         let start = match a.first() { Some(&v) if !v.is_nil() => expect_int(th, v)?.max(0) as usize, _ => 1 };
         let n = match a.get(1) { Some(&v) if !v.is_nil() => expect_int(th, v)?.max(0) as usize, _ => usize::MAX };
@@ -868,6 +868,10 @@ pub fn init() {
     def_s(tc, "abort_on_exception=", 1, |_, c, a, _| { ivar_set_raw(c, intern("__abort_all"), a[0]); Ok(a[0]) });
     def_s(tc, "report_on_exception", 0, |_, c, _, _| { let v = ivar_get(c, intern("__report_all")); Ok(bool_v(v.is_nil() || v.truthy())) });
     def_s(tc, "report_on_exception=", 1, |_, c, a, _| { ivar_set_raw(c, intern("__report_all"), a[0]); Ok(a[0]) });
+    // compat11: Thread.ignore_deadlock accessor; Thread.allocate raises (rb_undef_alloc_func)
+    def_s(tc, "ignore_deadlock", 0, |_, c, _, _| Ok(bool_v(ivar_get(c, intern("__ignore_deadlock")).truthy())));
+    def_s(tc, "ignore_deadlock=", 1, |_, c, a, _| { ivar_set_raw(c, intern("__ignore_deadlock"), a[0]); Ok(a[0]) });
+    def_s(tc, "allocate", 0, |th, c, _, _| Err(th.type_error(format!("allocator undefined for {}", class_name(c)))));
     def_s(tc, "handle_interrupt", -1, |th, _, _, b| call_proc(th, b, &[], Value::NIL));
     def_s(tc, "pending_interrupt?", -1, |_, _, _, _| Ok(Value::FALSE));
     def(tc, "join", -1, t_join);
@@ -877,7 +881,7 @@ pub fn init() {
     def(tc, "status", 0, |th, s, _, _| { spin_yield(th, s)?; Ok(t_status_v(s)) });
     def(tc, "[]", 1, |th, s, a, _| { let k = tl_key(th, a[0])?; Ok(hash_get(th, tlocals(s), k)?.unwrap_or(Value::NIL)) });
     def(tc, "[]=", 2, |th, s, a, _| { let k = tl_key(th, a[0])?; tl_frozen(th, s)?; hash_set(th, tlocals(s), k, a[1])?; Ok(a[1]) });
-    def(tc, "fetch", -1, |th, s, a, b| { if a.is_empty() || a.len() > 2 { return Err(raise_argc(th, a.len(), 1, 2isize)); } let k = tl_key(th, a[0])?; match hash_get(th, tlocals(s), k)? { Some(v) => Ok(v), None if b.truthy() => yield1(th, b, k), None if a.len() > 1 => Ok(a[1]), None => { let e = exc_new(vm().c.key_error, &format!("key not found: {}", inspect_str(th, k)?)); Err(raise_value(th, e)) } } });
+    def(tc, "fetch", -1, |th, s, a, b| { if a.is_empty() || a.len() > 2 { return Err(raise_argc(th, a.len(), 1, 2isize)); } let k = tl_key(th, a[0])?; match hash_get(th, tlocals(s), k)? { Some(v) => Ok(v), None if b.truthy() => { if a.len() > 1 { crate::kernel::warn_at_caller(th, "block supersedes default value argument", false)?; } yield1(th, b, k) } None if a.len() > 1 => Ok(a[1]), None => { let e = exc_new(vm().c.key_error, &format!("key not found: {}", inspect_str(th, k)?)); Err(raise_value(th, e)) } } });
     def(tc, "key?", 1, |th, s, a, _| { let k = tl_key(th, a[0])?; Ok(bool_v(hash_get(th, tlocals(s), k)?.is_some())) });
     def(tc, "keys", 0, |th, s, _, _| call_str(th, tlocals(s), "keys", &[]));
     def(tc, "thread_variable_get", 1, |th, s, a, _| { let k = tl_key(th, a[0])?; let h = iv(s, "__tvars"); if !is_hash(h) { return Ok(Value::NIL); } Ok(hash_get(th, h, k)?.unwrap_or(Value::NIL)) });

@@ -57,7 +57,8 @@ fn deprecated(k: Value, name: Value) -> bool {
 pub(crate) unsafe fn scoped_miss(th: *mut ThreadHead, base: Value, name: Value, c: *mut ScopedIc) -> Value {
     let s0 = serial();
     let v = rt::jd_rt_const_get_from(th, base, name);
-    if !v.is_undef() && serial() == s0 && plain(base, name, true).is_some_and(|p| p.0 == v.0) && !deprecated(base, name) {
+    // compat11: no caching once a Ractor exists (runtime checks every read)
+    if !v.is_undef() && !rt::vm::ractor_seen() && serial() == s0 && plain(base, name, true).is_some_and(|p| p.0 == v.0) && !deprecated(base, name) {
         *c = [s0, base.0, v.0];
     }
     v
@@ -76,7 +77,7 @@ pub(crate) unsafe fn top_miss(th: *mut ThreadHead, name: Value, c: *mut rt::Slot
     let s0 = serial();
     let v = rt::jd_rt_const_get_top(th, name);
     let obj = rt::vm().c.object;
-    if !v.is_undef() && v.0 != 0 && serial() == s0 && plain(obj, name, false).is_some_and(|p| p.0 == v.0) && !deprecated(obj, name) {
+    if !v.is_undef() && v.0 != 0 && !rt::vm::ractor_seen() && serial() == s0 && plain(obj, name, false).is_some_and(|p| p.0 == v.0) && !deprecated(obj, name) {
         (*c).words = [s0, v.0];
     }
     v

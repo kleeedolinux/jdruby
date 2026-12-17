@@ -177,6 +177,7 @@ fn m_include(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(s)
 }
 fn m_append_features(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    crate::util::frozen_check(th, a[0])?; // compat11: rb_include_module checks the target first
     include_module(th, a[0], s)?;
     Ok(s)
 }
@@ -224,7 +225,7 @@ fn m_include_p(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(bool_v(s != a[0] && ancestors(s).contains(&a[0])))
 }
 fn m_included_modules(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    Ok(ary_new(ancestors(s).iter().copied().filter(|&m| is_module(m)).collect()))
+    Ok(ary_new(ancestors(s).iter().copied().filter(|&m| is_module(m) && m != s).collect()))
 }
 fn instance_methods_of(s: Value, inherit: bool, want: &dyn Fn(Visi) -> bool) -> Value {
     let mut seen = std::collections::HashSet::new();
@@ -289,6 +290,19 @@ fn m_protected_method_defined(th: &mut Thread, s: Value, a: &[Value], _b: Value)
 }
 fn m_instance_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = expect_sym(th, a[0])?;
+    crate::proc_::unbound_method_object(th, s, n)
+}
+/// compat11: public_instance_method rejects private and protected methods.
+fn m_public_instance_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    let n = expect_sym(th, a[0])?;
+    if let Some(me) = find_method(s, n) {
+        let v = rme(me).visi;
+        if v != Visi::Public && rme(me).kind != MeKind::Undef {
+            let w = if v == Visi::Private { "private" } else { "protected" };
+            let kind = if cdata(s).is_module { "module" } else { "class" };
+            return Err(raise_name_error(th, format!("method '{}' for {} '{}' is {}", sym_str(n), kind, class_name(s), w), n, s));
+        }
+    }
     crate::proc_::unbound_method_object(th, s, n)
 }
 
@@ -387,8 +401,21 @@ fn m_remove_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
         vm().method_serial += 1;
         jdruby_runtime::assume::method_changed(n);
+        removal_hook(th, s, n, "removed")?;
     }
     Ok(s)
+}
+/// compat11: method_removed / method_undefined (singleton_method_* on the attached object);
+/// the built-in no-op defaults are skipped.
+fn removal_hook(th: &mut Thread, s: Value, n: Value, kind: &str) -> R<()> {
+    let d = cdata(s);
+    let (recv, hook) = if d.singleton { (d.attached, intern(&format!("singleton_method_{}", kind))) } else { (s, intern(&format!("method_{}", kind))) };
+    if let Some(m) = find_method(class_of(recv), hook) {
+        if rme(m).kind != MeKind::Builtin {
+            call(th, recv, hook, &[n])?;
+        }
+    }
+    Ok(())
 }
 fn m_undef_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     for &n in a {
@@ -400,6 +427,7 @@ fn m_undef_method(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
             return Err(raise_name_error(th, format!("undefined method '{}' for {} '{}'", sym_str(n), kind_word(shown), class_name(shown)), n, s));
         }
         undef_method(s, n);
+        removal_hook(th, s, n, "undefined")?;
     }
     Ok(s)
 }
@@ -830,9 +858,14 @@ fn m_cvar_defined(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = cvar_name(th, s, a[0])?;
     Ok(bool_v(cvar_lookup(s, n).is_some()))
 }
-fn m_cvars(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+fn m_cvars(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let mut out = Vec::new();
+    // compat11: class_variables(false) lists only the receiver's own
+    let inherit = a.first().is_none_or(|v| v.truthy());
     for &m in ancestors(s) {
+        if !inherit && m != s {
+            break;
+        }
         for &k in cdata(m).cvars.keys() {
             if !out.contains(&Value(k)) {
                 out.push(Value(k));
@@ -842,6 +875,9 @@ fn m_cvars(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     Ok(ary_new(out))
 }
 fn m_class_eval(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    if !b.is_nil() && !a.is_empty() {
+        return Err(raise_argc(th, a.len(), 0, 0)); // compat11: block and arguments
+    }
     if b.is_nil() {
         if !a.is_empty() {
             check_args(th, a, 1, 3)?;
@@ -1014,7 +1050,7 @@ pub fn init() {
     def(m, "private_method_defined?", -1, m_private_method_defined);
     def(m, "protected_method_defined?", -1, m_protected_method_defined);
     def(m, "instance_method", 1, m_instance_method);
-    def(m, "public_instance_method", 1, m_instance_method);
+    def(m, "public_instance_method", 1, m_public_instance_method);
     def(m, "define_method", -1, m_define_method);
     def(m, "alias_method", 2, m_alias_method);
     def(m, "remove_method", -1, m_remove_method);

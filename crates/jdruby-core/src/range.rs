@@ -45,8 +45,10 @@ fn r_inspect_impl(th: &mut Thread, s: Value, insp: bool) -> R {
     let r = rr(s);
     let (b, e, x) = (r.beg, r.end, r.excl);
     let f = |th: &mut Thread, v: Value| -> R<String> { if insp { inspect_str(th, v) } else { to_s_string(th, v) } };
-    let bs = if b.is_nil() && insp { String::new() } else { f(th, b)? };
-    let es = if e.is_nil() && insp { String::new() } else { f(th, e)? };
+    // compat11: nil..nil shows both ends
+    let both = b.is_nil() && e.is_nil();
+    let bs = if b.is_nil() && insp && !both { String::new() } else { f(th, b)? };
+    let es = if e.is_nil() && insp && !both { String::new() } else { f(th, e)? };
     Ok(str_from(format!("{}{}{}", bs, if x { "..." } else { ".." }, es)))
 }
 fn r_each(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
@@ -461,8 +463,12 @@ fn r_last(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         }
         return Ok(e);
     }
+    let n = expect_int(th, a[0])?;
+    if n < 0 {
+        return Err(th.arg_error("negative array size"));
+    }
     let v = crate::enumerable::to_vec(th, s)?;
-    let n = expect_int(th, a[0])? as usize;
+    let n = n as usize;
     Ok(ary_new(v[v.len().saturating_sub(n)..].to_vec()))
 }
 fn r_minmax(th: &mut Thread, s: Value, a: &[Value], b: Value, max: bool) -> R {
@@ -618,7 +624,8 @@ fn r_step_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, pct: bool) -> R
             if pct {
                 return Ok(crate::enumerator::arith_seq_pct(beg, end, st, x));
             }
-            return Ok(crate::enumerator::arith_seq(beg, end, st, x, true));
+            let q = crate::enumerator::arith_seq(beg, end, st, x, true);
+            return Ok(if a.is_empty() { crate::enumerator::arith_seq_nostep(q) } else { q });
         }
         if beg.is_nil() {
             return Err(th.arg_error("#step for non-numeric beginless ranges is meaningless"));
@@ -712,6 +719,19 @@ fn r_eq(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (x, y) = (rr(s), rr(o));
     Ok(bool_v(x.excl == y.excl && rb_eq(th, x.beg, y.beg)? && rb_eq(th, x.end, y.end)?))
 }
+/// compat11: Range#eql? compares the endpoints with eql? (CRuby range_eql)
+fn r_eql(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    let o = a[0];
+    if s == o {
+        return Ok(Value::TRUE);
+    }
+    if !is_range(o) {
+        return Ok(Value::FALSE);
+    }
+    let (x, y) = (rr(s), rr(o));
+    let (xb, xe, yb, ye) = (x.beg, x.end, y.beg, y.end);
+    Ok(bool_v(x.excl == y.excl && call(th, xb, intern("eql?"), &[yb])?.truthy() && call(th, xe, intern("eql?"), &[ye])?.truthy()))
+}
 fn r_to_a(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     if rr(s).end.is_nil() {
         return Err(th.range_error("cannot convert endless range to an array"));
@@ -792,7 +812,7 @@ pub fn init() {
         ("step", -1, r_step),
         ("%", 1, r_pct),
         ("==", 1, r_eq),
-        ("eql?", 1, r_eq),
+        ("eql?", 1, r_eql),
         ("hash", 0, r_hash),
         ("to_a", 0, r_to_a),
         ("to_ary", 0, r_to_a),

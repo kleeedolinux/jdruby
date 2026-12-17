@@ -1129,7 +1129,16 @@ fn m_dump(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
             io = x;
         }
     }
-    let mut d = Dumper { out: vec![4, 8], syms: vec![], objs: vec![], depth: if depth < 0 { i64::MAX } else { depth + 1 } };
+    let mut d = Dumper { out: vec![4, 8], syms: vec![], objs: vec![], depth: if depth < 0 { i64::MAX } else { depth } }; // compat11: CRuby's limit (w_object)
+    // compat11: the port must respond to #write (TypeError) and is switched to binmode
+    if io.truthy() {
+        if !respond_to(io, intern("write"), true) {
+            return Err(th.type_error("instance of IO needed"));
+        }
+        if respond_to(io, intern("binmode"), true) {
+            call_str(th, io, "binmode", &[])?;
+        }
+    }
     let g = root_scope();
     dump(th, &mut d, a[0])?;
     drop(g);

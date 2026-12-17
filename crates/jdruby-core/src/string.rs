@@ -56,6 +56,9 @@ pub enum MbKind {
     Utf16Be,
     Utf32Le,
     Utf32Be,
+    /// compat11: Emacs-Mule (Onigmo emacs_mule.c): 0x81..0x8F lead + 1, 0x90..0x9B + 2,
+    /// 0x9C..0x9D + 3 trailing bytes 0xA0..0xFF; 0x80 and 0x9E..0xFF alone are invalid
+    EmacsMule,
 }
 pub fn mb_kind(enc: u64) -> MbKind {
     if enc == ENC_UTF8 {
@@ -76,6 +79,7 @@ pub fn mb_kind(enc: u64) -> MbKind {
         "UTF-16BE" | "UCS-2BE" => MbKind::Utf16Be,
         "UTF-32LE" | "UCS-4LE" => MbKind::Utf32Le,
         "UTF-32BE" => MbKind::Utf32Be,
+        "Emacs-Mule" => MbKind::EmacsMule,
         _ => MbKind::Single,
     }
 }
@@ -124,6 +128,12 @@ pub fn kind_char_len(k: MbKind, b: &[u8], i: usize) -> usize {
             2
         }
         MbKind::Utf32Le | MbKind::Utf32Be => rest.min(4),
+        MbKind::EmacsMule => match c {
+            0x81..=0x8f => trail(2, &|t| t >= 0xa0),
+            0x90..=0x9b => trail(3, &|t| t >= 0xa0),
+            0x9c..=0x9d => trail(4, &|t| t >= 0xa0),
+            _ => 1,
+        },
     }
 }
 pub fn enc_char_len(enc: u64, b: &[u8], i: usize) -> usize {
@@ -152,7 +162,20 @@ pub fn char_offsets_enc(b: &[u8], enc: u64) -> Vec<usize> {
 }
 pub fn char_len_at(b: &[u8], i: usize) -> usize {
     let n = utf8_len(b[i]);
-    if n == 1 || i + n > b.len() || !b[i + 1..i + n].iter().all(|&c| c & 0xc0 == 0x80) { 1 } else { n }
+    if n == 1 || i + n > b.len() || !b[i + 1..i + n].iter().all(|&c| c & 0xc0 == 0x80) {
+        return 1;
+    }
+    // compat11: overlongs, surrogates and code points above U+10FFFF are one invalid byte each
+    let c1 = b[i + 1];
+    let ok = match b[i] {
+        0xc0 | 0xc1 | 0xf5..=0xff => false,
+        0xe0 => c1 >= 0xa0,
+        0xed => c1 < 0xa0,
+        0xf0 => c1 >= 0x90,
+        0xf4 => c1 < 0x90,
+        _ => true,
+    };
+    if ok { n } else { 1 }
 }
 pub fn char_count(v: Value) -> usize {
     let b = &rstr(v).s;
@@ -243,7 +266,8 @@ fn rfind_bytes(h: &[u8], n: &[u8], upto: usize) -> Option<usize> {
 
 // ---- construction / basics --------------------------------------------------------
 fn s_alloc(_th: &mut Thread, c: Value) -> R {
-    Ok(str_new_class(b"", ENC_UTF8, c))
+    // compat11: String.allocate is BINARY (CRuby str_alloc_embed)
+    Ok(str_new_class(b"", ENC_BINARY, c))
 }
 fn s_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
@@ -590,6 +614,31 @@ fn sym_to_s_builtin() -> bool {
     }
 }
 pub fn interp_concat(th: &mut Thread, parts: &[Value]) -> R {
+    // cpx6: every part already a String: no #to_s can run, so the result String is
+    // allocated once at its final size and filled in place (was: a Rust Vec, grown,
+    // then copied into the String and freed). Same encoding negotiation as below.
+    // JDRUBY_INTERP_DIRECT=0: old path.
+    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DIRECT.get_or_init(|| std::env::var("JDRUBY_INTERP_DIRECT").as_deref() != Ok("0")) && parts.iter().all(|&p| is_string(p)) {
+        let total: usize = parts.iter().map(|&p| rstr(p).s.len()).sum();
+        let v = jdruby_runtime::obj::str_with_capacity(total, ENC_UTF8, vm().c.string);
+        let mut enc: Option<u64> = None;
+        for &p in parts {
+            let (sb, se): (&[u8], u64) = (&rstr(p).s[..], str_enc(p));
+            let e = match enc {
+                None => se,
+                Some(e) => match enc_compat_bytes(e, &rstr(v).s[..], se, sb) {
+                    Some(x) => x,
+                    None => return Err(compat_error(th, e, se)),
+                },
+            };
+            let e = if e == ENC_ASCII && se != ENC_ASCII && enc.is_some() && enc_info(se).ascii { se } else { e };
+            enc = Some(e);
+            rstr(v).s.extend_from_slice(sb);
+        }
+        set_kbits(v, enc.unwrap_or(ENC_UTF8));
+        return Ok(v);
+    }
     let mut out: Vec<u8> = Vec::new();
     let mut enc: Option<u64> = None;
     // al1: up-front size (String parts exactly, others estimated)
@@ -1102,6 +1151,9 @@ fn s_index(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = char_count(s) as i64;
     let start = if start < 0 { start + n } else { start };
     if start < 0 || start > n {
+        if is_regexp(a[0]) {
+            set_last_match(th, Value::NIL); // compat11: always clears $~
+        }
         return Ok(Value::NIL);
     }
     let bstart = char_to_byte_index(s, start as usize).unwrap_or(bytes(s).len());
@@ -2694,14 +2746,14 @@ fn s_partition(th: &mut Thread, s: Value, a: &[Value], _b: Value, right: bool) -
                 }
                 pos -= 1;
             }
+            set_last_match(th, r.unwrap_or(Value::NIL)); // compat11: rpartition(re) sets $~
             r
         } else {
             re_search(th, a[0], s, 0, true)?
         };
         m.map(|m| md_regs(m)[0].unwrap())
     } else {
-        let p = expect_str(th, a[0])?;
-        let pb = bytes(p).clone();
+        let pb = bytes(sep).clone(); // (compat11: to_str once)
         let f = if right { rfind_bytes(&src, &pb, src.len()) } else { find_bytes(&src, &pb, 0) };
         f.map(|x| (x, x + pb.len()))
     };
@@ -2745,14 +2797,24 @@ fn s_casecmp(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn s_casecmp_p(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let Some(o) = casecmp_arg(th, s, a[0])? else { return Ok(Value::NIL) };
-    Ok(bool_v(downcase(s) == downcase(o)))
+    // compat11: full case folding of the sharp s ("ß".casecmp?("ss"))
+    let fold = |v: Value| -> Vec<u8> {
+        if ascii_only(v) { bytes(v).to_ascii_lowercase() } else { map_str(v, |x| x.to_lowercase().replace(['ß', 'ẞ'], "ss")) }
+    };
+    Ok(bool_v(fold(s) == fold(o)))
 }
 fn s_ord(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let b = bytes(s);
     if b.is_empty() {
         return Err(th.arg_error("empty string"));
     }
-    Ok(Value::fixnum(char_code_enc(&b[..enc_char_len(str_enc(s), b, 0)], str_enc(s)) as i64))
+    // compat11: a broken first character (US-ASCII / UTF-8) raises, as rb_enc_codepoint_len
+    let e = str_enc(s);
+    let cl = enc_char_len(e, b, 0);
+    if b[0] >= 0x80 && ((e == ENC_ASCII) || (e == ENC_UTF8 && cl == 1)) {
+        return Err(th.arg_error(format!("invalid byte sequence in {}", enc_info(e).name)));
+    }
+    Ok(Value::fixnum(char_code_enc(&b[..cl], e) as i64))
 }
 /// String#sum(bits = 16): byte sum modulo 2**bits (no mask for bits <= 0), bits via #to_int.
 fn s_sum(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -3065,6 +3127,10 @@ pub fn enc_from_value(th: &mut Thread, v: Value) -> R<u64> {
         return Ok(i);
     }
     let name = if is_string(v) { str_lossy(v) } else { let s = expect_str(th, v)?; str_lossy(s) };
+    if name.eq_ignore_ascii_case("internal") {
+        // compat11: the special name; BINARY when no default internal is set
+        return Ok(match DEF_INT.load(std::sync::atomic::Ordering::Relaxed) { u64::MAX => ENC_BINARY, e => e });
+    }
     enc_index_by_name(&name).ok_or_else(|| th.arg_error(format!("unknown encoding name - {}", name)))
 }
 pub fn force_enc(s: Value, e: u64) {
@@ -3100,7 +3166,7 @@ pub fn enc_valid(b: &[u8], enc: u64) -> bool {
 /// Onigmo structural validity for the Shift_JIS and EUC families: every byte >= 0x80
 /// must start a complete multibyte character (Shift_JIS also has the 0xA1..0xDF kana).
 fn mb_struct_valid(k: MbKind, b: &[u8]) -> bool {
-    if !matches!(k, MbKind::Sjis | MbKind::EucJp | MbKind::Euc2) {
+    if !matches!(k, MbKind::Sjis | MbKind::EucJp | MbKind::Euc2 | MbKind::EmacsMule | MbKind::Gbk | MbKind::Big5 | MbKind::Gb18030) {
         return true;
     }
     let mut i = 0;
@@ -3462,7 +3528,27 @@ fn transcode(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>) -
         }
         match decode_units(b, src) {
             Some(u) => u,
-            None => return Ok(b.to_vec()),
+            None => {
+                // compat11: no decoder (Emacs-Mule, ...): the legacy multibyte families
+                // replace each invalid byte structurally
+                let mk = mb_kind(src);
+                if matches!(mk, MbKind::Sjis | MbKind::EucJp | MbKind::Euc2 | MbKind::EmacsMule) && !enc_valid(b, src) {
+                    let mut out = Vec::with_capacity(b.len());
+                    let rp: Vec<u8> = if repl.is_empty() && repl_v.is_nil() { b"?".to_vec() } else { repl.clone() };
+                    let mut i = 0;
+                    while i < b.len() {
+                        let n = kind_char_len(mk, b, i);
+                        if n == 1 && b[i] >= 0x80 && !(mk == MbKind::Sjis && (0xa1..=0xdf).contains(&b[i])) {
+                            out.extend_from_slice(&rp);
+                        } else {
+                            out.extend_from_slice(&b[i..i + n]);
+                        }
+                        i += n;
+                    }
+                    return Ok(out);
+                }
+                return Ok(b.to_vec());
+            }
         }
     } else {
         match decode_units(b, src) {
@@ -3668,7 +3754,14 @@ fn s_encode_bang(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn scrub_bytes(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R<Option<Vec<u8>>> {
     let ascii = str_enc(s) == ENC_ASCII;
-    if !(utf8(s) || ascii) || bytes(s).is_ascii() || (!ascii && std::str::from_utf8(bytes(s)).is_ok()) {
+    // compat11: the legacy multibyte families (Shift_JIS, EUC, Emacs-Mule) per character too
+    let mk = mb_kind(str_enc(s));
+    let legacy = !ascii && matches!(mk, MbKind::Sjis | MbKind::EucJp | MbKind::Euc2 | MbKind::EmacsMule);
+    if legacy {
+        if enc_valid(bytes(s), str_enc(s)) {
+            return Ok(None);
+        }
+    } else if !(utf8(s) || ascii) || bytes(s).is_ascii() || (!ascii && std::str::from_utf8(bytes(s)).is_ok()) {
         return Ok(None);
     }
     let repl: Option<Vec<u8>> = match a.first() {
@@ -3682,6 +3775,26 @@ fn scrub_bytes(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R<Option<Vec
         }
         _ => None,
     };
+    if legacy {
+        let src = bytes(s).clone();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < src.len() {
+            let n = kind_char_len(mk, &src, i);
+            let c = src[i];
+            if !(n == 1 && c >= 0x80 && !(mk == MbKind::Sjis && (0xa1..=0xdf).contains(&c))) {
+                out.extend_from_slice(&src[i..i + n]);
+            } else if b.truthy() && repl.is_none() {
+                let r = yield1(th, b, str_from_vec(vec![c], ENC_BINARY))?;
+                let r = expect_str(th, r)?;
+                out.extend_from_slice(bytes(r));
+            } else {
+                out.extend_from_slice(repl.as_deref().unwrap_or(b"?"));
+            }
+            i += n;
+        }
+        return Ok(Some(out));
+    }
     if ascii {
         // US-ASCII: every byte >= 0x80 is one invalid sequence, default "?"
         let mut out = Vec::new();

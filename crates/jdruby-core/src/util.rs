@@ -268,7 +268,8 @@ pub fn sym_inspect(sym: Value) -> String {
     if sym_simple(b) {
         format!(":{}", String::from_utf8_lossy(b))
     } else {
-        format!(":{}", str_inspect_bytes(b, ENC_UTF8))
+        // compat11: an ASCII-only symbol is US-ASCII (control characters as \xHH, as CRuby)
+        format!(":{}", str_inspect_bytes(b, if b.is_ascii() { ENC_ASCII } else { ENC_UTF8 }))
     }
 }
 

@@ -492,6 +492,15 @@ fn parse_off(th: &mut Thread, v: Value) -> R<Mode> {
             }
         }
     }
+    // compat11: an exact number (Float, Rational, #to_r) is an offset in seconds (num_exact);
+    // whole seconds are kept (a sub-second offset is floored)
+    if !is_string(v) && (is_float(v) || (v.is_heap() && respond_to(v, intern("to_r"), true))) {
+        let r = call(th, v, intern("to_r"), &[])?;
+        let f = call(th, r, intern("floor"), &[])?;
+        if is_integer(f) {
+            return parse_off(th, f);
+        }
+    }
     let s = if is_string(v) { str_lossy(v) } else { return Err(th.type_error(format!("can't convert {} into an exact number", class_name(obj_class(v))))) };
     let b = s.as_bytes();
     match s.as_str() {
@@ -519,7 +528,11 @@ fn parse_off(th: &mut Thread, v: Value) -> R<Mode> {
         return Err(bad(th));
     }
     let n: Vec<i64> = parts.iter().map(|p| p.parse().unwrap()).collect();
-    if n[0] > 23 || n.get(1).is_some_and(|&m| m > 59) || n.get(2).is_some_and(|&x| x > 59) {
+    // compat11: minutes/seconds above 59 are a format error, hours above 23 out of range
+    if n.get(1).is_some_and(|&m| m > 59) || n.get(2).is_some_and(|&x| x > 59) {
+        return Err(bad(th));
+    }
+    if n[0] > 23 {
         return Err(th.arg_error("utc_offset out of range"));
     }
     Ok(Mode::Fixed(sign * (n[0] * 3600 + n.get(1).copied().unwrap_or(0) * 60 + n.get(2).copied().unwrap_or(0))))
@@ -563,6 +576,8 @@ fn sec_ns(th: &mut Thread, v: Value) -> R<(i64, i64)> {
         let n = if v.is_nil() { "nil".to_string() } else { class_name(obj_class(v)) };
         return Err(th.type_error(format!("can't convert {} into an exact number", n)));
     }
+    // compat11: the exact value through #to_r (a mock answering only #to_r)
+    let v = if is_a(v, vm().c.rational) || is_float(v) { v } else { call(th, v, intern("to_r"), &[])? };
     let (wi, ns, _) = rational_sec_ns(th, v)?;
     Ok((wi, ns))
 }
@@ -907,7 +922,17 @@ fn time_invcmp(th: &mut Thread, s: Value, o: Value) -> R {
     if r.is_fixnum() {
         return Ok(fix(-r.as_fixnum().signum()));
     }
-    Ok(Value::NIL)
+    // compat11: rb_invcmp / rb_cmpint: any result answering > 0 / < 0
+    if r.is_nil() {
+        return Ok(Value::NIL);
+    }
+    if call(th, r, intern(">"), &[fix(0)])?.truthy() {
+        return Ok(fix(-1));
+    }
+    if call(th, r, intern("<"), &[fix(0)])?.truthy() {
+        return Ok(fix(1));
+    }
+    Ok(fix(0))
 }
 /// Time.utc/local(y, m, d, h, mi, s, usec): the 7th argument is microseconds (Integer,
 /// Float, Rational or String; stdlib time.rb's xmlschema passes a Rational).
@@ -1019,6 +1044,11 @@ fn plus(th: &mut Thread, s: Value, d: Value, neg: bool) -> R {
     if typed::<TimeData>(d).is_some() {
         return Err(th.type_error("time + time?"));
     }
+    if is_string(d) || d.is_nil() {
+        // compat11: num_exact: a String (even numeric) is not an exact number
+        let n = if d.is_nil() { "nil".to_string() } else { "String".to_string() };
+        return Err(th.type_error(format!("can't convert {} into an exact number", n)));
+    }
     let (ds, dn, dsub) = sec_ns_sub(th, d)?;
     let t = td(s);
     // -(ds s + dn ns + n/d ns) = -ds s + (-dn - 1) ns + (d - n)/d ns
@@ -1035,6 +1065,11 @@ fn plus(th: &mut Thread, s: Value, d: Value, neg: bool) -> R {
     Ok(v)
 }
 
+/// compat11: a US-ASCII String when the text is ASCII (else UTF-8)
+fn ascii_str<S: AsRef<str>>(s: S) -> Value {
+    let s = s.as_ref();
+    str_from_vec(s.as_bytes().to_vec(), if s.is_ascii() { ENC_ASCII } else { ENC_UTF8 })
+}
 fn rational(th: &mut Thread, num: i64, den: i64) -> R {
     // cpx3: built directly (was a Ruby call to Kernel#Rational with BigInt gcd:
     // 0.4% of a Rails request through Time#subsec). JDRUBY_TIME_RAT=0: the call.
@@ -1158,8 +1193,9 @@ pub fn init() {
         }
         Ok(str_from_vec(strftime(td(s), &b), if enc == ENC_BINARY { ENC_UTF8 } else { enc }))
     });
-    def(t, "to_s", 0, |_, s, _, _| Ok(str_from(inspect_s(td(s), false))));
-    def(t, "inspect", 0, |_, s, _, _| Ok(str_from(inspect_s(td(s), true))));
+    // compat11: US-ASCII strings, as CRuby
+    def(t, "to_s", 0, |_, s, _, _| Ok(ascii_str(inspect_s(td(s), false))));
+    def(t, "inspect", 0, |_, s, _, _| Ok(ascii_str(inspect_s(td(s), true))));
     def(t, "ctime", 0, |_, s, _, _| Ok(str_from_vec(strftime(td(s), b"%a %b %e %H:%M:%S %Y"), ENC_UTF8)));
     def(t, "asctime", 0, |_, s, _, _| Ok(str_from_vec(strftime(td(s), b"%a %b %e %H:%M:%S %Y"), ENC_UTF8)));
     def(t, "utc", 0, |th, s, _, _| { if !matches!(td(s).mode, Mode::Utc) { frozen_check(th, s)?; td(s).mode = Mode::Utc; } Ok(s) });
@@ -1173,7 +1209,7 @@ pub fn init() {
     for n in ["utc_offset", "gmt_offset", "gmtoff"] {
         def(t, n, 0, |_, s, _, _| Ok(fix(offset_of(td(s)))));
     }
-    def(t, "zone", 0, |_, s, _, _| { let z = tz_obj(s); if z.truthy() && matches!(td(s).mode, Mode::Fixed(_)) { return Ok(z); } Ok(zone_of(td(s)).map_or(Value::NIL, str_from)) });
+    def(t, "zone", 0, |_, s, _, _| { let z = tz_obj(s); if z.truthy() && matches!(td(s).mode, Mode::Fixed(_)) { return Ok(z); } Ok(zone_of(td(s)).map_or(Value::NIL, ascii_str)) });
     // with a timezone object CRuby asks zone.dst?(time) (false when it does not respond)
     fn dst(th: &mut Thread, s: Value) -> R {
         let z = tz_obj(s);
@@ -1201,7 +1237,12 @@ pub fn init() {
     def(t, "ceil", -1, |th, s, a, _| round(th, s, a, 2));
     def(t, "xmlschema", -1, xmlschema);
     def(t, "iso8601", -1, xmlschema);
-    def(t, "deconstruct_keys", 1, |th, s, _, _| {
+    def(t, "deconstruct_keys", 1, |th, s, a, _| {
+        // compat11: an Array of keys selects (unknown keys skipped), nil = all
+        let want = a[0];
+        if !want.is_nil() && !is_array(want) {
+            return Err(th.type_error(format!("wrong argument type {} (expected Array or nil)", class_name(obj_class(want)))));
+        }
         let x = td(s);
         let c = civil(x);
         let h = hash_new();
@@ -1213,6 +1254,15 @@ pub fn init() {
         hash_set(th, h, intern("dst"), bool_v(x.mode == Mode::Local && loc(x).2))?;
         let z = zone_of(x).map_or(Value::NIL, str_from);
         hash_set(th, h, intern("zone"), z)?;
+        if is_array(want) {
+            let out = hash_new();
+            for k in ary_ref(want).to_vec() {
+                if let Some(v) = hash_get(th, h, k)? {
+                    hash_set(th, out, k, v)?;
+                }
+            }
+            return Ok(out);
+        }
         Ok(h)
     });
     // CRuby's marshal format (time.c time_mdump/time_mload): 8 bytes, two

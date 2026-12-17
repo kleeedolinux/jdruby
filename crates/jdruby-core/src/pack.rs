@@ -437,7 +437,10 @@ pub fn unpack(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let mut pos = match kw_get(th, kw, "offset")? {
         Some(o) => {
             let o = expect_int(th, o)?;
-            if o < 0 || o as usize > src.len() {
+            if o < 0 {
+                return Err(th.arg_error("offset can't be negative"));
+            }
+            if o as usize > src.len() {
                 return Err(th.arg_error("offset outside of string"));
             }
             o as usize

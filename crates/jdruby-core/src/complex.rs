@@ -534,6 +534,8 @@ pub fn init() {
     // Numeric side
     let n = vm().c.numeric;
     def(n, "to_c", 0, |_, s, _, _| Ok(cpx_new(s, Value::fixnum(0))));
+    // compat11: NilClass#to_c is (0+0i)
+    def(vm().c.nil, "to_c", 0, |_, _, _, _| Ok(cpx_new(Value::fixnum(0), Value::fixnum(0))));
     def(n, "real", 0, |_, s, _, _| Ok(s));
     def(n, "imaginary", 0, |_, _, _, _| Ok(Value::fixnum(0)));
     def(n, "imag", 0, |_, _, _, _| Ok(Value::fixnum(0)));

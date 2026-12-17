@@ -9,6 +9,8 @@ module Coverage
   @state = :idle
   @files = {}
 
+  LIBDIR = File.dirname(__FILE__) + "/" # :nodoc:
+  private_constant :LIBDIR
   MODES = %i[lines oneshot_lines branches methods eval].freeze
   private_constant :MODES
 
@@ -67,6 +69,7 @@ module Coverage
 
   def self.__loaded(path, lines)
     return if @state == :idle
+    return if path.start_with?(LIBDIR) # compat11: jdruby's own Ruby-level core (tracepoint.rb ...)
     n = lines.max || 0
     # CRuby: one entry per source line (trailing lines without code are nil too)
     begin
@@ -137,8 +140,14 @@ module Coverage
     out
   end
 
-  def self.result(stop: true, clear: true)
-    raise ArgumentError, "stop implies clear" if stop && !clear
+  # compat11: CRuby rb_coverage_result: without options stop and clear; with options each
+  # is what was given (missing = false); stop without clear warns and clears
+  def self.result(**opt)
+    stop, clear = opt.empty? ? [true, true] : [opt[:stop] ? true : false, opt[:clear] ? true : false]
+    if stop && !clear
+      warn "stop implies clear", uplevel: 1
+      clear = true
+    end
     r = peek_result
     if stop
       @tp.disable if @state == :running

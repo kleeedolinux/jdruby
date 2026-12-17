@@ -736,7 +736,22 @@ pub fn init() {
         ("reverse_each", 0, e_reverse_each),
         ("each_entry", -1, e_each_entry),
         ("lazy", 0, |th, s, _, _| crate::enumerator::make_lazy(th, s)),
-        ("to_set", 0, |th, s, _, _| { let v = to_vec(th, s)?; crate::misc::set_from(th, &v) }),
+        // compat11: to_set(klass = Set, *args, &block) = klass.new(self, *args, &block)
+        ("to_set", -1, |th, s, a, b| {
+            if a.is_empty() && b.is_nil() {
+                let v = to_vec(th, s)?;
+                return crate::misc::set_from(th, &v);
+            }
+            if !a.is_empty() {
+                crate::kernel::warn_at_caller(th, "passing arguments to Enumerable#to_set is deprecated", false)?;
+            }
+            let k = match a.first() { Some(&k) => k, None => jdruby_runtime::entry::const_get_in(th, vm().c.object, intern("Set"), false)? };
+            let mut args = vec![s];
+            if a.len() > 1 {
+                args.extend_from_slice(&a[1..]);
+            }
+            call_blk(th, k, sym::NEW, &args, b)
+        }),
     ] {
         def(e, n, ar, f);
     }

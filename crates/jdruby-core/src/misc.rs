@@ -403,6 +403,9 @@ pub fn init(args: &[String]) {
     def_mf(p, "clock_gettime", -1, clock_gettime);
     def_mf(p, "pid", 0, |_, _, _, _| Ok(fix(std::process::id() as i64)));
     def_mf(p, "exit", -1, |th, _, a, b| { let k = vm().c.kernel; call_blk(th, k, intern("exit"), a, b) });
+    // compat11: Process.exit! is a public module function too
+    def_mf(p, "abort", -1, |th, _, a, b| { let k = vm().c.kernel; call_blk(th, k, intern("abort"), a, b) });
+    def_mf(p, "exit!", -1, |th, _, a, b| { let k = vm().c.kernel; call_blk(th, k, intern("exit!"), a, b) });
 
     gvar_readonly("$$", |_| Ok(fix(std::process::id() as i64)));
     // ObjectSpace / GC
@@ -942,8 +945,17 @@ pub fn init(args: &[String]) {
     let _ = call(th, c.object, intern("autoload"), &[intern("Ractor"), str_from("jdruby/ractor")]);
     // compat9: the first Ractor.new turns on the global-variable isolation check (runtime vm.rs)
     def(c.kernel, "__jd_ractor_seen", 0, |_, _, _, _| {
-        RACTOR_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        if !RACTOR_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            vm().const_serial += 1; // compat11: drop the constant caches (reads are checked)
+        }
         Ok(Value::NIL)
+    });
+    let _ = jdruby_runtime::vm::RACTOR_ISO_HOOK.set(|th, kind, base, name, v| {
+        let r = const_get_own(vm().c.object, intern("Ractor")).unwrap_or(Value::NIL);
+        if r.is_nil() {
+            return Ok(());
+        }
+        call(th, r, intern("__jd_iso_check"), &[Value::fixnum(kind as i64), base, name, v]).map(|_| ())
     });
     let _ = RACTOR_GV_HOOK.set(|th, name| {
         let r = const_get_own(vm().c.object, intern("Ractor")).unwrap_or(Value::NIL);
@@ -974,7 +986,8 @@ pub fn init(args: &[String]) {
         }
         let p = std::path::Path::new(&f);
         let full = if p.exists() { std::path::PathBuf::from(canon(p)) } else { p.to_path_buf() };
-        Ok(str_from(&full.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| ".".into())))
+        // compat11: File.dirname semantics ("-e" / "foo.rb" -> ".")
+        Ok(str_from(&full.parent().map(|d| d.to_string_lossy().into_owned()).filter(|d| !d.is_empty()).unwrap_or_else(|| ".".into())))
     });
     // the syslog gem's C extension (lib/syslog.rb requires 'syslog_ext'): natives here,
     // the Syslog module in lib/jdruby/syslog_ext.rb
