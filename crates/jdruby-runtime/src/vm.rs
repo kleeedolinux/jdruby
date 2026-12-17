@@ -679,12 +679,37 @@ fn gvar_resolve(name: Value) -> u64 {
     }
     k
 }
+/// compat9: set once a non-main Ractor was created (lib/jdruby/ractor.rb); from then on a
+/// plain global read or written goes through `RACTOR_GV_HOOK` (CRuby: "can not access global
+/// variable $x from non-main Ractor"). Globals with hooks ($stdout, $~ ...) are Ractor-local.
+pub static RACTOR_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static RACTOR_GV_HOOK: std::sync::OnceLock<fn(&mut Thread, Value) -> R<()>> = std::sync::OnceLock::new();
+#[cold]
+fn ractor_gv_check(th: &mut Thread, name: Value) -> R<()> {
+    let s = sym_str(name);
+    const LOCAL: &[&str] = &["$VERBOSE", "$-v", "$-w", "$DEBUG", "$-d", "$stdin", "$stdout", "$stderr", "$>", "$<", "$,", "$/", "$-0", "$\\", "$;", "$-F", "$0", "$PROGRAM_NAME", "$LOAD_PATH", "$:", "$-I", "$LOADED_FEATURES", "$\"", "$FILENAME", "$*"];
+    // punctuation specials ($. $; $! ...) and $-x switches are Ractor-local/hooked in CRuby
+    let b = s.as_bytes();
+    let special = (b.len() == 2 && !b[1].is_ascii_alphanumeric() && b[1] != b'_') || (b.len() == 3 && b[1] == b'-');
+    if special || s.contains('%') || LOCAL.contains(&s) {
+        return Ok(());
+    }
+    match RACTOR_GV_HOOK.get() {
+        Some(f) => f(th, name),
+        None => Ok(()),
+    }
+}
 pub fn gvar_get(th: &mut Thread, name: Value) -> R {
     let k = gvar_resolve(name);
     match vm().globals.get(&k) {
         Some(g) => match g.get {
             Some(f) => f(th),
-            None => Ok(g.val),
+            None => {
+                if RACTOR_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
+                    ractor_gv_check(th, name)?;
+                }
+                Ok(vm().globals.get(&k).map_or(Value::NIL, |g| g.val))
+            }
         },
         None => {
             // CRuby rb_gvar_get on an undefined global: rb_warning (only with $VERBOSE true)
@@ -712,6 +737,9 @@ pub fn gvar_set(th: &mut Thread, name: Value, val: Value) -> R {
             gvar_trace(th, k, val)?;
             return Ok(val);
         }
+    }
+    if RACTOR_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
+        ractor_gv_check(th, name)?;
     }
     vm().globals.entry(k).or_insert(Gvar { val: Value::NIL, get: None, set: None, alias: None, readonly: false }).val = val;
     gvar_trace(th, k, val)?;

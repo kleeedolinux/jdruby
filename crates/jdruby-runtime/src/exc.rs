@@ -295,7 +295,7 @@ pub fn backtrace_site(th: &Thread) -> Option<String> {
     let mut f = th.head.frame;
     if !f.is_null() {
         let fr = unsafe { &*f };
-        if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail") {
+        if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail" | "const_missing") {
             f = fr.prev;
         }
     }
@@ -328,7 +328,7 @@ pub fn backtrace_from(f: *mut Frame, skip: usize) -> Vec<String> {
     // `raise` itself never appears in the backtrace (CRuby behaviour)
     if !f.is_null() {
         let fr = unsafe { &*f };
-        if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail") {
+        if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail" | "const_missing") {
             f = fr.prev;
         }
     }
@@ -372,7 +372,7 @@ pub fn backtrace_each<E>(th: &Thread, skip: usize, mut f: impl FnMut(String) -> 
     };
     if !fp.is_null() {
         let fr = unsafe { &*fp };
-        if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail") {
+        if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail" | "const_missing") {
             fp = fr.prev;
         }
     }
@@ -438,7 +438,7 @@ pub fn bt_capture(f: *mut Frame) -> Value {
     let skip_raise = |f: *mut Frame| -> *mut Frame {
         if !f.is_null() {
             let fr = unsafe { &*f };
-            if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail") {
+            if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail" | "const_missing") {
                 return fr.prev;
             }
         }

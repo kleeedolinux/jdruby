@@ -1057,10 +1057,13 @@ pub unsafe fn grow_large(h: &mut Heap, p: usize, new_size: usize) -> bool {
 /// -7, binary_trees -6, wall unchanged; 64/32 KiB were worse on array_ops.
 /// Default 256 KiB (main's decision; rt14 re-measured -5..-13 MB peak RSS on
 /// binary_trees/array_ops/hash_ops/string_build, CPU time within +-2%).
+/// gcx5: default 84 KiB (cg31: objects of 84-256 KiB going through mimalloc
+/// held ~20 MB retained at the Rails peak; `JDRUBY_GC_LARGE_MAP_KB=256`
+/// restores the old threshold). Numbers: bench/gc/README.md round 15.
 #[cfg(target_os = "linux")]
 fn large_map_min() -> usize {
     static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *M.get_or_init(|| std::env::var("JDRUBY_GC_LARGE_MAP_KB").ok().and_then(|s| s.parse::<usize>().ok()).map_or(256 << 10, |k| k << 10))
+    *M.get_or_init(|| std::env::var("JDRUBY_GC_LARGE_MAP_KB").ok().and_then(|s| s.parse::<usize>().ok()).map_or(84 << 10, |k| k << 10))
 }
 
 #[cfg(target_os = "linux")]

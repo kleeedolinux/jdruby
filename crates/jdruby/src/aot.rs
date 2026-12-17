@@ -70,7 +70,7 @@ pub extern "C" fn jd_rt_inline_check(_th: *mut u8, recv: u64, name: u64, key: u6
                 Visi::Protected => false,
             };
             let same = match kind & 0xff {
-                0 => m.kind == MeKind::Compiled && m.meta as u64 == key,
+                0 => m.kind == MeKind::Compiled && m.meta() as u64 == key,
                 2 => m.kind == MeKind::AttrReader && m.extra.0 == key,
                 3 => m.kind == MeKind::AttrWriter && m.extra.0 == key,
                 _ => false,
@@ -103,7 +103,7 @@ pub extern "C" fn jd_rt_new_check(_th: *mut u8, cls: u64, init: *const FuncMeta,
             return None;
         }
         let me = find_method(c, sym::INITIALIZE)?;
-        (rme(me).kind == MeKind::Compiled && rme(me).meta == init).then_some(me.0)
+        (rme(me).kind == MeKind::Compiled && rme(me).meta() == init).then_some(me.0)
     })()
     .unwrap_or(Value::FALSE.0);
     unsafe {

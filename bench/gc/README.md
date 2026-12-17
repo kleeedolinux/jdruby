@@ -861,8 +861,9 @@ marking; footprint 1.5x live.
 ## Round 15 (gcx5): the terminating young pause, lazy unaging, weak tables, chunk cache
 
 Goal of the round: pauses (p99 <= 100 us, p999 <= 500 us on the Rails
-server) and footprint. Result: p99 1.29 -> 0.66 ms and p999 1.87 -> 0.90 ms
-with GC time and throughput unchanged; the targets are **not** met, and the
+server) and footprint. Result (final binary b14): p99 1.25 -> 0.72 ms and
+p999 1.73 -> 0.95 ms with GC time and throughput unchanged, and 20 MB less
+peak RSS from the large-object mapping threshold; the targets are **not** met, and the
 footprint did not move.
 
 Anatomy before (gcx3_trace.sh on the lane, one line per pause): the
@@ -877,7 +878,7 @@ What landed (all default ON, `=0` turns each off):
 
 | switch | what |
 |---|---|
-| `JDRUBY_GC_RANGE_PRESCAN` | each marking slice scans one parked range this collection has not scanned in its current registration; the terminating pause skips those (`Visitor::scanned`) |
+| `JDRUBY_GC_RANGE_PRESCAN` | each marking slice scans one parked range this collection has not scanned in its current registration and records its words (`scan_words_delta`); the terminating pause compares and looks up only what changed |
 | `JDRUBY_GC_UNAGE_LAZY` | the terminating pause hands the aging list to `Heap::aged_pending`; headers lose `GC_MARK \| GC_AGING` 1024 per allocation slow path (`unage_headers`), forced before any pause and before the bitmap pass |
 | `JDRUBY_GC_WEAK_YOUNG` | `jdruby_gc::WeakTable` (skip a weak table with no young entry: subclass lists, finalizer table, WeakMaps) and young-entry lists (global method cache, exivar table) |
 | `JDRUBY_GC_CHUNK_CACHE` | conservative words in young collections: the block chunk of a 1 MiB granule is cached for the pause (the general path did three page-set probes and two binary searches per candidate word) |
@@ -886,7 +887,8 @@ Also new: `JDRUBY_GC_MEMLIMIT=<n>[k|m|g]` (default unset), a soft limit on
 process RSS: caps the next young space at what the limit leaves, returns
 free blocks early and starts a full cycle sooner when within 10% of it.
 
-Rails server, quiet lane, same binary (b12, 8202dc76), 3 interleaved rounds
+Rails server, quiet lane, same binary (b12, 8202dc76: prescan still in its
+unsound first version, see below), 3 interleaved rounds
 (`bench/gc/gcx5_lane.sh`); `off` = the four switches at 0, `nolazy` =
 `JDRUBY_GC_UNAGE_LAZY=0` only:
 
@@ -941,13 +943,53 @@ flag, start-bitmap word and header of a candidate 8 candidates ahead):
 of round 14 (`JDRUBY_GC_CCACHE`, default off, no gain) is removed: the
 chunk cache covers the lookup cost it aimed at.
 
-**Concurrent old marking stays default OFF.** 10-minute soak with
-`JDRUBY_GC_CONCURRENT=1` under `JDRUBY_GC_VERIFY=1` (every 20th young
-collection, off the lane, load 35): no verifier report, no bad response,
-but 408 full cycles and 1390 young collections in 600 s, termination pauses
-p50 42 ms / max 86 ms (the verifier runs inside them), 20.8 req/s, peak
-338 MB. Young collections during a concurrent cycle, `CONC_CLEAR` and
-`CONC_DELTA` were not touched this round.
+**The first prescan was unsound (found by the gate's VERIFY soak of b12).**
+It scanned a parked range in a slice and then skipped it in the
+terminating pause, on the assumption that a parked stack does not change.
+It does: code running elsewhere writes captured variables of a parked
+frame through env pointers. The verifier caught a fresh Hash (`"href" =>
+"/posts/184"`) reachable only from a parked coroutine stack and unmarked at
+the end of a young collection, about two minutes into the soak; the soak
+of b1 with the same code had passed, so the gate's other steps and one
+soak are not enough to catch this class. Every binary from b1 to b13 (and
+the commit made from the tree in between) has it;
+`JDRUBY_GC_RANGE_PRESCAN=0` avoids it. Fixed in b14: the prescan goes
+through `scan_words_delta`, which records each word and what it hit, and
+the terminating pause compares the range with that record and looks up
+the words that changed or hit nothing then (40 us instead of 370 for 24k
+words when nothing changed). The same assumption predates this round in
+two places that were not changed: `young_scan_skip` for threads BLOCKING
+since their last scan, and the `RANGE_CACHE` replay for ranges not resumed
+since the previous collection.
+
+**Final binary b14 (6ae63598)**: sound prescan, and large objects mapped
+directly from 84 KiB instead of 256 KiB (`JDRUBY_GC_LARGE_MAP_KB`, cg31's
+finding: 84-256 KiB objects going through mimalloc stayed resident after
+being freed). Lane, 3 interleaved rounds; `off` = the four switches at 0,
+`map256` = `JDRUBY_GC_LARGE_MAP_KB=256`:
+
+| | req/s | GC time ms / 20 s | pause p99 ms | pause p999 ms | peak RSS MB |
+|---|---|---|---|---|---|
+| default | 68.2 / 67.8 / 67.2 | 482 / 478 / 502 | 0.757 / 0.719 / 0.692 | 1.040 / 0.968 / 0.849 | 229 / 232 / 237 |
+| off | 67.0 / 66.7 / 68.4 | 504 / 477 / 501 | 1.224 / 1.267 / 1.246 | 1.924 / 1.575 / 1.695 | 232 / 234 / 231 |
+| map256 | 67.8 / 66.1 / 62.8 | 493 / 443 / 527 | 0.736 / 0.732 / 0.772 | 0.883 / 1.048 / 1.014 | 250 / 252 / 260 |
+
+The sound prescan costs about 0.06 ms of p99 against b12 (stack phase
+322-365 vs 280-296 ms per run: the parked ranges are now read twice).
+
+**Concurrent old marking stays default OFF, without a finding against
+it.** 10-minute soak with `JDRUBY_GC_CONCURRENT=1` under `JDRUBY_GC_VERIFY=1`
+(every 20th young collection, off the lane): no verifier report, no bad
+response, 408 full cycles, termination pauses p50 42 ms, 20.8 req/s. The
+same soak without it: 487 (b1) and 350 (b14) full cycles, termination
+pauses p50 43 ms, 16.8 and 22.2 req/s: the soak's app grows (every request
+renders all posts) and the verifier runs inside those pauses, so these
+numbers say nothing about concurrency. Lane without the verifier (b12, 2
+rounds, concurrent vs not): req/s 66.1 / 65.6 vs 63.6 / 65.0, p99 0.625 /
+0.650 vs 0.684 / 0.671 ms, p999 1.033 / 1.000 vs 0.982 / 0.920 ms, peak
+234 / 241 vs 245 / 244 MB. Not made the default because young collections
+during a concurrent cycle, `CONC_CLEAR` and `CONC_DELTA` were not looked at
+this round and the soak was run once.
 
 **Memory, measured but not changed.** Rails GC heap 62-66 MB resident at
 20-22 MB live (3x): blocks 53 MB of which used lines 19-22 MB, the rest is

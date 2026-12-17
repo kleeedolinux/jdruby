@@ -1084,6 +1084,9 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                     a.cmp32_mi(R9, (FL_KIND_SHIFT / 8) as i32, rt::INT_ME as i32);
                     a.jcc(Cc::NE, go);
                     a.load(R11, R9, ME_META_OFFSET as i32);
+                    // cg32: a compact stub reference (low bit) is no IFunc: slow path
+                    a.test_ri(R11, 1);
+                    a.jcc(Cc::NE, go);
                     a.load(R11, R11, o_bl);
                     a.test_rr(R11, R11);
                     a.jcc(Cc::E, go);
@@ -1961,7 +1964,7 @@ const COLD_RECOMPILE: u32 = 64;
 /// `fib(n-2)` site has not run at the 30th call, all made down `fib(n-1)`).
 /// Activations running the old code finish there.
 unsafe extern "C" fn bl_op_cold(cx: *mut Cx, op: *const Op) -> u64 {
-    let f = &(*cx).m.funcs[(*cx).fi];
+    let f = (*cx).m.func((*cx).fi);
     let n = f.cold.fetch_add(1, Relaxed);
     if n + 1 == COLD_RECOMPILE {
         recompile(f);

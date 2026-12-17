@@ -353,6 +353,13 @@ fn lower(src: &[u8], file: &str, o: &Opts, optimize: bool) -> Program {
             if optimize {
                 jdruby_opt::optimize(&mut p, o.opt);
             }
+            // compat9: the compiled main script has its own metas: Ractor isolation finds
+            // its blocks by shape (runtime binding.rs outer_names_set_sig)
+            for (fi, names) in p.outer_names.iter() {
+                let f = &p.funcs[*fi as usize];
+                let sig = jdruby_runtime::outer_sig_of(&p.file, f.line, &f.name, f.kind as u8, f.env_slots.len() as u32, f.params.req, f.params.opt);
+                jdruby_runtime::outer_names_set_sig(sig, names);
+            }
             p
         }
         Err(diags) => {
@@ -595,7 +602,9 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
             let m = jdruby_interp::load(p);
             if has_lazy {
                 let ls = std::sync::Arc::new(LazySrc::Disk { path: PathBuf::from(path), size, mtime });
-                let (l2, p2) = (ls.clone(), path.to_string());
+                // cg32: one path string shared by the relower and the lazy hook
+                let pa: std::sync::Arc<str> = path.into();
+                let (l2, p2) = (ls.clone(), pa.clone());
                 jdruby_interp::set_relower(
                     m,
                     Box::new(move |part: Option<jdruby_interp::Partial>| {
@@ -609,7 +618,7 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
                 if hir_cache_dir().is_some() && jdruby_runtime::vfs::get(path).is_none() {
                     jdruby_interp::set_relower_cached(m);
                 }
-                jdruby_interp::set_lazy_def(m, lazy_hook_for(path, ls, None));
+                jdruby_interp::set_lazy_def(m, lazy_hook_for(pa, ls, None));
             } else {
                 let src = match std::fs::read(path) {
                     Ok(s) => s,
@@ -660,7 +669,9 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
                 // with lazy defs; a released run-once body is relowered from
                 // it the same lazy way (same function numbering)
                 let ls = std::sync::Arc::new(LazySrc::for_file(path, src));
-                let (l2, p2) = (ls.clone(), path.to_string());
+                // cg32: one path string shared by the relower and the lazy hook
+                let pa: std::sync::Arc<str> = path.into();
+                let (l2, p2) = (ls.clone(), pa.clone());
                 jdruby_interp::set_relower(
                     m,
                     Box::new(move |part: Option<jdruby_interp::Partial>| {
@@ -674,7 +685,7 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
                 if hir_cache_dir().is_some() && jdruby_runtime::vfs::get(path).is_none() {
                     jdruby_interp::set_relower_cached(m);
                 }
-                jdruby_interp::set_lazy_def(m, lazy_hook_for(path, ls, None));
+                jdruby_interp::set_lazy_def(m, lazy_hook_for(pa, ls, None));
             } else {
                 jdruby_interp::set_relower(m, relower_for(path, &src, false));
             }
@@ -1646,8 +1657,8 @@ fn def_cache_file(path: &str, src: &LazySrc) -> Option<PathBuf> {
     Some(dir.join(format!("{:016x}.defs", src_hash(&id))))
 }
 
-fn lazy_hook_for(path: &str, src: std::sync::Arc<LazySrc>, eval_line: Option<i32>) -> jdruby_interp::LazyHook {
-    let path = path.to_string();
+fn lazy_hook_for(path: impl Into<std::sync::Arc<str>>, src: std::sync::Arc<LazySrc>, eval_line: Option<i32>) -> jdruby_interp::LazyHook {
+    let path: std::sync::Arc<str> = path.into();
     let idx: std::sync::Mutex<Option<Option<DefIdx>>> = std::sync::Mutex::new(None);
     Box::new(move |d: &jdruby_ir::LazyDef| {
         let key = def_key(d);
@@ -1657,8 +1668,8 @@ fn lazy_hook_for(path: &str, src: std::sync::Arc<LazySrc>, eval_line: Option<i32
             let ix = g.get_or_insert_with(|| def_cache_file(&path, &src).map(def_idx_load));
             if let Some(ix) = ix.as_ref() {
                 if let Some(b) = ix.get(&key).and_then(|r| ix.payload(&key, r)) {
-                    if let Some(mut p) = jdruby_ir::ser::decode(&b).filter(|p| p.file == path && p.entry.is_some()) {
-                        p.file = path.clone();
+                    if let Some(mut p) = jdruby_ir::ser::decode(&b).filter(|p| p.file == *path && p.entry.is_some()) {
+                        p.file = path.to_string();
                         cached = Some(p);
                     }
                 }
@@ -1693,7 +1704,7 @@ fn lazy_hook_for(path: &str, src: std::sync::Arc<LazySrc>, eval_line: Option<i32
             let id = src_hash(&src) as usize ^ src.len();
             if g.as_ref().map(|x| x.0) != Some(id) {
                 let lopts = jdruby_lower::LowerOptions {
-                    file: path.clone(),
+                    file: path.to_string(),
                     record_defs: true,
                     is_eval: eval_line.is_some(),
                     line: eval_line.unwrap_or(0),

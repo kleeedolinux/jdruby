@@ -274,3 +274,50 @@ pub fn binding_local_names(b: Value) -> Vec<Value> {
     }
     out
 }
+
+/// compat9: outer locals a block/lambda uses (lowering's `Program::outer_names`), keyed by the
+/// function's meta; registered by the interpreter when a module (or a lazy body) loads.
+/// A second key by source shape: tier-2 code has its own copy of each meta (codegen emit.rs),
+/// so a Proc made there is found by (file, line, name, kind, env size, req, opt).
+type OuterTabs = (std::collections::HashMap<usize, Box<[String]>>, std::collections::HashMap<String, Box<[String]>>);
+static OUTER_NAMES: std::sync::Mutex<Option<OuterTabs>> = std::sync::Mutex::new(None);
+fn outer_sig(meta: *const FuncMeta) -> String {
+    let m = unsafe { &*meta };
+    let name: &[u8] = if m.name.ptr.is_null() || m.name.len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(m.name.ptr, m.name.len) } };
+    outer_sig_of(&meta_file(meta), m.line, &String::from_utf8_lossy(name), m.kind as u8, m.env_slots, m.params.req, m.params.opt)
+}
+pub fn outer_sig_of(file: &str, line: u32, name: &str, kind: u8, env: u32, req: u32, opt: u32) -> String {
+    format!("{file}:{line}:{name}:{kind}:{env}:{req}:{opt}")
+}
+/// For code compiled ahead of the interpreter (the main script at tiers 1/2): by shape only.
+pub fn outer_names_set_sig(sig: String, names: &[String]) {
+    let mut g = OUTER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Default::default).1.insert(sig, names.into());
+}
+pub fn outer_names_set(meta: *const FuncMeta, names: &[String]) {
+    let sig = outer_sig(meta);
+    let mut g = OUTER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = g.get_or_insert_with(Default::default);
+    t.0.insert(meta as usize, names.into());
+    t.1.insert(sig, names.into());
+}
+/// Names for `meta` (empty: none recorded, e.g. a body compiled ahead of time).
+pub fn proc_outer_names(meta: *const FuncMeta) -> Vec<String> {
+    if meta.is_null() {
+        return vec![];
+    }
+    {
+        let g = OUTER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            None => return vec![],
+            Some(t) => {
+                if let Some(v) = t.0.get(&(meta as usize)) {
+                    return v.to_vec();
+                }
+            }
+        }
+    }
+    let sig = outer_sig(meta);
+    let g = OUTER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().and_then(|t| t.1.get(&sig)).map(|v| v.to_vec()).unwrap_or_default()
+}

@@ -17,7 +17,7 @@ say "env: $* md5 $(md5sum "$B" | cut -c1-8)"
 for t in 0 1 2; do
   say "conform plain t$t: $(JDRUBY_TIER=$t python3 tools/conform.py --impl "$B" --baseline tests/baseline.json --quiet --timeout 180 2>&1 | grep TOTAL)"
 done
-for t in 1 2; do
+for t in 0 1 2; do
   say "conform stress+verify t$t: $(JDRUBY_GC_STRESS=1 JDRUBY_GC_VERIFY=1 JDRUBY_TIER=$t python3 tools/conform.py --impl "$B" --baseline tests/baseline.json --quiet --timeout 240 2>&1 | grep TOTAL)"
 done
 say "stdlib: $(bash tools/stdlib_test.sh "$B" 2>&1 | grep TOTAL | tr '\n' ' ')"

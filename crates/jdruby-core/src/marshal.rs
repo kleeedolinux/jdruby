@@ -195,7 +195,8 @@ fn extended(th: &mut Thread, d: &mut Dumper, v: Value, check: bool) -> R<()> {
     }
     if check {
         let own = call_str(th, v, "singleton_methods", &[Value::FALSE])?;
-        if is_array(own) && !ary_ref(own).is_empty() {
+        // (compat9) CRuby w_extended: also a singleton class holding instance variables
+        if (is_array(own) && !ary_ref(own).is_empty()) || !user_ivars(sc).is_empty() {
             return Err(th.type_error("singleton can't be dumped"));
         }
     }
@@ -204,6 +205,11 @@ fn extended(th: &mut Thread, d: &mut Dumper, v: Value, check: bool) -> R<()> {
     let first = if is_array(base) { ary_ref(base).first().copied() } else { None };
     let mods: Vec<Value> = if is_array(anc) { ary_ref(anc).iter().skip(1).copied().take_while(|&m| Some(m) != first).collect() } else { vec![] };
     for m in mods {
+        // CRuby w_extended words an anonymous module as a class
+        if class_name_opt(m).is_none_or(|n| n.starts_with("#<")) {
+            let s = inspect_str(th, m)?;
+            return Err(th.type_error(format!("can't dump anonymous class {}", s)));
+        }
         let p = class_path(th, m)?;
         d.byte(b'e');
         d.symbol(p);
@@ -281,6 +287,13 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         // the returned String's encoding and instance variables travel with it
         // (all of them: Time#_dump keeps sub-microseconds in nano_num/nano_den, no @)
         let mut sivs = ivar_list(s);
+        // compat9: a Time's own @ivars go first (marshal.c time_mdump copies them)
+        if const_get_own(vm().c.object, intern("Time")).is_some_and(|tc| is_a(v, tc)) {
+            let mut own = user_ivars(v);
+            own.retain(|(k, _)| !sivs.iter().any(|(x, _)| x == k));
+            own.extend(sivs);
+            sivs = own;
+        }
         for k in ["nano_num", "nano_den", "offset", "zone"] {
             if ivar_defined(s, intern(k)) {
                 sivs.push((intern(k), ivar_get(s, intern(k))));
@@ -354,6 +367,12 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         }
         uclass(th, d, vm().c.regexp)?;
         d.byte(b'/');
+        // compat9: the source bytes in the regexp's own encoding (UTF-16/32 keep theirs)
+        let src = if !matches!(en.as_str(), "ASCII-8BIT" | "UTF-8" | "US-ASCII") && crate::string::enc_index_by_name(&en).is_some() {
+            call_str(th, src, "encode", &[str_from(en.clone())]).unwrap_or(src)
+        } else {
+            src
+        };
         d.bytes(&rstr(src).s.clone());
         d.byte((opts & 0xff) as u8);
         if n > 0 {
@@ -446,6 +465,9 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
     if is_range(v) {
         let r = rrange(v);
         let (b, e, x) = (r.beg, r.end, r.excl);
+        // compat9: an anonymous Range subclass cannot be dumped (CRuby TypeError); a named
+        // one is still written as Range (the loader builds Ranges only)
+        class_path(th, cls)?;
         d.byte(b'o');
         d.symbol(intern("Range"));
         d.long(3);
@@ -721,7 +743,8 @@ impl Loader {
         let c = self.byte(th)?;
         self.load_body(th, c, None)
     }
-    fn set_ivars(&mut self, th: &mut Thread, v: Value) -> R<()> {
+    fn set_ivars(&mut self, th: &mut Thread, v: Value) -> R<Value> {
+        let mut v = v;
         let n = self.long(th)?;
         for _ in 0..n {
             let k = self.symbol(th)?;
@@ -733,6 +756,23 @@ impl Loader {
                     let ev = str_from(enc);
                     if is_string(v) {
                         call_str(th, v, "force_encoding", &[ev])?;
+                    } else if kb == b"encoding" {
+                        // compat9: a Regexp in another encoding (UTF-16/32...): rebuild it from
+                        // its source bytes in that encoding (marshal.c r_object TYPE_REGEXP)
+                        let src = call_str(th, v, "source", &[])?;
+                        let src = call_str(th, src, "b", &[])?;
+                        call_str(th, src, "force_encoding", &[ev])?;
+                        let opts = call_str(th, v, "options", &[])?;
+                        let cls = obj_class(v);
+                        let v2 = call_str(th, vm().c.regexp, "new", &[src, opts])?;
+                        hdr(v2).class = cls;
+                        root(v2);
+                        for o in self.objs.iter_mut() {
+                            if *o == v {
+                                *o = v2;
+                            }
+                        }
+                        v = v2;
                     }
                     continue;
                 }
@@ -741,7 +781,7 @@ impl Loader {
                 ivar_set_raw(v, k, x);
             }
         }
-        Ok(())
+        Ok(v)
     }
     fn path(&mut self, th: &mut Thread, name: &[u8]) -> R {
         let s = str_from(String::from_utf8_lossy(name).into_owned());
@@ -796,11 +836,17 @@ impl Loader {
                         }
                     }
                     let o = call_str(th, k, "_load", &[s])?;
+                    // compat9: Time's @ivars travel on the _dump String (marshal.c time_mload)
+                    if const_get_own(vm().c.object, intern("Time")).is_some_and(|tc| is_a(o, tc)) {
+                        for (nm, x) in user_ivars(s) {
+                            ivar_set_raw(o, nm, x);
+                        }
+                    }
                     self.reg(o);
                     return self.post(th, o);
                 }
                 let v = self.load_body_raw(th, c2, ucls)?;
-                self.set_ivars(th, v)?;
+                let v = self.set_ivars(th, v)?;
                 return self.post(th, v);
             }
             _ => self.load_body_raw(th, c, ucls)?,
@@ -887,6 +933,10 @@ impl Loader {
                 let src = self.bytes(th)?;
                 let opts = self.byte(th)? as i64;
                 let r = crate::regexp::regexp_new(th, &src, opts)?;
+                // compat9: a 'C' record (Regexp subclass) keeps its class
+                if let Some(k) = ucls {
+                    hdr(r).class = k;
+                }
                 self.reg(r);
                 Ok(r)
             }

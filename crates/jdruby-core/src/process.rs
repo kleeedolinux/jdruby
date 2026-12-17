@@ -970,7 +970,46 @@ pub fn init() {
         ("getpriority", 2, |_, _, _, _| Ok(fix(0))),
         ("groups", 0, |_, _, _, _| Ok(ary_new(vec![fix(unsafe { sys::getgid() } as i64)]))),
         ("maxgroups", 0, |_, _, _, _| Ok(fix(65536))),
-        ("daemon", -1, |th, _, _, _| Err(th.raise(vm().c.not_implemented_error, "daemon() function is unimplemented on this machine"))),
+        // compat9: CRuby rb_daemon = daemon(3): fork (the parent exits 0), setsid, chdir "/"
+        // unless nochdir, stdin/out/err to /dev/null unless noclose; returns 0
+        ("daemon", -1, |th, _, a, _| {
+            if a.len() > 2 {
+                return Err(th.arg_error(format!("wrong number of arguments (given {}, expected 0..2)", a.len())));
+            }
+            for (i, v) in a.iter().enumerate() {
+                if !(v.is_nil() || *v == Value::TRUE || *v == Value::FALSE) {
+                    let s = inspect_str(th, *v)?;
+                    return Err(th.arg_error(format!("expected true or false as {}: {}", if i == 0 { "nochdir" } else { "noclose" }, s)));
+                }
+            }
+            let nochdir = a.first().is_some_and(|v| v.truthy());
+            let noclose = a.get(1).is_some_and(|v| v.truthy());
+            let pid = call(th, vm().c.process, intern("_fork"), &[])?;
+            if expect_int(th, pid)? != 0 {
+                crate::io::flush_stdout(th);
+                unsafe { sys::_exit(0) };
+            }
+            unsafe { sys::setsid() };
+            if !nochdir {
+                if let Some(d) = const_get_own(vm().c.object, intern("Dir")) {
+                    call(th, d, intern("chdir"), &[str_from("/")])?;
+                }
+            }
+            unsafe {
+                if !noclose {
+                    let fd = sys::open(c"/dev/null".as_ptr(), sys::O_RDWR);
+                    if fd >= 0 {
+                        for t in 0..3 {
+                            sys::dup2(fd, t);
+                        }
+                        if fd > 2 {
+                            sys::close(fd);
+                        }
+                    }
+                }
+            }
+            Ok(fix(0))
+        }),
         ("clock_getres", -1, |th, _, a, _| { let unit = if a.len() > 1 { sym_str(a[1]).to_string() } else { "float_second".into() }; let _ = th; Ok(match unit.as_str() { "nanosecond" => fix(1), "float_second" => float_new(1e-9), "float_millisecond" => float_new(1e-6), "float_microsecond" => float_new(1e-3), _ => fix(0) }) }),
     ] {
         def_mf(p, n, ar, f);

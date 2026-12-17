@@ -8,7 +8,7 @@ use crate::*;
 
 /// Bump whenever any IR type changes shape (old cache entries are then
 /// ignored; the cache key also holds the jdruby binary's identity).
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 const MAGIC: &[u8; 4] = b"JDH1";
 
 pub struct W(pub Vec<u8>);
@@ -462,6 +462,7 @@ pub fn encode(p: &Program) -> Vec<u8> {
     p.def_spans.enc(&mut w);
     p.lazy.enc(&mut w);
     p.def_starts.enc(&mut w);
+    p.outer_names.enc(&mut w);
     w.0
 }
 
@@ -487,6 +488,7 @@ pub fn decode(b: &[u8]) -> Option<Program> {
         def_spans: Ser::dec(&mut r)?,
         lazy: Ser::dec(&mut r)?,
         def_starts: Ser::dec(&mut r)?,
+        outer_names: Ser::dec(&mut r)?,
     };
     if r.p != b.len() || !ids_ok(&mut p) {
         return None;
@@ -497,7 +499,7 @@ pub fn decode(b: &[u8]) -> Option<Program> {
 /// Every id in `p` is in range (a corrupt entry must not index out of bounds later).
 fn ids_ok(p: &mut Program) -> bool {
     let (nf, ns, nt) = (p.funcs.len() as u32, p.symbols.len() as u32, p.strings.len() as u32);
-    let mut ok = p.entry.is_none_or(|e| e.0 < nf) && p.lazy.iter().all(|d| d.func.0 < nf) && p.annots.iter().all(|a| a.func.0 < nf);
+    let mut ok = p.entry.is_none_or(|e| e.0 < nf) && p.lazy.iter().all(|d| d.func.0 < nf) && p.annots.iter().all(|a| a.func.0 < nf) && p.outer_names.iter().all(|o| o.0 < nf);
     for f in p.funcs.iter_mut() {
         ok &= f.parent.is_none_or(|x| x.0 < nf) && f.params.kw.iter().all(|k| k.0 .0 < ns);
         let nb = f.blocks.len() as u32;

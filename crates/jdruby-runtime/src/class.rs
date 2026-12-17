@@ -530,7 +530,7 @@ pub fn me_dup(me: Value) -> Value {
     m.arity = o.arity;
     m.func = o.func;
     m.rfn = o.rfn;
-    m.meta = o.meta;
+    m.meta_raw = o.meta_raw; // cg32: a stub reference is copied as is
     m.cref = o.cref;
     m.extra = o.extra;
     m.blk_ok = o.blk_ok;

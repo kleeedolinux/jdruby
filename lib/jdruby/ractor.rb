@@ -5,8 +5,8 @@
 # #join/#value, #monitor/#unmonitor, Ractor.select, ractor-local storage, make_shareable /
 # shareable?. Messages and arguments are deep-copied unless shareable (move: true copies and
 # turns the sender's object into a Ractor::MovedObject, compat8). Ractors are CONCURRENT, NOT
-# PARALLEL, and the block is not checked for access to outer variables (CRuby's
-# "can not isolate a Proc" ArgumentError is not raised).
+# PARALLEL. A block using outer locals raises CRuby's "can not isolate a Proc" ArgumentError
+# (compat9: names recorded by lowering, Proc#__jd_outer_vars).
 class Ractor
   class Error < StandardError; end
   class RemoteError < Error
@@ -57,6 +57,10 @@ class Ractor
   def self.new(*args, name: nil, &block)
     raise ArgumentError, "must be called with a block" unless block
     raise TypeError, "no implicit conversion of #{name.class} into String" unless name.nil? || name.is_a?(String)
+    # CRuby rb_proc_isolate: the block must not use outer locals (lowering records them)
+    outer = block.__jd_outer_vars
+    raise ArgumentError, "can not isolate a Proc because it accesses outer variables (#{outer.join(", ")})." unless outer.empty?
+    __jd_ractor_seen
     unless @warned
       @warned = true
       Kernel.warn("Ractor API is experimental and may change in future versions of Ruby.", uplevel: 1, category: :experimental)
@@ -99,6 +103,12 @@ class Ractor
   def self.current
     t = Thread.current
     t.thread_variable_get(:__jd_ractor) || Fiber[:__jd_ractor] || MAIN
+  end
+  # :nodoc: runtime vm.rs, plain global read/written once a Ractor exists (CRuby rb_gvar_get)
+  def self.__jd_gv_check(name)
+    return if (Thread.current.thread_variable_get(:__jd_ractor) || Fiber[:__jd_ractor]).nil?
+    bt = caller(1).reject { |l| l.start_with?(__FILE__) }
+    raise Ractor::IsolationError, "can not access global variable #{name} from non-main Ractor", bt
   end
   def self.main = MAIN
   def self.main? = current.equal?(MAIN)
@@ -211,18 +221,23 @@ class Ractor
     rescue Exception # rubocop:disable Lint/RescueException
       raise unless @__exc
     end
+    # CRuby 4.0 ractor.rb: join is `value; self` (an aborted Ractor raises RemoteError)
+    __raise_remote
     self
   end
   def value
     raise Ractor::Error, "Ractor#value cannot be called on the main Ractor" if equal?(MAIN)
     join
+    @__value
+  end
+  def __raise_remote # :nodoc:
     if (e = @__exc)
       err = RemoteError.new("thrown by remote Ractor.")
       err.instance_variable_set(:@ractor, self)
       raise err, cause: e
     end
-    @__value
   end
+  private :__raise_remote
   def monitor(port)
     done = Ractor.mutex.synchronize do
       @__monitors << port

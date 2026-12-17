@@ -835,6 +835,10 @@ fn me_arity_from_meta(meta: *const FuncMeta) -> i32 {
     if meta.is_null() {
         return -1;
     }
+    if meta as usize & 1 != 0 {
+        // cg32: a compact lazy-def stub reference (obj.rs RMe::meta)
+        return crate::obj::ME_STUB_ARITY.get().map_or(-1, |h| h(meta));
+    }
     let ps = unsafe { &(*meta).params };
     let req = (ps.req + ps.post) as i32 + (ps.kw_required > 0) as i32;
     if ps.rest_slot >= 0 || ps.opt > 0 || (ps.kw_count > ps.kw_required && ps.kw_required == 0 && false) {
@@ -874,7 +878,7 @@ pub fn define_compiled(th: &mut Thread, cls: Value, name: Value, code: JdFn, met
     let me = me_new(cls, name, MeKind::Compiled, visi);
     let m = rme(me);
     m.func = code;
-    m.meta = meta;
+    m.meta_raw = meta;
     m.cref = cref;
     m.arity = me_arity_from_meta(meta);
     add_method(cls, name, me);

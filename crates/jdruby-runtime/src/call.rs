@@ -274,7 +274,7 @@ fn target_meta(v: Value) -> *const FuncMeta {
     } else {
         let m = rme(v);
         match m.kind {
-            MeKind::Compiled => m.meta,
+            MeKind::Compiled => m.meta(),
             MeKind::Bmethod if is_proc(m.extra) => rproc(m.extra).meta,
             _ => std::ptr::null(),
         }
@@ -369,8 +369,8 @@ fn cpx_invoke_stats(m: &RMe, args: &[Value], kw: bool) {
     }
     bump(C::invoke_kw);
     bump(match m.kind {
-        MeKind::Compiled if !m.meta.is_null() => {
-            let ps = unsafe { &(*m.meta).params };
+        MeKind::Compiled if !m.meta().is_null() => {
+            let ps = unsafe { &(*m.meta()).params };
             if ps.kwrest_slot >= 0 {
                 C::kw_callee_compiled_rest
             } else if ps.kw_count > 0 {
@@ -413,10 +413,10 @@ fn kwflat_callee(me: Value) -> bool {
         }
         _ => {}
     }
-    if !matches!(m.kind, MeKind::Compiled) || m.meta.is_null() {
+    if !matches!(m.kind, MeKind::Compiled) || m.meta().is_null() {
         return false;
     }
-    let ps = unsafe { &(*m.meta).params };
+    let ps = unsafe { &(*m.meta()).params };
     (ps.kw_count > 0 || ps.kwrest_slot >= 0) && ps.flags & PARAM_NO_KWARGS == 0
 }
 /// al2: builtins that pass their args and th.kw unchanged to call_proc_kw /
@@ -1430,10 +1430,11 @@ pub fn blk_ok(me: Value) -> bool {
         // yj7: define_method bodies run through call_proc_full (proc_blk_ok)
         MeKind::Bmethod => is_proc(m.extra) && rproc(m.extra).native.is_none() && pcall_ok(),
         MeKind::Compiled => {
-            if m.meta.is_null() {
+            let mp = m.meta();
+            if mp.is_null() {
                 return false;
             }
-            let mt = unsafe { &*m.meta };
+            let mt = unsafe { &*mp };
             // yj6: FUNC_FULL_ENV (binding/eval/zsuper in a block) alone is
             // harmless without a block parameter: the block is not in the
             // Env, and binding_of_frame / eval_data / make_proc escape it

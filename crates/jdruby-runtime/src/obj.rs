@@ -326,19 +326,51 @@ pub struct RMe {
     pub arity: i32,
     pub func: JdFn,
     pub rfn: Option<RFn>,
-    pub meta: *const FuncMeta,
+    /// cg32: read through `meta()` (a set low bit = a compact lazy-def stub
+    /// reference, materialised by the interpreter's hook on first use).
+    /// Copying the raw value (aliases) is fine.
+    pub meta_raw: *const FuncMeta,
     pub cref: Value,
     /// Bmethod: the lambda; Attr*: the ivar symbol.
     pub extra: Value,
     /// Attr*: ivar slot cache (key, idx+1) for the last receiver class.
     pub ic: [u64; 2],
 }
+
+/// cg32: turns a tagged stub reference (low bit set) into its `FuncMeta`
+/// (allocates no GC object; idempotent; set by the interpreter).
+pub static ME_STUB_HOOK: std::sync::OnceLock<fn(*const FuncMeta) -> *const FuncMeta> = std::sync::OnceLock::new();
+/// cg32: `Method#arity` of a tagged stub reference without materialising it.
+pub static ME_STUB_ARITY: std::sync::OnceLock<fn(*const FuncMeta) -> i32> = std::sync::OnceLock::new();
+
+impl RMe {
+    /// The method's `FuncMeta` (null: none). A compact stub reference is
+    /// materialised and stored back.
+    #[inline(always)]
+    pub fn meta(&self) -> *const FuncMeta {
+        let p = self.meta_raw;
+        if p as usize & 1 == 0 {
+            return p;
+        }
+        self.meta_slow(p)
+    }
+    #[cold]
+    #[inline(never)]
+    fn meta_slow(&self, p: *const FuncMeta) -> *const FuncMeta {
+        let m = ME_STUB_HOOK.get().map_or(std::ptr::null(), |h| h(p));
+        // SAFETY: method entries live in the GC heap (never read-only
+        // memory) and are reached through raw pointers everywhere (`rme`);
+        // the stored value is what every reader would compute
+        unsafe { std::ptr::write_volatile(std::ptr::addr_of!(self.meta_raw) as *mut *const FuncMeta, m) };
+        m
+    }
+}
 const _: () = assert!(
     std::mem::offset_of!(RMe, kind) == jdruby_abi::ME_KIND_OFFSET
         && std::mem::offset_of!(RMe, ic) == jdruby_abi::ME_IC_OFFSET
         && std::mem::offset_of!(RMe, owner) == jdruby_abi::ME_OWNER_OFFSET
         && std::mem::offset_of!(RMe, orig_name) == jdruby_abi::ME_ORIG_NAME_OFFSET
-        && std::mem::offset_of!(RMe, meta) == jdruby_abi::ME_META_OFFSET
+        && std::mem::offset_of!(RMe, meta_raw) == jdruby_abi::ME_META_OFFSET
         && std::mem::offset_of!(RMe, func) == jdruby_abi::ME_FUNC_OFFSET
         // compiled code tests the `blk_ok` byte (yj5 stack procs, emit.rs)
         && std::mem::offset_of!(RMe, blk_ok) == jdruby_abi::ME_KIND_OFFSET + 1
@@ -1241,7 +1273,8 @@ pub fn me_replace_code(meta: *const FuncMeta, old: JdFn, new: JdFn) -> usize {
         jdruby_gc::for_each_object(|o| {
             if (*o).kind_bits() == Kind::Internal as u8 && (*o).flags >> FL_KIND_SHIFT == INT_ME {
                 let m = &mut *(o as *mut RMe);
-                if m.meta == meta && m.func as usize == old as usize {
+                // raw: a not yet materialised stub reference keeps the tramp
+                if m.meta_raw == meta && m.func as usize == old as usize {
                     m.func = new;
                     n += 1;
                 }

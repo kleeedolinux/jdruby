@@ -251,4 +251,83 @@ Still open from the list:
 * 11: the fixed-load metric has a low mode (53.3 M instead of 57-58 M), seen
   3 times in 14 runs with address randomisation and 0 times in the runs
   with `CPX_NOASLR=1`; which address-dependent structure causes it is not
-  known.
+  known. (Resolved below: it is not address dependent.)
+
+## Follow-up (cpx3, 2026-12-17)
+
+### The metric: the "high mode" was the compile server
+
+`perf stat -p <server>` inherits to children. The out-of-process LLVM compile
+server is a child of the Rails process (comm `exe`); whenever a function
+reached its tier-2 threshold inside the measured window, the child's
+instructions were added to the request count: in one profiled high run 6.9%
+of all samples were in that child, all in `libLLVM`. That is item 11 above
+(and the "low mode / +3..12 M" of the Context section).
+`bench/cpx3_fixed.sh` is `cpx_fixed.sh` with `perf stat --no-inherit`
+(`CPX_INHERIT=1` restores the old count); three runs of one binary now agree
+to about 0.5% (48.03 / 48.41 / 48.59 M). `bench/cpx3_fx.sh` (A/B) and
+`bench/cpx3_prof.sh` (profile + `cpx_incl.py` tables) use it.
+`bench/cpx3_under.py` splits the samples under one function into self /
+child / parent; `bench/cpx3_slow.py` says through which builtin tier-1 and
+tier-0 code is entered.
+
+### What landed (default on)
+
+| change | where | switch | share of a request before |
+|---|---|---|---|
+| `Dir.glob` memo: the result of a pattern is reused while every directory the scan listed has the same (dev, ino, mode, mtime, ctime) and every stat question it asked has the same answer. Stored only when all those directories changed at least 2 s before the scan (coarse file-system timestamps) and every recorded path is absolute; never for embedded (vfs) paths; last 32 patterns per OS thread | `crates/jdruby-core/src/io.rs` (`GlobDep`, `glob`, `glob_scan`) | `JDRUBY_GLOB_MEMO=0` | 3.6% user + about 0.6 M kernel instructions (Rails' file watcher globs the app tree on every request in development) |
+| Oniguruma no longer copies its match stack to the heap at the end of every search (malloc + 5 KB memcpy + free); an alloca'd stack that did not grow is alloca'd again by the next `match_at` | `vendor/onig_sys/oniguruma/src/regexec.c` `STACK_SAVE` (`vendor/onig_sys` = onig_sys 69.9.3 from crates.io without docs/tests/build-system files, wired by `[patch.crates-io]` in the root `Cargo.toml`) | `JDRUBY_ONIG_STACK_SAVE=1` restores upstream | about 2.3% (every `match?`, `sub`, `gsub`, `=~`) |
+| `kwflat_names` has a 64-entry direct-mapped per-thread cache in front of its SipHash map; `is_kwflat` asks once; `bind_args` reads the callee's keyword names in place | `crates/jdruby-runtime/src/args.rs` | `JDRUBY_KWFLAT_CACHE=0` | 1.0-1.4% |
+| `Time#subsec` / `#to_r` build the Rational directly (was a Ruby call to `Kernel#Rational` and BigInt gcd per log line); strftime's zero-padded numeric directives allocate once | `crates/jdruby-core/src/time.rs` (`rational`, `strftime`), `numeric.rs` `rat_small` | `JDRUBY_TIME_RAT=0` (the Rational part) | about 0.5% |
+
+Fixed load, same binary, 3 interleaved rounds, old = the first three switches
+off (measured before `--no-inherit`, low-mode runs on both sides): user
+49.14 / 48.77 / 49.08 M vs 51.89 / 51.77 / 51.83 M instructions per request
+(-5.4%); kernel 2.86 / 2.64 / 2.81 vs 3.47 / 3.29 / 3.36 M. With the Time
+change, `--no-inherit`: 48.03 / 48.41 / 48.59 M; CRuby + YJIT 39.81 M.
+
+Lane (req/s, `bench/cpx3_ab.sh`, 3 interleaved rounds, binary f1169632, old =
+the four switches off): new 71.4 / 68.4 / 68.6, old 64.8 / 66.1 / 60.6, YJIT
+62.2 / 63.2 / 62.3, CRuby 43.8 / 42.6 / 43.8. Peak RSS new 232-256 MB, old
+250-259, YJIT 188-193, CRuby 145-147.
+
+Final binary 2da3ede8 (all of the above and the encoding-check reorder
+below), fixed load with `--no-inherit`, old = the four switches off: user
+47.81 / 47.97 / 47.80 M vs 51.27 / 51.29 / 51.18 M (-6.6%), kernel 2.58-2.81 vs
+3.31-3.37 M.
+
+Also: `enc_match_check` (`regexp.rs`) takes the same decisions in an order
+that scans the subject for non-ASCII bytes only for a fixed-encoding regexp
+(a US-ASCII literal against a UTF-8 String scanned it on every match).
+
+The "WRONG" cells of `tools/bench.py` are not runtime bugs: `bench.py` walks
+all of `bench/` and compares each script's output with CRuby's, and the
+worker measurement scripts there (`al1_*`, `al3_*`, `yj8_allocs_per_op.rb`,
+`ax1_split.rb`) print allocation counts or timings, which differ between
+implementations by design (four of them differ between CRuby and CRuby +
+YJIT too).
+
+### Measured, not changed
+
+* Tier-2 call threshold (`JDRUBY_JIT_CALLS`, default 10000): 47.99 M at
+  10000, 47.93 M at 3000, 47.45 M at 1000 (+50 MB RSS). 15% of the samples are
+  in tier-1 code and 3% in tier 0 after 1000 warm-up requests, entered
+  through `yield` (3.6%), `send` / `public_send` (4.6%), `super` (1.9%),
+  `catch`, `Proc#call`, `Hash#fetch` blocks; promoting them earlier buys
+  almost nothing, so tier-2 code is not much cheaper than baseline code for
+  this call-heavy work.
+* Generic dispatch from Rust (no call-site cache): `dispatch` + `invoke` +
+  `find_method` are 5.1% of user instructions (self). Callers by inclusive
+  share: baseline sends 9.0%, `Kernel#send` 5.1%, `jd_rt_op_aref` 1.6%,
+  `send_splat_lead` 1.3%, `jd_rt_op_eq` 1.1%. Operators (`[]`, `[]=`, `<<`,
+  `==`, arithmetic) on receivers that are not plain Array/Hash/Integer/String
+  go through `op_call` -> `dispatch` with a null cache; a call cache per
+  operator site in `emit.rs` (the `Inst::Send` operator arms) is the open
+  design for that part.
+* Rails' backtrace cleaner (per SQL query in development: `sub` with the gems
+  regexp 2.3%, the silencers' `match?` 1.6%, `Thread.each_caller_location`
+  about 0.7%) and `String#blank?` (`match?` 1.8%) are regexp work that CRuby
+  does too; after the `STACK_SAVE` change the rest is `match_at` itself.
+* `JDRUBY_MEM_STATS=1 JDRUBY_TIERSTATS=n` does not print the tier report
+  when the Rails server exits on SIGTERM (the report stops after the
+  `JDMEM classes` line; it prints for a plain script): not investigated.

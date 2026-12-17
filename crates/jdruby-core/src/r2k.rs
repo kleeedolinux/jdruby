@@ -41,7 +41,7 @@ fn mod_r2k(th: &mut Thread, s: Value, a: &[Value]) -> R {
         };
         let m = rme(me);
         let meta = match m.kind {
-            MeKind::Compiled => m.meta,
+            MeKind::Compiled => m.meta(),
             MeKind::Bmethod if is_proc(m.extra) && rproc(m.extra).native.is_none() => rproc(m.extra).meta,
             _ => {
                 warn(th, &format!("Skipping set of ruby2_keywords flag for {} (method not defined in Ruby)", sym_str(n)))?;

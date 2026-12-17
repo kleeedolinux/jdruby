@@ -10,7 +10,7 @@ T="$(basename "$OUT" .txt)"
 CN="$HOME/cpx3w/cache-$T-new"; CO="$HOME/cpx3w/cache-$T-old"
 rm -rf "$CN" "$CO"; mkdir -p "$CN" "$CO"
 : > "$OUT"
-run() { bash "$SLOT/bench/cpx_fixed.sh" "$1" jd "$B" JDRUBY_JIT_SYNC=1 XDG_CACHE_HOME="$2" $3 2>&1 | grep -E "^fx|FAILED|did not"; }
+run() { bash "$SLOT/bench/cpx3_fixed.sh" "$1" jd "$B" JDRUBY_JIT_SYNC=1 XDG_CACHE_HOME="$2" $3 2>&1 | grep -E "^fx|FAILED|did not"; }
 run "${T}wn" "$CN" "$NEW" | sed "s/^/warm-new /" >> "$OUT"
 run "${T}wo" "$CO" "$OLD" | sed "s/^/warm-old /" >> "$OUT"
 for r in $(seq 1 "$N"); do

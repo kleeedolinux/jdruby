@@ -834,6 +834,18 @@ pub fn init(args: &[String]) {
     let _ = call(th, c.object, intern("autoload"), &[intern("Pathname"), str_from("jdruby/pathname")]);
     let _ = call(th, c.object, intern("autoload"), &[intern("ARGF"), str_from("jdruby/argf")]);
     let _ = call(th, c.object, intern("autoload"), &[intern("Ractor"), str_from("jdruby/ractor")]);
+    // compat9: the first Ractor.new turns on the global-variable isolation check (runtime vm.rs)
+    def(c.kernel, "__jd_ractor_seen", 0, |_, _, _, _| {
+        RACTOR_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(Value::NIL)
+    });
+    let _ = RACTOR_GV_HOOK.set(|th, name| {
+        let r = const_get_own(vm().c.object, intern("Ractor")).unwrap_or(Value::NIL);
+        if r.is_nil() {
+            return Ok(());
+        }
+        call(th, r, intern("__jd_gv_check"), &[name]).map(|_| ())
+    });
     let _ = call(th, c.object, intern("autoload"), &[intern("ErrorHighlight"), str_from("jdruby/error_highlight")]);
     // CRuby boots did_you_mean; here it loads on first reference (actionview's
     // Template::Error checks defined?(DidYouMean::Correctable) for "Did you mean?" hints)

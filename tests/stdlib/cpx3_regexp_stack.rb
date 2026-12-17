@@ -14,4 +14,15 @@ p r, $~ && $~[0]
 p "foo.bar/baz-1.2.3/lib/x.rb".sub(%r{\A(foo|qux)\.(\w+)/([^/]+)-([\w.]+)/(.*)}, '\2 (\3) \5')
 t = (1..4).map { |k| Thread.new { (1..2000).count { |i| "line #{i} of #{k}".match?(/\A\w+ (\d+) of #{k}\z/) } } }
 p t.map(&:value)
-p ("x" * 100_000).match?(/y/), ("x" * 100_000 + "y").index(/y/), "héllo wörld".scan(/\p{L}+/)
+# encoding checks before a match (enc_match_check decides in a new order): cases that agree with CRuby
+[[/b/, "abc"], [/b/, "héllo"], [/b/, "abc".b], [/é/, "héllo"], [/é/, "abc".b], [/b/u, "abc".encode("EUC-JP")], [/[[:alpha:]]+/, "ÿþabc".b]].each do |r, s|
+  p [r.match?(s), s =~ r, s.sub(r, "_").bytesize]
+end
+[[/b/, "abc".encode("UTF-16LE")], [/é/, "abc".encode("UTF-16LE")]].each do |r, s|
+  begin
+    r.match?(s)
+  rescue => e
+    puts "#{e.class}: #{e.message}"
+  end
+end
+p ("x" * 100_000).match?(/y/),("x" * 100_000 + "y").index(/y/), "héllo wörld".scan(/\p{L}+/)

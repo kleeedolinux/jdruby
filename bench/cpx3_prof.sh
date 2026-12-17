@@ -4,7 +4,7 @@
 TAG="${1:?tag}"; B="${2:?bin}"; shift 2
 SLOT="$(cd "$(dirname "$0")/.." && pwd)"
 O="$HOME/cpx3w/prof-$TAG"; rm -rf "$O"; mkdir -p "$O"
-CPX_PERF=1 bash "$SLOT/bench/cpx_fixed.sh" "c3$TAG" jd "$B" JDRUBY_JIT_SYNC=1 JDRUBY_PERFMAP=1 "$@" > "$O/fx.txt" 2>&1
+CPX_PERF=1 bash "$SLOT/bench/cpx3_fixed.sh" "c3$TAG" jd "$B" JDRUBY_JIT_SYNC=1 JDRUBY_PERFMAP=1 "$@" > "$O/fx.txt" 2>&1
 P="$HOME/cpxw/fx/c3$TAG/perf.data"
 perf script -f -i "$P" -F comm,tid,ip,sym,dso 2>/dev/null > "$O/script.txt"
 for m in self work entry alloc; do

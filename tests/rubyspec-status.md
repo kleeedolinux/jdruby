@@ -38,6 +38,32 @@ All 1241 files of the main set load and pass under the reference: 18374 examples
 0 failures, 0 errors. Specs guarded out for 4.0 / linux by `ruby_version_is` /
 `platform_is` are not run by either side and not counted.
 
+## compat9 round (2026-12-17: c9f2 = ~/compat9w/bin2 final, md5 dedbcc0d)
+
+Run by `tools/compat6_spec.sh <frozen dir> <tag>` (`tools/compat9_final.sh 2`).
+
+| set | c8f6 (compat8 final) | **c9f2 (final)** | target |
+|---|---|---|---|
+| main (18374) | 17980 (97.9%) | **17983 (97.9%)** | >= 99% (not reached) |
+| widened (14250) | 13029 (91.4%) | **13079 (91.8%)** | >= 95% (not reached) |
+
+Regression vs c5a baseline (not compat9 code): language/redo_spec 5 -> 4 (`eval("def m;
+redo; end")` gives no SyntaxError under lazy def lowering; repro to cg32, chat 26536).
+core/string/uminus_spec is back to 6/6 (al3's fstring unification, 26370).
+Files changed (per-file runs with `tools/compat9_specdir.sh`, each change has a
+tests/stdlib/compat9_* or tests/lang/compat9_* case == CRuby):
+core/marshal dump_spec 8F/4E -> 3F/3E, load_spec 10F/4E -> 7F/4E; core/process/daemon_spec
+25F/2E -> 27/27 (Process.daemon implemented; was NotImplementedError);
+core/matchdata/equal_value_spec 1F -> 0;
+core/regexp/timeout + union fixed by the binary-source Regexp.new change; library/coverage
+100F/5E -> 86F/5E (eval: mode, start_spec 1F -> 0, setup/suspend/resume 1F less each) -- the
+last two after the c9f2 freeze, not in the table; core/matchdata ==/eql?/hash as CRuby.
+Still open: library/coverage line events (line_stub 9F, lines 17F: CRuby drops dead code
+such as a false `if` arm and void statements at compile time), branches (28F) and methods
+(17F) modes (not implemented); core/marshal Random state (jdruby's PRNG is not MT19937),
+wrapped C pointer 'd' records, recursion limit; TracePoint#binding of a :return event and
+#eval_script; Symbol#to_proc parameters/visibility (runtime call.rs, asked cpx3 26535).
+
 ## compat8 round (2026-12-17: c8s3 = ~/compat8w/bin3, c8f5 = bin5, c8f6 = ~/compat8w/bin6 final)
 
 Run by `tools/compat6_spec.sh <frozen dir> <tag>` (`tools/compat8_final.sh 6`).

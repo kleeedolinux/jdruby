@@ -578,14 +578,20 @@ fn enc_match_check(th: &mut Thread, rr: &Re, s: Value) -> R<()> {
     let n = |e: u64| crate::string::enc_msg_name(e);
     let err = |th: &mut Thread| -> Exc { th.raise(crate::string::compat_error_class(), format!("incompatible encoding regexp match ({} regexp with {} string)", n(ree), n(se))) };
     let si = crate::string::enc_info(se);
+    // cpx3: same decisions in an order that scans the subject for non-ASCII bytes
+    // only when the answer depends on it (a fixed-encoding regexp); a US-ASCII
+    // regexp literal against a UTF-8 String scanned it on every match
+    if !si.ascii && !si.dummy {
+        return Err(err(th));
+    }
+    if rr.opts & OPT_FIXED == 0 {
+        return Ok(());
+    }
     let ascii7 = si.ascii && rstr(s).s.is_ascii();
     if ascii7 && ree == ENC_ASCII {
         return Ok(());
     }
-    if !si.ascii && !si.dummy {
-        return Err(err(th));
-    }
-    if rr.opts & OPT_FIXED != 0 && (!crate::string::enc_info(ree).ascii || !ascii7) {
+    if !crate::string::enc_info(ree).ascii || !ascii7 {
         // a fixed UTF-8 / BINARY regexp still matches strings of compatible content
         // (jdruby keeps no coderange: only clear encoding conflicts raise)
         let k = (rr.opts >> LIT_ENC_SHIFT) & 0xf;
@@ -940,6 +946,13 @@ fn r_new_plain(th: &mut Thread, a: &[Value]) -> R {
     };
     let b = rstr(src).s.clone();
     let opts = if str_enc(src) == ENC_BINARY && (!b.is_ascii() || has_high_escape(&b)) { opts | OPT_N } else { opts };
+    // compat9: a BINARY source that is non-ASCII or asked FIXEDENCODING gives a fixed
+    // ASCII-8BIT regexp reported as FIXEDENCODING only (CRuby: options 16, not 48)
+    let opts = if str_enc(src) == ENC_BINARY && (opts >> LIT_ENC_SHIFT) & 0xf == 0 && (opts & OPT_N != 0 || opts & OPT_FIXED != 0) {
+        opts | OPT_N | (4 << LIT_ENC_SHIFT)
+    } else {
+        opts
+    };
     // a non-ASCII EUC-JP / Windows-31J (Shift_JIS) source fixes the regexp's encoding
     let opts = if !b.is_ascii() && (opts >> LIT_ENC_SHIFT) & 0xf == 0 {
         match crate::string::enc_info(str_enc(src)).name {
@@ -955,7 +968,7 @@ fn r_new_plain(th: &mut Thread, a: &[Value]) -> R {
     let mut opts = opts & !(0xf << LIT_ENC_SHIFT) & 0xffff_ffff;
     match kind {
         1..=3 => opts |= OPT_FIXED | (kind << LIT_ENC_SHIFT),
-        4 if !b.is_ascii() || has_high_escape(&b) => opts |= OPT_FIXED | (4 << LIT_ENC_SHIFT),
+        4 if !b.is_ascii() || has_high_escape(&b) || opts & OPT_FIXED != 0 => opts |= OPT_FIXED | (4 << LIT_ENC_SHIFT),
         _ => {}
     }
     // rb_reg_initialize_str: the regexp takes the source String's encoding when it is
@@ -1523,5 +1536,19 @@ pub fn init() {
             Ok(bool_v(re_equal(x, y) && md(s).regs() == md(o).regs()))
         });
     }
+    // equal MatchData hash equal (CRuby match_hash): regexp source, string bytes, spans
+    def(m, "hash", 0, |th, s, _, _| {
+        let r = call_str(th, s, "regexp", &[])?;
+        let mut b = re(r).src.clone();
+        let ro = call_str(th, r, "options", &[])?;
+        b.push((ro.as_fixnum() & 0x7f) as u8);
+        b.extend_from_slice(&rstr(md(s).str).s);
+        for g in md(s).regs() {
+            let (x, y) = g.map(|(x, y)| (x as i64, y as i64)).unwrap_or((-1, -1));
+            b.extend_from_slice(&x.to_le_bytes());
+            b.extend_from_slice(&y.to_le_bytes());
+        }
+        Ok(Value::fixnum((jdruby_runtime::fx::hash_bytes(&b) >> 2) as i64))
+    });
     def(m, "values_at", -1, m_values_at);
 }

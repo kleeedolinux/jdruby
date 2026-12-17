@@ -331,8 +331,8 @@ pub fn define_method_impl(th: &mut Thread, cls: Value, a: &[Value], b: Value) ->
         rme(me).arity = proc_arity(p);
         // Method#source_location of a define_method'd method = its block's (Minitest
         // Result.from; Rails::TestUnitReporter crashed on nil for some `test "..." do`)
-        if rme(me).meta.is_null() {
-            rme(me).meta = rproc(p).meta;
+        if rme(me).meta_raw.is_null() {
+            rme(me).meta_raw = rproc(p).meta;
         }
         me
     } else if let Some(m) = crate::proc_::method_entry_of(body) {

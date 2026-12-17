@@ -163,9 +163,9 @@ fn me_arity(me: Value) -> i32 {
         MeKind::AttrReader => 0,
         MeKind::AttrWriter => 1,
         MeKind::Bmethod => proc_arity(m.extra),
-        _ if !m.meta.is_null() => {
+        _ if !m.meta().is_null() => {
             // CRuby rb_method_entry_arity (iseq min/max): optional keywords make it -(req+1)
-            let ps = unsafe { &(*m.meta).params };
+            let ps = unsafe { &(*m.meta()).params };
             let min = (ps.req + ps.post) as i32 + if ps.kw_required > 0 { 1 } else { 0 };
             let max = (ps.req + ps.opt + ps.post) as i32 + if ps.kw_count > 0 || ps.kwrest_slot >= 0 { 1 } else { 0 };
             if ps.rest_slot < 0 && min == max { min } else { -(min + 1) }
@@ -265,7 +265,7 @@ fn same_def(x: Value, y: Value) -> bool {
         && a.kind == b.kind
         && a.func as usize == b.func as usize
         && a.rfn.map(|f| f as usize) == b.rfn.map(|f| f as usize)
-        && a.meta == b.meta
+        && a.meta() == b.meta()
         && a.extra == b.extra
 }
 fn method_eq(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -314,7 +314,7 @@ fn m_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     };
     let head = if !cdata(owner).singleton && recv_cls != oname { format!("{}({})", recv_cls, oname) } else { oname };
     let kind = if m.bound { "Method" } else { "UnboundMethod" };
-    let ps = params_list(rme(m.me).meta, true);
+    let ps = params_list(rme(m.me).meta(), true);
     let mut parts = Vec::new();
     for p in ary(ps).clone() {
         let k = sym_str(ary(p)[0]);
@@ -334,7 +334,8 @@ fn m_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         let ar = rme(m.me).arity;
         parts = if ar >= 0 { (0..ar).map(|_| "_".to_string()).collect() } else { vec!["*".to_string()] };
     }
-    let loc = if rme(m.me).meta.is_null() { String::new() } else { format!(" {}:{}", meta_file(rme(m.me).meta), unsafe { (*rme(m.me).meta).line }) };
+    let mm = rme(m.me).meta();
+    let loc = if mm.is_null() { String::new() } else { format!(" {}:{}", meta_file(mm), unsafe { (*mm).line }) };
     let on = rme(m.me).orig_name;
     let name = if on.is_static_sym() && on != m.name { format!("{}({})", sym_str(m.name), sym_str(on)) } else { sym_str(m.name).to_string() };
     Ok(str_from(format!("#<{}: {}{}{}({}){}>", kind, head, sep, name, parts.join(", "), loc)))
@@ -366,7 +367,7 @@ fn m_parameters(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
             }
             Ok(out)
         }
-        _ => Ok(params_list(m.meta, true)),
+        _ => Ok(params_list(m.meta(), true)),
     }
 }
 
@@ -624,6 +625,8 @@ pub fn init() {
         ("lambda?", 0, |_, s, _, _| Ok(bool_v(rproc(s).lambda))),
         ("arity", 0, |_, s, _, _| Ok(Value::fixnum(proc_arity(s) as i64))),
         ("parameters", -1, |th, s, a, _| { let (_, kw) = kwargs(th, a); let l = kw_get(th, kw, "lambda")?.map_or(rproc(s).lambda, |v| v.truthy()); Ok(params_list(rproc(s).meta, l)) }),
+        // compat9: outer locals the block uses (lowering), for Ractor.new's isolation check
+        ("__jd_outer_vars", 0, |_, s, _, _| Ok(ary_new(proc_outer_names(rproc(s).meta).iter().map(|n| intern(n)).collect()))),
         ("curry", -1, p_curry),
         (">>", 1, |th, s, a, _| p_compose(th, s, a, true)),
         ("<<", 1, |th, s, a, _| p_compose(th, s, a, false)),
@@ -663,7 +666,7 @@ pub fn init() {
         def(k, "parameters", 0, m_parameters);
         def(k, "inspect", 0, m_inspect);
         def(k, "to_s", 0, m_inspect);
-        def(k, "source_location", 0, |_, s, _, _| { let m = rme(mo(s).me); Ok(if m.meta.is_null() { Value::NIL } else { ary_new(vec![str_from(meta_file(m.meta)), Value::fixnum(unsafe { (*m.meta).line } as i64)]) }) });
+        def(k, "source_location", 0, |_, s, _, _| { let mm = rme(mo(s).me).meta(); Ok(if mm.is_null() { Value::NIL } else { ary_new(vec![str_from(meta_file(mm)), Value::fixnum(unsafe { (*mm).line } as i64)]) }) });
         // CRuby: same class of method object, same definition (aliases included);
         // Method additionally needs the identical receiver, UnboundMethod ignores
         // the class it was fetched from.
@@ -671,7 +674,7 @@ pub fn init() {
         def(k, "eql?", 1, method_eq);
         def(k, "hash", 0, |_, s, _, _| {
             let m = rme(mo(s).me);
-            let h = (m.owner.0 >> 3) ^ (m.func as usize as u64).rotate_left(17) ^ m.rfn.map_or(0, |f| f as usize as u64) ^ (m.meta as u64);
+            let h = (m.owner.0 >> 3) ^ (m.func as usize as u64).rotate_left(17) ^ m.rfn.map_or(0, |f| f as usize as u64) ^ (m.meta() as u64);
             Ok(Value::fixnum((jdruby_runtime::fx::mix(h) >> 2) as i64 & FIXNUM_MAX))
         });
     }

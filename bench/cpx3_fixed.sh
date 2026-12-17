@@ -40,7 +40,11 @@ SP=$!
 "$CLIENT" "$SLOT/bench/cpx_load.rb" "$PORT" "$WARM" "$OUT/author" > "$OUT/warm.log" 2>&1 || { echo "warm failed: $(tail -1 "$OUT/warm.log")"; kill -9 $SP; exit 1; }
 [ -n "$ST" ] && { sleep 2.6; cp "$OUT/cpx.txt" "$OUT/cpx0.txt"; cp "$OUT/cpx.txt.builtins" "$OUT/b0.txt" 2>/dev/null; }
 EV="instructions:u,cycles:u,instructions:k,cycles:k"
-sudo perf stat -x, -e "$EV" -p $SP -o "$OUT/stat.csv" > /dev/null 2>&1 &
+# cpx3: --no-inherit: the out-of-process compile server (a child, comm "exe") that
+# happens to compile in the window is not counted. That child was the "high mode"
+# of cpx_fixed.sh (+3..12 M instr/request in some runs). CPX_INHERIT=1: as before.
+NI=--no-inherit; [ -n "${CPX_INHERIT:-}" ] && NI=
+sudo perf stat $NI -x, -e "$EV" -p $SP -o "$OUT/stat.csv" > /dev/null 2>&1 &
 PS=$!
 PR=
 if [ -n "${CPX_PERF:-}" ]; then

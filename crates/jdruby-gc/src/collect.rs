@@ -3186,7 +3186,20 @@ unsafe fn mark_from_roots(h: &mut Heap, v: &mut Visitor, tg: &Threads, b: &mut B
             }
             if skip && key & 1 == 0 && v.scanned.get(&key) == Some(&seq) {
                 done[i] = true;
-                STACK_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                if range_prescan_on() && v.epoch != 0 && v.verify.is_none() && !v.evac {
+                    // gcx5: scanned earlier in this collection and not
+                    // resumed since, but NOT necessarily unchanged: code
+                    // running elsewhere writes captured variables of a
+                    // parked frame through env pointers (found by the
+                    // verifier in a Rails soak: a fresh Hash reachable
+                    // only from a parked stack). Words that still hold
+                    // what the earlier scan saw are settled by its record,
+                    // the others are looked up (`scan_words_delta`).
+                    progress = true;
+                    scan_words_delta(v, key, lo, hi, None);
+                } else {
+                    STACK_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
             done[i] = true;
@@ -3646,12 +3659,16 @@ pub(crate) fn young_defer_card_rem(h: &mut Heap, o: usize) {
 /// contexts (`STACK_RANGES`: parked threads and coroutines) used to be
 /// scanned all at once in the terminating pause of a young collection
 /// (Rails: 10 ranges, 24k words, 0.37 ms of a 1.4 ms pause), because the
-/// earlier pauses run out of budget before reaching them. A parked range
-/// does not change until it is resumed, so each marking slice scans one
-/// that this collection has not scanned in its current registration
-/// (`Visitor::scanned`); `mark_from_roots` then skips it unless it ran
-/// since. Scanning early is the conservative direction: what the range held
-/// when scanned stays marked to the end of the collection.
+/// earlier pauses run out of budget before reaching them. Each marking
+/// slice scans one that this collection has not scanned in its current
+/// registration (`Visitor::scanned`), recording every word and what it hit
+/// (`scan_words_delta`, `STACK_PREV`); the terminating pause compares the
+/// range with that record and looks up only words that changed or that hit
+/// no object then. (The first version skipped such a range outright, as
+/// `young_scan_skip` did for ranges scanned by an earlier termination
+/// attempt: a parked range does change, see `mark_from_roots`.) Scanning
+/// early is the conservative direction: what the range held when scanned
+/// stays marked to the end of the collection.
 fn range_prescan_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| young_incremental() && young_scan_skip_on() && std::env::var("JDRUBY_GC_RANGE_PRESCAN").map_or(true, |v| v != "0"))
@@ -3667,7 +3684,17 @@ unsafe fn prescan_range(v: &mut Visitor) {
             .map(|(&k, &(_, lo, hi, s))| (k, lo, hi, s))
     };
     if let Some((key, lo, hi, seq)) = pick {
-        scan_range(v, key, lo, hi, seq, range_cache_on());
+        // through `scan_words_delta`: it records every word and what it
+        // hit, and the terminating pause compares against that record
+        // (`mark_from_roots`) instead of trusting the range to be unchanged
+        if v.epoch != 0 && v.verify.is_none() && !v.evac {
+            STACK_WORDS.fetch_add((hi.saturating_sub(lo) / 8) as u64, Ordering::Relaxed);
+            // (a record of an earlier collection is not reused)
+            stack_prev_forget(key);
+            scan_words_delta(v, key, lo, hi, None);
+        } else {
+            scan_range(v, key, lo, hi, seq, range_cache_on());
+        }
         v.scanned.insert(key, seq);
         RANGE_PRESCANS.fetch_add(1, Ordering::Relaxed);
     }

@@ -112,6 +112,9 @@ struct Fs<'pr> {
     line: u32,
     /// Parameters of a `def` (for implicit-argument `super`).
     def_params: Option<Option<prism::ParametersNode<'pr>>>,
+    /// compat9: locals of enclosing scopes this block/lambda (or a closure in
+    /// it) uses, first-use order (`Program::outer_names`)
+    outer: Vec<(u64, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -495,6 +498,7 @@ impl<'pr> Lower<'pr> {
             redo: None,
             line: 0,
             def_params: None,
+            outer: vec![],
         });
         id
     }
@@ -511,6 +515,10 @@ impl<'pr> Lower<'pr> {
             }
         }
         let id = fs.id;
+        if !fs.outer.is_empty() {
+            fs.outer.sort_by_key(|x| x.0);
+            self.prog.outer_names.push((id.0, fs.outer.drain(..).map(|x| x.1).collect()));
+        }
         self.prog.funcs[id.0 as usize] = fs.f;
         (id, fs.has_break)
     }
@@ -573,7 +581,50 @@ impl<'pr> Lower<'pr> {
         let Some(Some(ps)) = &fs.def_params else { return false };
         ps.rest().and_then(|r| r.as_rest_parameter_node()).and_then(|r| r.name()).is_some_and(|n| n.as_slice() == name)
     }
+    /// compat9: `name` read `depth` scopes up: every closure crossed on the way records it.
+    fn note_outer(&mut self, name: &[u8], depth: u32) {
+        let mut i = self.fs.len() - 1;
+        while self.fs[i].transparent && i > 0 {
+            i -= 1;
+        }
+        let s = lossy(name);
+        let mut crossed = vec![];
+        let mut owner = None;
+        for k in 0..depth {
+            crossed.push(i);
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+            while self.fs[i].transparent && i > 0 {
+                i -= 1;
+            }
+            if k + 1 == depth {
+                owner = Some(i);
+            }
+        }
+        // listed by the owning scope's local table order (CRuby): (scope, slot)
+        let ord = match owner {
+            Some(o) => {
+                let slot = match self.fs[o].vars.get(name) {
+                    Some(Var::Env(x) | Var::LazyBlk(_, x)) => *x as u64,
+                    _ => u32::MAX as u64,
+                };
+                ((u32::MAX as u64 - o as u64) << 32) | slot
+            }
+            None => u64::MAX,
+        };
+        for c in crossed {
+            let f = &mut self.fs[c];
+            if matches!(f.f.kind, FuncKind::Block | FuncKind::Lambda) && !f.transparent && !f.outer.iter().any(|x| x.1 == s) {
+                f.outer.push((ord, s.clone()));
+            }
+        }
+    }
     fn resolve(&mut self, name: &[u8], depth: u32) -> Option<(u32, Var)> {
+        if depth > 0 && name.first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || *c >= 0x80) {
+            self.note_outer(name, depth);
+        }
         let mut i = self.fs.len() - 1;
         let mut hops = 0u32;
         while self.fs[i].transparent && i > 0 {

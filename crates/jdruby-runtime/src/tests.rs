@@ -504,6 +504,6 @@ fn green_threads() {
 /// Layout promised to codegen (cg4: ME_META_OFFSET in jdruby-abi meta.rs).
 #[test]
 fn rme_meta_offset() {
-    assert_eq!(std::mem::offset_of!(RMe, meta), jdruby_abi::ME_META_OFFSET);
+    assert_eq!(std::mem::offset_of!(RMe, meta_raw), jdruby_abi::ME_META_OFFSET);
     assert_eq!(std::mem::offset_of!(RMe, func), jdruby_abi::ME_FUNC_OFFSET);
 }

@@ -10,7 +10,7 @@ Shares are of ALL samples.
 import re, sys
 from collections import Counter
 rx = re.compile(sys.argv[1]); top = int(sys.argv[2]) if len(sys.argv) > 2 else 20
-PL = re.compile(r"builtin_fast_tramp|builtin_tramp|call::invoke\b|call::dispatch\b|send_flags|jd_rt_send|vm::in_rust|vm::in_compiled|leaf\d|\{closure|core::ops|ops::function")
+PL = re.compile(r"call::call\b|call::call_blk|call::call_kw|call::call_public|call::call_opt|call::call_str|builtin_fast_tramp|builtin_tramp|call::invoke\b|call::dispatch\b|send_flags|jd_rt_send|vm::in_rust|vm::in_compiled|leaf\d|\{closure|core::ops|ops::function")
 def clean(s):
     s = re.sub(r"\+0x[0-9a-f]+", "", s.strip()); s = re.sub(r"\s*\(/home/[^)]*\)", "", s)
     s = re.sub(r"\s*\[jd\d+_f[^\]]*\].*", "", s); return s[:110]

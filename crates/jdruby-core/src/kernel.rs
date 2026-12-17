@@ -1919,6 +1919,20 @@ fn k_eval(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let given = !binding.is_nil();
     let binding = if binding.is_nil() { crate::proc_::make_binding(th, caller_frame(th))? } else { binding };
     let self_ = if given { match binding_payload(binding) { Some(b) => b.self_, None => self_ } } else if s == vm().c.kernel { s } else { match binding_payload(binding) { Some(b) => b.self_, None => self_ } };
+    // compat9: Coverage.start(eval: true) also measures eval'd code given a file name
+    if jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed) && is_string(a[0]) && a.len() >= 3 && is_string(a[2]) {
+        if let Some(cov) = const_get_own(vm().c.object, intern("Coverage")) {
+            let file = str_lossy(a[2]);
+            let first = if a.len() >= 4 && a[3].is_fixnum() { a[3].as_fixnum() } else { 1 };
+            let hook = unsafe { jdruby_runtime::entry::EXEC_LINES_HOOK };
+            if let Some(lines) = hook.and_then(|h| h(&rstr(a[0]).s.clone(), &file)) {
+                let _g = root_scope();
+                let ls = root(ary_new(lines.iter().map(|&l| Value::fixnum(l as i64 + first - 1)).collect()));
+                let p = root(str_from(file));
+                call_str(th, cov, "__eval_loaded", &[p, ls])?;
+            }
+        }
+    }
     eval_string(th, a[0], self_, None, binding, argo(a, 2), argo(a, 3))
 }
 /// `-n`/`-p` Kernel#chomp/chop/sub/gsub: `$_ = $_.op(*a)` on the caller's `$_`

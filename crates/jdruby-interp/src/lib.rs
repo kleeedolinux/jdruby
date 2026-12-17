@@ -170,7 +170,15 @@ unsafe impl Send for IFunc {}
 
 pub struct Module {
     pub prog: jdruby_ir::ProgCell,
+    /// cg32: the `IFunc`s of the functions that are not compact lazy-def
+    /// stubs, in function order; read through `func(fi)` (`fidx`).
     funcs: Box<[IFunc]>,
+    /// cg32: function -> index into `funcs`, or `FI_STUB | i`: compact stub
+    /// `i`, its `IFunc` made on first use (`stubs[i]`, `stub_func`).
+    fidx: Box<[u32]>,
+    stubs: Box<[StubSlot]>,
+    /// cg32: index in `MODS` (compact stub references name the module by it).
+    midx: u32,
     syms: Vec<Value>,
     /// cg32: the compile-side fields, boxed on the first compile job or
     /// deopt (most modules never compile).
@@ -232,6 +240,126 @@ impl Module {
     fn jit(&self) -> &ModJit {
         self.jit.get_or_init(Default::default)
     }
+    /// Number of functions (= `prog.funcs.len()` at load).
+    #[inline]
+    fn nfuncs(&self) -> usize {
+        self.fidx.len()
+    }
+    /// The `IFunc` of function `fi` (a compact stub's is made now).
+    #[inline]
+    fn func(&self, fi: usize) -> &'static IFunc {
+        let s = self.fidx[fi];
+        if s & FI_STUB == 0 {
+            // SAFETY: modules (and so `funcs`) are leaked, never freed
+            return unsafe { &*self.funcs.as_ptr().add(s as usize) };
+        }
+        self.stub_func(fi, s)
+    }
+    /// The `IFunc` of `fi` if it exists (a compact stub not used yet: None).
+    fn func_opt(&self, fi: usize) -> Option<&'static IFunc> {
+        let s = *self.fidx.get(fi)?;
+        if s & FI_STUB == 0 {
+            return Some(unsafe { &*self.funcs.as_ptr().add(s as usize) });
+        }
+        unsafe { self.stubs[(s & !FI_STUB) as usize].f.load(std::sync::atomic::Ordering::Acquire).as_ref() }
+    }
+    /// Every existing `IFunc` (compact stubs not used yet are skipped).
+    fn funcs_iter(&self) -> impl Iterator<Item = &'static IFunc> + '_ {
+        (0..self.nfuncs()).filter_map(|i| self.func_opt(i))
+    }
+    /// A compact stub reference for `def` of function `fi` while its
+    /// `IFunc` does not exist (`RMe::meta` turns it into one).
+    fn stub_ref(&self, fi: usize) -> Option<*const FuncMeta> {
+        let s = self.fidx[fi];
+        if s & FI_STUB == 0 || !self.stubs[(s & !FI_STUB) as usize].f.load(std::sync::atomic::Ordering::Acquire).is_null() {
+            return None;
+        }
+        Some((((self.midx as usize) << 32) | (fi << 1) | 1) as *const FuncMeta)
+    }
+    #[cold]
+    #[inline(never)]
+    fn stub_func(&self, fi: usize, s: u32) -> &'static IFunc {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let slot = &self.stubs[(s & !FI_STUB) as usize];
+        let p = slot.f.load(Acquire);
+        if !p.is_null() {
+            return unsafe { &*p };
+        }
+        // Rust heap only (no GC object): safe wherever a meta is read;
+        // two threads/fibers racing: one wins, the other's copy is dropped
+        let b = Box::into_raw(Box::new(mk_ifunc(self, fi, false, Some(slot.pn))));
+        match slot.f.compare_exchange(std::ptr::null_mut(), b, AcqRel, Acquire) {
+            Ok(_) => {
+                STUB_STATS[1].fetch_add(1, Relaxed);
+                unsafe { &*b }
+            }
+            Err(cur) => {
+                drop(unsafe { Box::from_raw(b) });
+                unsafe { &*cur }
+            }
+        }
+    }
+    /// Makes every compact stub's `IFunc` (before a compile job: it
+    /// addresses every function's meta).
+    fn stubs_all(&self) {
+        for fi in 0..self.nfuncs() {
+            if self.fidx[fi] & FI_STUB != 0 {
+                self.func(fi);
+            }
+        }
+    }
+}
+
+const FI_STUB: u32 = 1 << 31;
+
+/// cg32: a compact lazy-def stub: its `IFunc` once made, and its interned
+/// parameter names (16 B + the 4 B `fidx` entry instead of a 192 B `IFunc`).
+struct StubSlot {
+    f: std::sync::atomic::AtomicPtr<IFunc>,
+    pn: *const u64,
+}
+/// cg32: compact stubs created at load / materialised.
+pub static STUB_STATS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// cg32 `JDRUBY_STUB_COMPACT=0`: every lazy-def stub gets its `IFunc` at
+/// load (the old eager path).
+fn stub_compact_on() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| {
+        let on = std::env::var("JDRUBY_STUB_COMPACT").as_deref() != Ok("0");
+        if on {
+            let _ = rt::ME_STUB_HOOK.set(stub_hook);
+            let _ = rt::ME_STUB_ARITY.set(stub_arity);
+        }
+        on
+    })
+}
+
+/// Module and function of a compact stub reference (`Module::stub_ref`).
+fn stub_target(tag: *const FuncMeta) -> Option<(&'static Module, usize)> {
+    let t = tag as usize;
+    let (mi, fi) = (t >> 32, (t & 0xffff_ffff) >> 1);
+    let p = *MODS.lock().unwrap_or_else(|e| e.into_inner()).get(mi)?;
+    // SAFETY: modules are leaked, never freed
+    let m = unsafe { &*(p as *const Module) };
+    (fi < m.nfuncs()).then_some((m, fi))
+}
+
+fn stub_hook(tag: *const FuncMeta) -> *const FuncMeta {
+    stub_target(tag).map_or(std::ptr::null(), |(m, fi)| &m.func(fi).meta as *const FuncMeta)
+}
+
+/// `rb_method_entry_arity` from the stub's parameters (runtime entry.rs
+/// `me_arity_from_meta`, same formula).
+fn stub_arity(tag: *const FuncMeta) -> i32 {
+    let Some((m, fi)) = stub_target(tag) else { return -1 };
+    let pr = &m.prog.funcs[fi].params;
+    let req = (pr.req + pr.post) as i32 + pr.kw.iter().any(|k| k.1) as i32;
+    if pr.rest || pr.opt > 0 {
+        -(req + 1)
+    } else {
+        req
+    }
 }
 
 /// cg32: the metas' interned name arrays (kw/env/param names) of every
@@ -282,7 +410,7 @@ impl Module {
     }
     pub fn entry_meta(&self) -> *const FuncMeta {
         let e = self.prog.entry.map(|e| e.0 as usize).unwrap_or(0);
-        &self.funcs[e].meta
+        &self.func(e).meta
     }
 }
 
@@ -320,6 +448,9 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
     let m: &'static mut Module = Box::leak(Box::new(Module {
         prog: jdruby_ir::ProgCell::new(prog),
         funcs: Box::new([]),
+        fidx: Box::new([]),
+        stubs: Box::new([]),
+        midx: u32::MAX,
         syms,
         jit: OnceLock::new(),
         eval_env: Cell::new(NIL),
@@ -336,34 +467,71 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
         file_ref: StrRef { ptr: std::ptr::null(), len: 0 },
     }));
     let once = once_bodies(&m.prog);
-    let mp = m as *const Module;
     m.file_ref = StrRef { ptr: m.prog.file.as_ptr(), len: m.prog.file.len() };
-    let file: *const StrRef = &m.file_ref;
-    let mut fs = Vec::with_capacity(m.prog.funcs.len());
-    // cg32: leaked like the module itself (no per-module Vec of them)
-    let arr = |v: Vec<u64>| -> *const u64 {
-        if v.is_empty() {
-            return std::ptr::null();
+    install_funcs(m, &once);
+    load_finish(m)
+}
+
+/// cg32: the `IFunc`s of a new module (compact stubs get a slot only).
+fn install_funcs(m: &mut Module, once: &[bool]) {
+    let compact = stub_compact_on() && !m.prog.lazy.is_empty();
+    let n = m.prog.funcs.len();
+    let (mut fs, mut fidx, mut st) = (Vec::with_capacity(n), Vec::with_capacity(n), vec![]);
+    for fi in 0..n {
+        if compact && m.prog.is_lazy_stub(fi as u32) {
+            fidx.push(FI_STUB | st.len() as u32);
+            // the parameter names are dropped from the HIR below: kept here
+            st.push(StubSlot { f: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()), pn: param_names_of(&m.prog.funcs[fi].params) });
+            continue;
         }
-        META_ARRAY_BYTES.fetch_add(v.len() * 8, Relaxed);
-        Box::leak(v.into_boxed_slice()).as_ptr()
-    };
-    for (fi, f) in m.prog.funcs.iter().enumerate() {
+        fidx.push(fs.len() as u32);
+        fs.push(mk_ifunc(m, fi, once[fi], None));
+    }
+    STUB_STATS[0].fetch_add(st.len(), Relaxed);
+    m.funcs = fs.into_boxed_slice();
+    m.fidx = fidx.into_boxed_slice();
+    m.stubs = st.into_boxed_slice();
+}
+
+// cg32: leaked like the module itself (no per-module Vec of them)
+fn arr(v: Vec<u64>) -> *const u64 {
+    if v.is_empty() {
+        return std::ptr::null();
+    }
+    META_ARRAY_BYTES.fetch_add(v.len() * 8, Relaxed);
+    Box::leak(v.into_boxed_slice()).as_ptr()
+}
+
+/// Interned parameter names in slot order, keywords in `kw_perm` order (null: unknown).
+fn param_names_of(pr: &jdruby_ir::Params) -> *const u64 {
+    if pr.names.is_empty() || pr.names.len() != pr.slot_count() as usize {
+        return std::ptr::null();
+    }
+    let perm = kw_perm(pr);
+    let mut names = pr.names.clone();
+    let kwbase = (pr.req + pr.opt + pr.rest as u32 + pr.post) as usize;
+    if kwbase + perm.len() <= names.len() {
+        for (j, &k) in perm.iter().enumerate() {
+            names[kwbase + j] = pr.names[kwbase + k].clone();
+        }
+    }
+    arr(names.iter().map(|s| intern(s)).collect())
+}
+
+/// The `IFunc` of function `fi` of `m` (`pn`: its parameter names when the
+/// HIR no longer has them).
+fn mk_ifunc(m: &Module, fi: usize, once: bool, pn: Option<*const u64>) -> IFunc {
+    let mp = m as *const Module;
+    let file: *const StrRef = &m.file_ref;
+    let f = &m.prog.funcs[fi];
+    {
         let pr = &f.params;
         let perm = kw_perm(pr);
         let kw_names = arr(perm.iter().map(|&i| m.syms[pr.kw[i].0 .0 as usize].0).collect());
         let env_names = arr(f.env_slots.iter().map(|s| intern(s)).collect());
-        let param_names = if pr.names.is_empty() || pr.names.len() != pr.slot_count() as usize {
-            std::ptr::null()
-        } else {
-            let mut names = pr.names.clone();
-            let kwbase = (pr.req + pr.opt + pr.rest as u32 + pr.post) as usize;
-            if kwbase + perm.len() <= names.len() {
-                for (j, &k) in perm.iter().enumerate() {
-                    names[kwbase + j] = pr.names[kwbase + k].clone();
-                }
-            }
-            arr(names.iter().map(|s| intern(s)).collect())
+        let param_names = match pn {
+            Some(p) => p,
+            None => param_names_of(pr),
         };
         let mut slot = pr.req + pr.opt;
         let rest_slot = if pr.rest { slot as i32 } else { -1 };
@@ -392,7 +560,7 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
             FuncKind::ClassBody => jdruby_abi::FuncKind::ClassBody,
             FuncKind::Eval => jdruby_abi::FuncKind::Eval,
         };
-        fs.push(IFunc {
+        IFunc {
             meta: FuncMeta {
                 name: StrRef { ptr: f.name.as_ptr(), len: f.name.len() },
                 file,
@@ -425,7 +593,7 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
             rel: std::sync::atomic::AtomicU8::new(
                 if m.prog.is_lazy_stub(fi as u32) {
                     REL_STUB
-                } else if once[fi] {
+                } else if once {
                     REL_ONCE_HIR
                 } else if matches!(f.kind, FuncKind::Top | FuncKind::ClassBody | FuncKind::Eval) {
                     REL_ONCE
@@ -450,9 +618,23 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
             respec: std::sync::atomic::AtomicU8::new(0),
             bl: AtomicUsize::new(0),
             blx: AtomicUsize::new(0),
-        });
+        }
     }
-    m.funcs = fs.into_boxed_slice();
+}
+
+/// The rest of `load_with` once the `IFunc`s exist.
+fn load_finish(m: &'static mut Module) -> &'static Module {
+    let mp = m as *const Module;
+    // compat9: Ractor isolation (Proc#__jd_outer_vars); the names are not needed in the HIR
+    for (fi, names) in std::mem::take(&mut m.prog.get_mut().outer_names) {
+        if let Some(g) = m.func_opt(fi as usize) {
+            jdruby_runtime::outer_names_set(&g.meta, &names);
+        } else if let Some(f) = m.prog.funcs.get(fi as usize) {
+            // no IFunc yet (cg32 compact stub): by shape (runtime binding.rs)
+            let sig = jdruby_runtime::outer_sig_of(&m.prog.file, f.line, &f.name, f.kind as u8, f.env_slots.len() as u32, f.params.req, f.params.opt);
+            jdruby_runtime::outer_names_set_sig(sig, &names);
+        }
+    }
     if hir_drop_on() {
         // cg26: parameter names live on as interned symbols in the metas
         // (`param_names`); nothing reads the strings after this point
@@ -481,9 +663,16 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
         m.prog.get_mut().symbols = Vec::new();
         m.syms_dropped.store(true, Relaxed);
     }
-    MODS.lock().unwrap_or_else(|e| e.into_inner()).push(mp as usize);
+    {
+        let mut g = MODS.lock().unwrap_or_else(|e| e.into_inner());
+        m.midx = g.len() as u32;
+        g.push(mp as usize);
+    }
     // nearest lexical ancestor owning an env (= whose env is env.parent)
-    for fi in 0..m.funcs.len() {
+    for fi in 0..m.nfuncs() {
+        if m.fidx[fi] & FI_STUB != 0 {
+            continue; // a method
+        }
         let f = &m.prog.funcs[fi];
         if !matches!(f.kind, FuncKind::Block | FuncKind::Lambda | FuncKind::Eval) {
             continue;
@@ -495,9 +684,10 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
                 let p = match m.alias {
                     // the method's frames run under the stub's meta
                     Some((e, a)) if e == c.0 => unsafe { &(*(a as *const IFunc)).meta as *const FuncMeta },
-                    _ => &m.funcs[c.0 as usize].meta as *const FuncMeta,
+                    _ => &m.func(c.0 as usize).meta as *const FuncMeta,
                 };
-                m.funcs[fi].meta.parent = p;
+                let i = m.fidx[fi] as usize;
+                m.funcs[i].meta.parent = p;
                 break;
             }
             cur = pf.parent;
@@ -517,8 +707,8 @@ thread_local! {
 /// primed to run the entry function of `m` on its next cref-data entry.
 pub fn main_entry(m: &'static Module) -> (JdFn, *const FuncMeta) {
     let e = m.prog.entry.map(|e| e.0 as usize).unwrap_or(0);
-    NEXT.with(|n| n.set(&m.funcs[e]));
-    (tramp as JdFn, &m.funcs[e].meta)
+    NEXT.with(|n| n.set(m.func(e)));
+    (tramp as JdFn, &m.func(e).meta)
 }
 
 /// Runs the entry function of `m` (loader, eval) and returns its result and,
@@ -530,7 +720,7 @@ pub unsafe fn run_entry(m: &'static Module, th: *mut ThreadHead, self_: Value, d
 pub unsafe fn run_entry_blk(m: &'static Module, th: *mut ThreadHead, self_: Value, data: Value, blk: Value) -> (Value, Value) {
     let e = m.prog.entry.map(|e| e.0 as usize).unwrap_or(0);
     m.eval_env.set(Value(0));
-    let r = enter(&m.funcs[e], th, self_, 0, std::ptr::null(), blk, data);
+    let r = enter(m.func(e), th, self_, 0, std::ptr::null(), blk, data);
     (r, m.eval_env.get())
 }
 
@@ -1000,7 +1190,7 @@ fn decode(m: &Module, fi: usize) -> Code {
                                 fl |= CALL_BLOCK_PASS;
                                 Blk::Pass(*r)
                             }
-                            Some(BlockArg::Literal(c)) => Blk::Lit(&m.lits().funcs[c.0 as usize]),
+                            Some(BlockArg::Literal(c)) => Blk::Lit(m.lits().func(c.0 as usize)),
                         };
                         Op::Send(Box::new(SendOp {
                             dst: *dst,
@@ -1023,7 +1213,7 @@ fn decode(m: &Module, fi: usize) -> Code {
                 Inst::Poll => Op::Poll,
                 Inst::FrameSet { slot } => Op::FrameSet(slot.unwrap_or(NOH)),
                 Inst::FramePush { slot, func, recv, data } => {
-                    Op::FramePush(*slot, Box::new(FrameSite { func: &m.lits().funcs[func.0 as usize], recv: *recv, data: *data }))
+                    Op::FramePush(*slot, Box::new(FrameSite { func: m.lits().func(func.0 as usize), recv: *recv, data: *data }))
                 }
                 other => {
                     if let Inst::Super { .. } = other {
@@ -1137,7 +1327,8 @@ unsafe fn resolve(data: Value) -> &'static IFunc {
         if kind == Kind::Proc as u64 {
             f = *((data.0 as *const u8).add(PROC_META_OFF) as *const *const IFunc);
         } else if kind == Kind::Internal as u64 && fl >> FL_KIND_SHIFT == rt::INT_ME {
-            f = *((data.0 as *const u8).add(ME_META_OFFSET) as *const *const IFunc);
+            // cg32: RMe::meta (a compact stub reference gets its IFunc now)
+            f = rt::rme(data).meta() as *const IFunc;
         }
     }
     if f.is_null() {
@@ -1321,7 +1512,7 @@ unsafe fn resolve_stub(f: &'static IFunc) -> Result<(), String> {
     let e = p.entry.map(|e| e.0 as usize).ok_or("jdruby: lazy def without entry")?;
     let sub = load_with(p, Some(f));
     let _ = sub.refetch.set(Box::new((m as *const Module as usize, d.clone())));
-    let real = &sub.funcs[e];
+    let real = sub.func(e);
     if lazy_check() {
         let (a, b) = (&f.meta.params, &real.meta.params);
         let names = |x: &FuncMeta| -> Vec<u64> {
@@ -1496,7 +1687,7 @@ fn restore_dropped(m: &'static Module) -> bool {
     // same register count (a changed source is a miss, never a mixed module;
     // a released run-once body holds a 1-block stand-in: `release_hir`)
     let kept = |i: usize, a: &jdruby_ir::Function, b: &jdruby_ir::Function| {
-        b.blocks.is_empty() || m.funcs[i].rel.load(Relaxed) == REL_HIR_RELEASED || a.nregs == b.nregs && a.blocks.len() == b.blocks.len()
+        b.blocks.is_empty() || m.func_opt(i).is_some_and(|g| g.rel.load(Relaxed) == REL_HIR_RELEASED) || a.nregs == b.nregs && a.blocks.len() == b.blocks.len()
     };
     let same = |p: &Program| {
         p.funcs.len() == m.prog.funcs.len()
@@ -1630,7 +1821,7 @@ fn release_lazy_now(m: &'static Module) {
     }
     let _h = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut k = 0;
-    for f in m.funcs.iter() {
+    for f in m.funcs_iter() {
         let fi = f.fi as usize;
         if !in_method[fi] || f.rel.load(Relaxed) != REL_NEVER || !f.code.load(std::sync::atomic::Ordering::Acquire).is_null() || p.funcs[fi].blocks.is_empty() {
             continue;
@@ -1702,7 +1893,7 @@ fn restore_lazy(f: &IFunc) -> bool {
     let all = lazy_whole_file();
     let mut left = false;
     let _h = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
-    for g in m.funcs.iter() {
+    for g in m.funcs_iter() {
         if g.rel.load(Relaxed) != REL_LAZY {
             continue;
         }
@@ -1717,6 +1908,15 @@ fn restore_lazy(f: &IFunc) -> bool {
         drop(unsafe { m.prog.replace_body(gi, body, nregs) });
         g.rel.store(REL_NEVER, Relaxed);
         LAZY_STATS[1].fetch_add(1, Relaxed);
+    }
+    // compat9: closures inside the restored bodies (Proc#__jd_outer_vars)
+    for (gi, names) in p.outer_names.iter() {
+        if let Some(g) = m.func_opt(*gi as usize) {
+            jdruby_runtime::outer_names_set(&g.meta, names);
+        } else if let Some(f) = p.funcs.get(*gi as usize) {
+            let sig = jdruby_runtime::outer_sig_of(&p.file, f.line, &f.name, f.kind as u8, f.env_slots.len() as u32, f.params.req, f.params.opt);
+            jdruby_runtime::outer_names_set_sig(sig, names);
+        }
     }
     // the last lazy body of the module: the cached program is dead
     if !left {
@@ -1755,11 +1955,11 @@ fn lazy_whole_file() -> bool {
 
 /// Every lazy body of `m` back (before a compile job reads the module).
 fn restore_all_lazy(m: &'static Module) -> bool {
-    if !m.funcs.iter().any(|x| x.rel.load(Relaxed) == REL_LAZY) {
+    if !m.funcs_iter().any(|x| x.rel.load(Relaxed) == REL_LAZY) {
         return true;
     }
     let _g = REL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for f in m.funcs.iter() {
+    for f in m.funcs_iter() {
         if f.rel.load(Relaxed) == REL_LAZY && !restore_lazy(f) {
             // source gone: the body stays empty; entering it raises. The
             // optimisers must not see an empty body as code, so no compile.
@@ -2007,10 +2207,9 @@ fn compile_job(j: &Job) -> Result<Finish, String> {
     let h = HOOKS.get().ok_or("no JIT hooks")?;
     let f = unsafe { &*j.f };
     let m = f.module();
-    let addrs: Vec<(usize, u64)> = m
-        .funcs
-        .iter()
-        .enumerate()
+    // cg32: `submit` made every compact stub's IFunc (`stubs_all`)
+    let addrs: Vec<(usize, u64)> = (0..m.nfuncs())
+        .map(|k| (k, m.func(k)))
         .map(|(k, x)| match m.alias {
             // a lazy def's method is known by its stub (cg24)
             Some((e, a)) if e as usize == k => (k, a as u64),
@@ -2047,6 +2246,7 @@ fn submit(job: Job) {
     // the optimisers read every body of the module (lazy lowering, cg22)
     let jm = unsafe { &*job.f }.module();
     jm.jitted.store(true, std::sync::atomic::Ordering::SeqCst);
+    jm.stubs_all();
     restore_syms(jm);
     if !restore_dropped(jm) {
         return;
@@ -2146,7 +2346,10 @@ fn lazy_code_hook(me: Value) -> usize {
     if m.func as usize != tramp as usize || TRAMPED.load(Relaxed) {
         return 0;
     }
-    let f = m.meta as *const IFunc;
+    if m.meta_raw as usize & 1 != 0 {
+        return 0; // cg32: a compact stub with no IFunc yet has no code
+    }
+    let f = m.meta() as *const IFunc;
     // FuncMeta is the first field of IFunc (resolve() reads it the same way)
     if f.is_null() || unsafe { (*f).magic } != MAGIC {
         return 0;
@@ -2471,7 +2674,7 @@ impl Cx {
         }
     }
     fn exec_fn(&self, body: jdruby_ir::FuncId) -> &'static IFunc {
-        &self.m.lits().funcs[body.0 as usize]
+        self.m.lits().func(body.0 as usize)
     }
     unsafe fn exec_body(&self, module: Value, body: jdruby_ir::FuncId) -> Value {
         let f = self.exec_fn(body);
@@ -3005,7 +3208,7 @@ fn deopt_module(m: &'static Module, root: usize) -> &'static Module {
     let mk = |p: Program| -> &'static Module {
         let d = load(p);
         d.lits.set(m);
-        for f in d.funcs.iter() {
+        for f in d.funcs_iter() {
             f.rel.store(REL_NEVER, Relaxed); // resumed activations use their ops
         }
         d
@@ -3085,7 +3288,7 @@ pub unsafe extern "C" fn jd_deopt(
     let b = ((pos >> 22) & 0x3f_ffff) as usize;
     let i = (pos & 0x3f_ffff) as usize;
     let dm = deopt_module(m, root);
-    let df = &dm.funcs[f.fi as usize];
+    let df = dm.func(f.fi as usize);
     let code = df.code();
     let pc = code.starts[b] as usize + i;
     if why != DEOPT_FORCED {
@@ -3110,7 +3313,7 @@ pub unsafe extern "C" fn jd_deopt(
         let entry_code = |f: &IFunc| -> usize {
             if is_method {
                 let me = rt::rme((*fr).data);
-                if me.meta == &f.meta as *const FuncMeta && me.func as usize != tramp as usize {
+                if me.meta() == &f.meta as *const FuncMeta && me.func as usize != tramp as usize {
                     return me.func as usize;
                 }
             }
@@ -3314,7 +3517,7 @@ unsafe fn gen(cx: &Cx, i: &Inst) -> Value {
                     fl |= CALL_BLOCK_PASS;
                     cx.g(*r)
                 }
-                Some(BlockArg::Literal(c)) => cx.make_proc(&cx.m.lits().funcs[c.0 as usize], false),
+                Some(BlockArg::Literal(c)) => cx.make_proc(cx.m.lits().func(c.0 as usize), false),
             };
             // keep the block reachable from the native stack
             let bk = [b];
@@ -3330,7 +3533,7 @@ unsafe fn gen(cx: &Cx, i: &Inst) -> Value {
             std::hint::black_box(&bk);
             set!(*dst, v)
         }
-        Inst::MakeProc { dst, func, lambda } => set!(*dst, cx.make_proc(&cx.m.lits().funcs[func.0 as usize], *lambda)),
+        Inst::MakeProc { dst, func, lambda } => set!(*dst, cx.make_proc(cx.m.lits().func(func.0 as usize), *lambda)),
         Inst::BlockProc(d) => set!(*d, rt::jd_rt_block_proc(th, fr)),
         Inst::Splat { dst, src } => set!(*dst, rt::jd_rt_splat(th, cx.g(*src))),
         Inst::ArrayPush { ary, src } => {
@@ -3347,14 +3550,21 @@ unsafe fn gen(cx: &Cx, i: &Inst) -> Value {
         Inst::StrConcat { dst, parts } => set!(*dst, cx.with_argv(parts, |av| rt::jd_rt_str_concat(th, parts.len() as _, av))),
         Inst::StrToSym { dst, src } => set!(*dst, rt::jd_rt_str_to_sym(th, cx.g(*src))),
         Inst::Regexp { dst, src, opts, site } => set!(*dst, rt::assume::jd_rt_regexp_lit(th, cx.g(*src), ((*site as u64) << 32) | *opts as u64)),
-        Inst::DefMethod { dst, name, func } => {
-            let f = &cx.m.lits().funcs[func.0 as usize];
-            set!(*dst, rt::jd_rt_def_method(th, fr, cx.sym(*name), code_of(f), &f.meta))
-        }
-        Inst::DefSingletonMethod { dst, recv, name, func } => {
-            let f = &cx.m.lits().funcs[func.0 as usize];
-            set!(*dst, rt::jd_rt_def_smethod(th, fr, cx.g(*recv), cx.sym(*name), code_of(f), &f.meta))
-        }
+        // cg32: a compact stub is defined by reference (no IFunc until used)
+        Inst::DefMethod { dst, name, func } => match cx.m.lits().stub_ref(func.0 as usize) {
+            Some(r) => set!(*dst, rt::jd_rt_def_method(th, fr, cx.sym(*name), tramp as JdFn, r)),
+            None => {
+                let f = cx.m.lits().func(func.0 as usize);
+                set!(*dst, rt::jd_rt_def_method(th, fr, cx.sym(*name), code_of(f), &f.meta))
+            }
+        },
+        Inst::DefSingletonMethod { dst, recv, name, func } => match cx.m.lits().stub_ref(func.0 as usize) {
+            Some(r) => set!(*dst, rt::jd_rt_def_smethod(th, fr, cx.g(*recv), cx.sym(*name), tramp as JdFn, r)),
+            None => {
+                let f = cx.m.lits().func(func.0 as usize);
+                set!(*dst, rt::jd_rt_def_smethod(th, fr, cx.g(*recv), cx.sym(*name), code_of(f), &f.meta))
+            }
+        },
         Inst::DefClass { dst, base, name, superclass, body } => {
             let s = match superclass {
                 Some(r) => cx.g(*r),
@@ -3492,7 +3702,7 @@ unsafe fn zsuper_args(cx: &Cx, fl: &mut u64) -> Vec<Reg> {
 
 /// Debug: number of functions decoded so far in `m`.
 pub fn decoded_count(m: &Module) -> usize {
-    m.funcs.iter().filter(|f| !f.code.load(Relaxed).is_null()).count()
+    m.funcs_iter().filter(|f| !f.code.load(Relaxed).is_null()).count()
 }
 
 /// Drops the growth slack of the lowered program's vectors (cg17: the HIR
@@ -3609,7 +3819,7 @@ fn tier_report(n: usize) -> String {
         if m.is_deopt() {
             continue;
         }
-        for f in m.funcs.iter() {
+        for f in m.funcs_iter() {
             let c = f.calls.load(Relaxed);
             tot += c as u64;
             let bl = f.bl.load(Relaxed);
@@ -3672,7 +3882,7 @@ pub fn mem_report() -> String {
         if m.is_deopt() {
             continue; // counted as its owner's deopt_hir
         }
-        nf += m.funcs.len();
+        nf += m.nfuncs();
         hir += prog_bytes(&m.prog);
         {
             use std::mem::size_of;
@@ -3684,7 +3894,7 @@ pub fn mem_report() -> String {
                 let b = f.blocks.capacity() * size_of::<jdruby_ir::Block>() + f.blocks.iter().map(|b| b.insts.capacity() * size_of::<Inst>()).sum::<usize>();
                 split[3] += b;
                 split[4] += func_bytes(f) - b.min(func_bytes(f));
-                if !m.funcs[fi].code.load(Relaxed).is_null() {
+                if m.func_opt(fi).is_some_and(|g| !g.code.load(Relaxed).is_null()) {
                     split[5] += func_bytes(f); // decoded and still resident
                 }
                 if p.is_lazy_stub(fi as u32) {
@@ -3696,10 +3906,11 @@ pub fn mem_report() -> String {
         for (fi, f) in m.prog.funcs.iter().enumerate() {
             let i = match m.alias {
                 // a lazy def's method runs as its stub (cg24)
-                Some((e, a)) if e as usize == fi => unsafe { &*(a as *const IFunc) },
-                _ => &m.funcs[fi],
+                Some((e, a)) if e as usize == fi => Some(unsafe { &*(a as *const IFunc) }),
+                _ => m.func_opt(fi),
             };
-            if i.calls.load(Relaxed) == 0 && i.code.load(Relaxed).is_null() && i.compiled.load(Relaxed) == 0 {
+            // a compact stub never used counts as never called
+            if i.is_none_or(|i| i.calls.load(Relaxed) == 0 && i.code.load(Relaxed).is_null() && i.compiled.load(Relaxed) == 0) {
                 never += func_bytes(f);
                 never_n += 1;
                 let k = match f.kind {
@@ -3711,7 +3922,7 @@ pub fn mem_report() -> String {
             }
             if matches!(f.kind, FuncKind::Top | FuncKind::ClassBody) {
                 hir_body += func_bytes(f);
-                ops_body += unsafe { m.funcs[fi].code.load(Relaxed).as_ref() }.map_or(0, code_bytes);
+                ops_body += m.func_opt(fi).and_then(|g| unsafe { g.code.load(Relaxed).as_ref() }).map_or(0, code_bytes);
             }
             for b in &f.blocks {
                 ninst += b.insts.len();
@@ -3721,8 +3932,9 @@ pub fn mem_report() -> String {
         if top_n > 0 && never_kind[0] > before {
             top.push((never_kind[0] - before, m.prog.file.clone(), m.prog.lazy.len(), m.prog.funcs.iter().filter(|f| f.kind == FuncKind::Method).count()));
         }
-        meta += m.funcs.len() * std::mem::size_of::<IFunc>() + m.syms.capacity() * 8 + std::mem::size_of::<Module>();
-        for f in m.funcs.iter() {
+        meta += m.funcs_iter().count() * std::mem::size_of::<IFunc>() + m.syms.capacity() * 8 + std::mem::size_of::<Module>();
+        meta += m.fidx.len() * 4 + m.stubs.len() * std::mem::size_of::<StubSlot>();
+        for f in m.funcs_iter() {
             if let Some(c) = unsafe { f.code.load(Relaxed).as_ref() } {
                 nd += 1;
                 ops += code_bytes(c);
@@ -3759,6 +3971,7 @@ pub fn mem_report() -> String {
     meta += META_ARRAY_BYTES.load(Relaxed);
     let (bn, _, bb, bm) = baseline::stats();
     let mb = |x: usize| x as f64 / 1048576.0;
+    eprintln!("JDMEM stub_compact on={} stubs={} materialised={} (slot {}B + 4B index each)", stub_compact_on(), STUB_STATS[0].load(Relaxed), STUB_STATS[1].load(Relaxed), std::mem::size_of::<StubSlot>());
     eprintln!("JDMEM ops_split tier2={:.1} baseline={:.1} opvec={:.1} hand_starts={:.1} sends={:.1} (n {}) ops_n={}", mb(ops_split[0]), mb(ops_split[1]), mb(ops_split[2]), mb(ops_split[3]), mb(ops_split[4]), ops_split[5], ops_split[6]);
     eprintln!(
         "JDMEM hir_split fn_structs={:.1} ({}B each) symbols={:.1} strings={:.1} bodies={:.1} names_args={:.1} decoded_hir={:.1} stubs={} params_shared={}",

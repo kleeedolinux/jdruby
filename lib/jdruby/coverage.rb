@@ -24,7 +24,7 @@ module Coverage
 
   def self.supported?(mode)
     raise TypeError, "wrong argument type #{mode.class} (expected Symbol)" unless mode.is_a?(Symbol)
-    %i[lines oneshot_lines].include?(mode)
+    %i[lines oneshot_lines eval].include?(mode)
   end
 
   def self.__modes(modes)
@@ -68,6 +68,11 @@ module Coverage
   def self.__loaded(path, lines)
     return if @state == :idle
     n = lines.max || 0
+    # CRuby: one entry per source line (trailing lines without code are nil too)
+    begin
+      n = [n, File.foreach(path).count].max
+    rescue SystemCallError, IOError
+    end
     arr = Array.new(n)
     lines.each { |l| arr[l - 1] = 0 if l > 0 }
     if @modes[:oneshot_lines]
@@ -75,6 +80,16 @@ module Coverage
     else
       @files[path] = { lines: arr }
     end
+    nil
+  end
+
+  # :nodoc: Kernel#eval with a file name while measuring (jdruby-core kernel.rs k_eval)
+  def self.__eval_loaded(path, lines)
+    return if @state == :idle || !@modes[:eval] || @files.key?(path)
+    n = lines.max || 0
+    arr = Array.new(n)
+    lines.each { |l| arr[l - 1] = 0 if l > 0 }
+    @files[path] = @modes[:oneshot_lines] ? { oneshot: [], oneshot_seen: {}, exec: lines } : { lines: arr }
     nil
   end
 

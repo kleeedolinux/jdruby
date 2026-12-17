@@ -67,6 +67,10 @@ pub struct Program {
     /// `(def node start offset, function)` of every eagerly lowered `def`
     /// (only with `LowerOptions::record_defs`: the `JDRUBY_LAZY_CHECK` oracle).
     pub def_starts: Vec<(u32, u32)>,
+    /// compat9: per block/lambda that reads or writes locals of an enclosing
+    /// scope, (function, those names in first-use order): Ractor.new's
+    /// "can not isolate a Proc" check (Proc#__jd_outer_vars).
+    pub outer_names: Vec<(u32, Vec<String>)>,
 }
 
 /// A `def` whose body is lowered on the first call (`Program::lazy`): its

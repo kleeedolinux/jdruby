@@ -12,6 +12,8 @@ for t in 0 1 2; do echo "conform t$t: $(JDRUBY_TIER=$t python3 tools/conform.py 
 echo "conform lazy2+check: $(JDRUBY_LAZY_DEF=2 JDRUBY_LAZY_CHECK=1 python3 tools/conform.py --impl "$B" --baseline tests/baseline.json --quiet --jobs 8 --timeout 180 2>&1 | grep TOTAL)"
 echo "conform t1 stress: $(JDRUBY_TIER=1 JDRUBY_GC_STRESS=1 python3 tools/conform.py --impl "$B" --baseline tests/baseline.json --quiet --jobs 8 --timeout 180 2>&1 | grep TOTAL)"
 echo "stdlib: $(bash tools/stdlib_test.sh "$B" 2>&1 | grep -E "TOTAL|fail " | tr '\n' ' ')"
+# cg32: the AOT tests need libjdruby_aot.a next to the test binary (built by `cargo build`, not `cargo test`)
+cargo build --release -p jdruby > /dev/null 2>&1
 echo "cli: $(cargo test --release -p jdruby 2>&1 | grep -E "^test result|FAILED|panicked" | tr '\n' ' ')"
 echo "lower/ir/opt/interp: $(cargo test --release -p jdruby-lower -p jdruby-ir -p jdruby-opt -p jdruby-interp 2>&1 | grep -E "^test result|FAILED" | tr '\n' ' ')"
 export XDG_CACHE_HOME="$WD/xdg"
