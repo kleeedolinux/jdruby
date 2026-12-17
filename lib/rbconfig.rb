@@ -28,9 +28,9 @@ module RbConfig
   DESTDIR = ""
   CONFIG = {
     "DESTDIR" => "",
-    "MAJOR" => "4", "MINOR" => "0", "TEENY" => "0", "PATCHLEVEL" => "0",
+    "MAJOR" => "4", "MINOR" => "0", "TEENY" => "9", "PATCHLEVEL" => "0",
     "ruby_version" => "4.0.0",
-    "RUBY_PROGRAM_VERSION" => "4.0.0",
+    "RUBY_PROGRAM_VERSION" => "4.0.9",
     "RUBY_API_VERSION" => "4.0",
     "RUBY_BASE_NAME" => "jdruby",
     "RUBY_INSTALL_NAME" => File.basename(exe),

@@ -416,7 +416,7 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
         .iter()
         .map(|o| match o {
             Op::Send(s) if inline_send(s) => s.args.len(),
-            Op::Yield(_, args, _) if args.len() <= 8 => args.len(),
+            Op::Yield(_, y) if y.args.len() <= 8 => y.args.len(),
             _ => 0,
         })
         .max()
@@ -477,7 +477,7 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
     // backward edges: (label, pc of the branch, target pc)
     let mut backs: Vec<(Label, usize)> = vec![];
     let exc_target = |pc: usize| -> Label {
-        match code.hand[pc] {
+        match code.hand_at(pc) {
             NOH => exit_undef,
             h => labels[h as usize],
         }
@@ -522,8 +522,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 }
                 _ => {}
             }
-            if code.hand[pc] != NOH {
-                joins[code.hand[pc] as usize] = true;
+            if code.hand_at(pc) != NOH {
+                joins[code.hand_at(pc) as usize] = true;
             }
         }
     }
@@ -649,7 +649,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
             // `jit_chain_guard` on getinstancevariable (codegen.rs
             // GET_IVAR_MAX_DEPTH); a miss runs the op and shifts the
             // previous entry into the chain (`bl_ivar_miss`)
-            Op::IvarGet(d, _, sc) if spec => {
+            Op::IvarGet(d, ns) if spec => {
+                let sc = &ns.sc;
                 let l = a.label();
                 let ways: &'static mut [u64; 2 * IV_WAYS] = Box::leak(Box::new([0u64; 2 * IV_WAYS]));
                 let wp = ways.as_ptr() as u64;
@@ -691,7 +692,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
             }
             // BBV: string literal = direct runtime call (perf1: Str* 2.7M
             // bl_op dispatches per Rails run); YJIT putstring/putchilledstring
-            Op::Str(d, p, n, fl) if spec => {
+            Op::Str(d, l) if spec => {
+                let (p, n, fl) = (&l.p, &l.n, &l.fl);
                 a.mov_rr(RDI, TH);
                 a.mov_ri(RSI, *p as u64);
                 a.mov_ri(RDX, *n as u64);
@@ -789,7 +791,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.bind(done);
                 a.store(REGS, rd(*d), RDX);
             }
-            Op::FStr(d, _, _, _, c) => {
+            Op::FStr(d, l) => {
+                let c = &l.c;
                 // frozen literal: the pinned fstring once resolved (embedded
                 // if already known, else loaded from the op's cell; empty
                 // cell -> `bl_op` fills it)
@@ -1111,7 +1114,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.call_m(G, gd(G_WB));
                 a.bind(done);
             }
-            Op::Aset(d, x, i, v) => {
+            Op::Aset(d, r3) => {
+                let [x, i, v] = &**r3;
                 // jd_rt_op_aset's Array fast path (in-bounds, not frozen)
                 let l = a.label();
                 slow.push((l, pc));
@@ -1167,7 +1171,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.call_m(G, gd(G_WBS));
                 a.bind(done);
             }
-            Op::ConstLex(d, _, sc) => {
+            Op::ConstLex(d, ns) => {
+                let sc = &ns.sc;
                 let l = a.label();
                 slow.push((l, pc));
                 a.mov_ri(R10, sc.get() as u64);
@@ -1181,7 +1186,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.store(REGS, rd(*d), RAX);
             }
             // yj2 ic_const.rs: serial (+ base) compare, value load
-            Op::ConstTop(d, _, sc) => {
+            Op::ConstTop(d, ns) => {
+                let sc = &ns.sc;
                 let l = a.label();
                 slow.push((l, pc));
                 a.mov_ri(R10, sc.get() as u64);
@@ -1192,7 +1198,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.load(RAX, R10, 8);
                 a.store(REGS, rd(*d), RAX);
             }
-            Op::ConstScoped(d, b, _, c) => {
+            Op::ConstScoped(d, ss) => {
+                let (b, c) = (&ss.b, &ss.c);
                 let l = a.label();
                 slow.push((l, pc));
                 a.mov_ri(R10, c.get() as u64);
@@ -1324,7 +1331,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.store_i32(REGS, rd(*d), NIL_BITS as i32);
                 a.bind(done);
             }
-            Op::IvarGet(d, _, sc) => {
+            Op::IvarGet(d, ns) => {
+                let sc = &ns.sc;
                 let l = a.label();
                 slow.push((l, pc));
                 ivar_guard(&mut a, sc.get() as u64, l, o_self, false);
@@ -1335,7 +1343,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.cmov(Cc::E, RDX, R8);
                 a.store(REGS, rd(*d), RDX);
             }
-            Op::IvarSet(_, src, sc) => {
+            Op::IvarSet(src, ns) => {
+                let sc = &ns.sc;
                 let l = a.label();
                 slow.push((l, pc));
                 let done = a.label();
@@ -1351,7 +1360,8 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.bind(done);
             }
             Op::Bin(k, d, x, y) => bin_call(&mut a, *k, *d, *x, *y, exc_target(pc)),
-            Op::Yield(d, args, fl) if args.len() <= 8 => {
+            Op::Yield(d, y) if y.args.len() <= 8 => {
+                let (args, fl) = (&*y.args, &y.fl);
                 // jd_rt_yield(th, cx.fr, argc, argv, flags), called directly
                 for (i, &r) in args.iter().enumerate() {
                     a.load(RAX, REGS, rd(r));
@@ -1665,6 +1675,9 @@ fn ary_guard(a: &mut Asm, l: Label) {
     a.and_ri(R11, KIND_MASK as i32);
     a.cmp_ri(R11, Kind::Array as i32);
     a.jcc(Cc::NE, l);
+    // ax1: not SPARSE (runtime buf.rs ARY_SPARSE = 1 << 28)
+    a.test_ri(RDX, 1 << 28);
+    a.jcc(Cc::NE, l);
 }
 
 /// Guard of an inline ivar access through the SlotCache at `sc`: on a hit,
@@ -1963,7 +1976,8 @@ const IV_WAYS: usize = 7;
 /// BBV IvarGet miss: run the op (`bl_op` refills the site's SlotCache) and
 /// keep the entry it replaced in a free way of the site's chain.
 unsafe extern "C" fn bl_ivar_miss(cx: *mut Cx, op: *const Op, ways: *mut u64) -> u64 {
-    let Op::IvarGet(_, _, sc) = &*op else { return bl_op(cx, op) };
+    let Op::IvarGet(_, ns) = &*op else { return bl_op(cx, op) };
+    let sc = &ns.sc;
     let before = (*sc.get()).words;
     let r = bl_op(cx, op);
     let after = (*sc.get()).words;
@@ -2034,13 +2048,13 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
         Op::Imm(d, v) => cx.s(*d, *v),
         Op::SelfV(d) => cx.s(*d, cx.self_),
         Op::Mov(d, s) => cx.s(*d, cx.g(*s)),
-        Op::Str(d, p, n, fl) => {
-            let v = rt::jd_rt_str_new(th, *p, *n as _, *fl);
+        Op::Str(d, l) => {
+            let v = rt::jd_rt_str_new(th, l.p, l.n as _, l.fl);
             cx.s(*d, v)
         }
-        Op::FStr(d, n, fl, p, c) => cx.s(*d, fstr_op(th, *n, *fl, *p, c)),
-        Op::ReLit(d, s, o, c) => {
-            let v = chk!(relit_op(th, cx.g(*s), *o, c));
+        Op::FStr(d, l) => cx.s(*d, fstr_op(th, l.n, l.fl, l.p, &l.c)),
+        Op::ReLit(d, r) => {
+            let v = chk!(relit_op(th, cx.g(r.src), r.o, &r.c));
             cx.s(*d, v)
         }
         Op::EnvGet(d, hops, slot) => {
@@ -2055,7 +2069,8 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
                 rt::jd_rt_write_barrier(e.0 as *mut Header, v);
             }
         }
-        Op::IvarGet(d, name, sc) => {
+        Op::IvarGet(d, ns) => {
+            let (name, sc) = (&ns.name, &ns.sc);
             let s = cx.self_;
             let w = &(*sc.get()).words;
             if s.is_heap() {
@@ -2071,7 +2086,8 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
             let v = chk!(rt::jd_rt_ivar_get(th, s, *name, sc.get()));
             cx.s(*d, v)
         }
-        Op::IvarSet(name, src, sc) => {
+        Op::IvarSet(src, ns) => {
+            let (name, sc) = (&ns.name, &ns.sc);
             let s = cx.self_;
             let v = cx.g(*src);
             let w = &(*sc.get()).words;
@@ -2089,7 +2105,8 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
             }
             chk!(rt::jd_rt_ivar_set(th, s, *name, v, sc.get()));
         }
-        Op::ConstTop(d, name, sc) => {
+        Op::ConstTop(d, ns) => {
+            let (name, sc) = (&ns.name, &ns.sc);
             let w = &(*sc.get()).words;
             if w[0] == const_serial() {
                 cx.s(*d, Value(w[1]));
@@ -2098,11 +2115,13 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
                 cx.s(*d, v)
             }
         }
-        Op::ConstScoped(d, b, name, c) => {
+        Op::ConstScoped(d, ss) => {
+            let (b, name, c) = (&ss.b, &ss.name, &ss.c);
             let v = chk!(ic_const::scoped_get(th, cx.g(*b), *name, c.get()));
             cx.s(*d, v)
         }
-        Op::ConstLex(d, name, sc) => {
+        Op::ConstLex(d, ns) => {
+            let (name, sc) = (&ns.name, &ns.sc);
             let w = &(*sc.get()).words;
             if w[0] == const_serial() && w[1] != 0 {
                 cx.s(*d, Value(w[1]));
@@ -2119,15 +2138,18 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
             let v = chk!(binop(th, *k, cx.g(*a), cx.g(*b)));
             cx.s(*d, v)
         }
-        Op::Aset(d, a, i, v) => {
+        Op::Aset(d, r3) => {
+            let [a, i, v] = &**r3;
             let r = chk!(rt::jd_rt_op_aset(th, cx.g(*a), cx.g(*i), cx.g(*v)));
             cx.s(*d, r)
         }
-        Op::Yield(d, args, fl) => {
+        Op::Yield(d, y) => {
+            let (args, fl) = (&*y.args, &y.fl);
             let v = chk!(cx.with_argv(args, |av| rt::jd_rt_yield(th, cx.fr, args.len() as _, av, *fl)));
             cx.s(*d, v)
         }
         Op::Arr(d, elems) => {
+            let elems = &**elems;
             let v = cx.with_argv(elems, |av| rt::jd_rt_array_new(th, elems.len() as _, av));
             cx.s(*d, v)
         }

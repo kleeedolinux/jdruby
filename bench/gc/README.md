@@ -766,3 +766,215 @@ compare ~5 ns: Rails stack phase -5..10%, the micro +27%.
 watermark so termination attempts do not rescan the whole stack),
 concurrent marking default on, GC heap <= 40 MB (floor with a ~25 MB
 nursery is about 50-55 MB).
+
+## Round 14 (gcx4): collections chased by multi-MB buffers never ended
+
+**Cause of the large-buffer peaks** (yj10: `bench/micro/array_sparse.rb`
+249 MB vs CRuby/YJIT 91; same family `array_ops` 113 vs 85). Large
+allocations DO count toward the young trigger. What failed is ending the
+collection: large bytes count 1/8 in `runaway_bytes`, a slice runs only on
+an allocation slow path, and a program that allocates 4-8 MB pointer
+buffers enters it once per buffer. Each ~300 us slice scanned less than the
+next buffer added (a fresh buffer on the stack is scanned in full by the
+termination attempt), so the young collection (and, once the first survivors
+were promoted, the full cycle) never finished: `array_sparse` allocated
+229 MB with `young=0 full=0 freed=0`. `JDRUBY_GC_STATS=1` shows it at once.
+
+**Fix (collect.rs, default ON):**
+* Young slices and full-cycle slices that follow >= 2 MB of large buffers
+  allocated *during* the collection get marking time in proportion:
+  `JDRUBY_GC_YASSIST_US_PER_MB` (1000), cap `JDRUBY_GC_YASSIST_CAP_US`
+  (8000), threshold `JDRUBY_GC_YASSIST_MIN_KB` (2048), kill
+  `JDRUBY_GC_YASSIST=0`. A slice ends when marking is done, so pointer-free
+  buffers (String bytes) cost nothing. The allocation of such a buffer
+  costs the mutator more than the assist (page faults).
+* `Visitor::scan_range` skips a 1024-word chunk without heap words by one
+  branch-free pass (`JDRUBY_GC_RANGE_FAST=0` = off).
+* Unit tests: `large_buffer_churn_is_collected` (fails with
+  `JDRUBY_GC_YASSIST=0`: 1 collection completed) and `promotion_age_two`
+  (the runtime default age; the crate default stays 1).
+
+**Lane, b6 (best of 5; `jd-off` = `YASSIST=0 RANGE_FAST=0`, same binary):**
+
+| benchmark | jd | jd-off | YJIT |
+|---|---|---|---|
+| array_sparse | 0.250 s / 108 MB | 0.220 s / 250 MB | 0.210 s / 91 MB |
+| array_ops | 0.380 s / 69 MB | 0.380 s / 89 MB | 0.870 s / 84 MB |
+| string_build | 0.240 s / 76 MB | 0.240 s / 76 MB | 0.270 s / 64 MB |
+| hash_ops | 0.820 s / 94 MB | 0.820 s / 92 MB | 1.360 s / 86 MB |
+| binary_trees | 0.410 s / 99 MB | 0.410 s / 101 MB | 0.590 s / 26 MB |
+
+`array_sparse` pays 0.03 s for it: its marking is ~28M nil words scanned
+several times (11% of its CPU in `scan_range` before the pre-pass). A
+`NOREF` Array strategy (immediates only: asked of yj11, chat 25978) would
+make that free. `string_build` and `binary_trees` are not this problem
+(`binary_trees`: dead values in stale interpreter registers; `string_build`:
+not investigated).
+
+Rails server, b6, 3 interleaved rounds, default vs off: req/s 62.7/61.6/61.4
+vs 61.0/61.0/62.0; GC time per 20 s window 500/518/498 vs 513/523/507 ms;
+pause p99 1.36/1.31/1.32 vs 1.36/1.41/1.34 ms; peak RSS 257/241/236 vs
+246/251/244 MB: neutral, as intended.
+
+Final binary b9 (md5 2fd18cd3, tree of 23:35 with the other lanes' changes;
+same script `bench/gc/gcx4_lane3.sh`): array_sparse 0.250 s / 109 MB vs off
+0.200 s / 250 MB (YJIT 0.210 / 91); array_ops 0.350 s / 85 MB vs off
+0.360 s / 111 MB (YJIT 0.860 / 84); string_build 0.240 s / 76 MB both;
+hash_ops 0.820 s / 90 vs 88 MB; binary_trees 0.410 s / 105 vs 109 MB.
+Rails, 3 rounds, default vs off: req/s 62.2/62.8/62.0 vs 62.2/63.0/62.2;
+GC time 426/496/552 vs 512/513/515 ms; p99 1.31/1.35/1.34 vs 1.35/1.33/1.36
+ms; p999 1.72/1.69/2.12 vs 1.63/1.58/1.68 ms; peak 261/244/257 vs
+245/257/246 MB. Neutral within the noise of three rounds; the p999 of
+round 3 (2.12 ms) is one sample and was not repeated.
+
+Gate b9 (`gcx3_gate.sh long`): conform 260/260 x3 tiers plain and tiers 1/2
+STRESS+VERIFY, stdlib 172/172, gem_rails_app x3 fails 0, mailer 0 bad of
+3000, rails-new 0 bad of 100 with HASH_CHECK + CHECK_LARGE, gc unit tests
+42 runs of 44 passed. The gate's own app_flow step stopped after 20 runs
+when the box disk filled for three minutes (23:47-23:50, "No space left on
+device", not this lane's files); rerun alone: 0 bad of 80.
+
+**A wrong first version is a data point for the pause work.** It counted
+large bytes since the *previous* collection, so on Rails every collection's
+second slice got up to 8 ms. Lane (b4/b5, same binary): GC time per window
+541 -> 322-363 ms, stack phase 328 -> 223-243 ms, peak RSS -12..17 MB at
+equal req/s; pause p99 1.33 -> 2.6-2.8 ms, p999 1.8 -> 4.4-5.3 ms. Fewer,
+longer slices cut total GC time by a third because each failed termination
+attempt rescans the whole stack. Rejected as default (pauses), but it bounds
+what a stack watermark can win: about a third of GC time.
+
+**Negative result (in tree, default off, `JDRUBY_GC_CCACHE=1`):** a
+per-collection direct-mapped cache of conservative words that already hit
+an object (skips index lookup, pin and mark on rescans). Rails lane, 2
+rounds: stack phase 325/311 ms vs 328/321, p99 1.29-1.38 vs 1.35-1.46 ms.
+The lookup of repeated hits is not where the stack scan's time goes.
+
+**Not done:** pauses <= 100 us (needs precise stack maps for interpreter,
+baseline and LLVM frames plus a return barrier, or a watermark that
+survives writes into frame-resident Envs: blocks write captured variables
+of outer frames through env pointers, so "a frame below the top is
+unchanged" does not hold today); weak callbacks in young collections (seven
+runtime tables walked in full: their owners need a young-entries flag);
+concurrent marking default on; old-space evacuation with concurrent
+marking; footprint 1.5x live.
+
+## Round 15 (gcx5): the terminating young pause, lazy unaging, weak tables, chunk cache
+
+Goal of the round: pauses (p99 <= 100 us, p999 <= 500 us on the Rails
+server) and footprint. Result: p99 1.29 -> 0.66 ms and p999 1.87 -> 0.90 ms
+with GC time and throughput unchanged; the targets are **not** met, and the
+footprint did not move.
+
+Anatomy before (gcx3_trace.sh on the lane, one line per pause): the
+terminating pause of a young collection took 1.41 ms: suspended stacks
+0.37 ms (10 parked thread/coroutine ranges, 24k words, all scanned there),
+the running stack 0.22 ms, one header write per aging survivor 0.34 ms
+(20k), weak callbacks 0.26 ms, rest 0.2 ms. The other root-scan pauses
+(first pause and failed termination attempts, 1.9 per collection) took
+0.61 ms, 0.45 ms of it the running stack (26k words).
+
+What landed (all default ON, `=0` turns each off):
+
+| switch | what |
+|---|---|
+| `JDRUBY_GC_RANGE_PRESCAN` | each marking slice scans one parked range this collection has not scanned in its current registration; the terminating pause skips those (`Visitor::scanned`) |
+| `JDRUBY_GC_UNAGE_LAZY` | the terminating pause hands the aging list to `Heap::aged_pending`; headers lose `GC_MARK \| GC_AGING` 1024 per allocation slow path (`unage_headers`), forced before any pause and before the bitmap pass |
+| `JDRUBY_GC_WEAK_YOUNG` | `jdruby_gc::WeakTable` (skip a weak table with no young entry: subclass lists, finalizer table, WeakMaps) and young-entry lists (global method cache, exivar table) |
+| `JDRUBY_GC_CHUNK_CACHE` | conservative words in young collections: the block chunk of a 1 MiB granule is cached for the pause (the general path did three page-set probes and two binary searches per candidate word) |
+
+Also new: `JDRUBY_GC_MEMLIMIT=<n>[k|m|g]` (default unset), a soft limit on
+process RSS: caps the next young space at what the limit leaves, returns
+free blocks early and starts a full cycle sooner when within 10% of it.
+
+Rails server, quiet lane, same binary (b12, 8202dc76), 3 interleaved rounds
+(`bench/gc/gcx5_lane.sh`); `off` = the four switches at 0, `nolazy` =
+`JDRUBY_GC_UNAGE_LAZY=0` only:
+
+| | req/s | GC time ms / 20 s | pause p99 ms | pause p999 ms | peak RSS MB |
+|---|---|---|---|---|---|
+| default | 63.4 / 65.6 / 65.2 | 403 / 485 / 428 | 0.666 / 0.662 / 0.644 | 0.854 / 0.931 / 0.907 | 240 / 249 / 240 |
+| nolazy | 64.4 / 65.4 / 65.3 | 480 / 421 / 479 | 0.857 / 0.822 / 0.902 | 1.274 / 1.136 / 1.231 | 250 / 241 / 249 |
+| off | 64.0 / 65.0 / 65.2 | 517 / 519 / 473 | 1.310 / 1.213 / 1.341 | 1.821 / 2.008 / 1.769 | 254 / 262 / 238 |
+| `JDRUBY_GC_MEMLIMIT=190` | 55.6 / 55.2 / 53.9 | 2905 / 2912 / 2848 | 0.754 / 0.780 / 0.784 | 0.897 / 0.955 / 0.978 | 221 / 221 / 219 |
+
+The memory limit of 190 MB is below what the process holds outside the
+young space, so the young space sat at its 1 MiB floor (1000 young
+collections per window instead of 110): 25-30 MB less RSS for 15% of the
+throughput. It is a knob for memory-bound deployments, not a default.
+
+Chunk cache alone (gcx3_trace.sh off the lane, load 50-68, words_ms per
+terminating pause for 23k stack words): 0.228 / 0.216 / 0.234 ms with it,
+0.330 ms without.
+
+**Lazy unaging: two wrong versions before the right one.** Until its header
+pass a survivor carries `GC_MARK | GC_AGING` with no collection running, so
+a store of a young value into it is remembered by the barrier (12-20
+survivors per collection on Rails).
+1. Promote such a survivor (a young object must not sit in a remembered
+   set): request-scoped holders became old, kept their young subtrees
+   alive until those were promoted too (21.5k vs 11.8k objects marked per
+   collection off the lane). Lane: promoted objects per run 1.13M
+   vs 164k, 18 full cycles vs 2, mark phase 705 vs 265 ms, peak 262-276 vs
+   244 MB (binaries b1 and b4; found by the lane A/B, not by the gate).
+2. Keep it young, keep `GC_REM` and the entry, and mark it when the next
+   young collection meets the entry: the verifier rejects `GC_REM` without a
+   mark bitmap bit (stress+verify conform 1 of 273; this state was in the
+   shared tree for about an hour), and as a root for one collection each
+   dead holder kept what it held: lane (b8) mark phase 417 / 437 vs 245 / 250 ms,
+   young slices per run 6351 vs 3509, peak 262 / 250 vs 236 / 244 MB.
+3. Landed: the header pass clears `GC_REM` too and the young collector
+   drops a remembered-set entry that names a white young object
+   (`rescan_entry_inner`): if the collection reaches the object it is traced
+   in full, and stores into it once it is black are remembered again.
+   Objects marked per collection 12.9k vs 12.8k (lazy vs not).
+Unit test `survivor_remembered_before_lazy_unage`.
+
+A fourth lesson from the same A/B: `finish_cost_ns` (the estimate of the
+end-of-collection header writes) is taken off every slice's budget. With
+the writes gone it was set to ~0, slices ran their full budget (median
+0.28 instead of 0.11 ms) and marking was not paced any more. The estimate
+is kept as it was.
+
+**Negative results.** A prefetch ring in `scan_words` (prefetch the young
+flag, start-bitmap word and header of a candidate 8 candidates ahead):
+0.32 vs 0.28 ms words_ms per pause, removed. The conservative-word cache
+of round 14 (`JDRUBY_GC_CCACHE`, default off, no gain) is removed: the
+chunk cache covers the lookup cost it aimed at.
+
+**Concurrent old marking stays default OFF.** 10-minute soak with
+`JDRUBY_GC_CONCURRENT=1` under `JDRUBY_GC_VERIFY=1` (every 20th young
+collection, off the lane, load 35): no verifier report, no bad response,
+but 408 full cycles and 1390 young collections in 600 s, termination pauses
+p50 42 ms / max 86 ms (the verifier runs inside them), 20.8 req/s, peak
+338 MB. Young collections during a concurrent cycle, `CONC_CLEAR` and
+`CONC_DELTA` were not touched this round.
+
+**Memory, measured but not changed.** Rails GC heap 62-66 MB resident at
+20-22 MB live (3x): blocks 53 MB of which used lines 19-22 MB, the rest is
+the young space (limit = live size, 21 MB) allocated into the holes of
+1500-1700 partial blocks, plus 7-9 MB large objects. Evacuating sparse old
+blocks would turn hole space into whole free blocks without changing what
+is resident; the lever is the young space size, which the CPU-share
+controller holds at its maximum on Rails. binary_trees (83-102 MB vs YJIT
+26): the first full cycle (t = 54 ms) still finds the 10.5 MB stretch tree
+through a stale interpreter register, so live = 18.3 MB, the heap goal is
+73 MB and the old-factor trigger 27 MB; 24 MB of free blocks stay resident
+at exit (demand-based retention). Needs precise register liveness (cpx2).
+string_build (77 vs 64 MB): 47.6 MB live at the end, of which 19.5 MB in 4
+large buffers; rust_commit 72 MB; not investigated further. array_sparse:
+14 MB / 0.06 s after ax1's sparse arrays (YJIT 91 MB / 0.21 s).
+
+Micro peaks on the lane (best of 5, b12): array_ops 0.30 s / 82 MB (YJIT
+0.83 / 84), string_build 0.22 / 77 (0.27 / 64), hash_ops 0.76 / 93
+(1.30 / 87), binary_trees 0.41 / 102 (0.58 / 26).
+
+**Not done:** p99 <= 100 us / p999 <= 500 us. What is left of a root-scan
+pause is the running stack: 0.25-0.45 ms for 23-27k words, 1.9 such pauses
+per collection plus the terminating one. No frame record or stack-skip
+callback was wired (nothing registers `set_stack_skip_fn`), no watermark or
+return barrier. The largest weak callback (the second registered, 80 us
+per young collection) did not shrink with the young-entry lists; which
+table it is and why was not established. Footprint targets; evacuation
+with concurrent marking; `JDRUBY_GC_MEMLIMIT` has no unit test.
+`JDRUBY_GC_UNAGE_NOW` (whole header pass right after the pause) is an
+experiment switch left in.

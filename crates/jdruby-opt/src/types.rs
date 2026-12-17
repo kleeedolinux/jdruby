@@ -384,7 +384,7 @@ mod tests {
             kind: FuncKind::Method,
             line: 1,
             parent: None,
-            params: Params { req: 2, ..Default::default() },
+            params: Params { req: 2, ..Default::default() }.into(),
             nregs: 6,
             env_slots: vec![],
             full_env: false,

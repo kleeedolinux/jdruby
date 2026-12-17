@@ -138,7 +138,7 @@ fn func(nregs: u32, blocks: Vec<Block>) -> Function {
         kind: FuncKind::Top,
         line: 1,
         parent: None,
-        params: Params::default(),
+        params: Default::default(),
         nregs,
         env_slots: vec![],
         full_env: false,

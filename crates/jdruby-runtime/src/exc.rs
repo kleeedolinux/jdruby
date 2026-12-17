@@ -221,7 +221,8 @@ pub fn meta_name(m: *const FuncMeta) -> String {
     if m.is_null() { String::new() } else { meta_str(unsafe { (*m).name }) }
 }
 pub fn meta_file(m: *const FuncMeta) -> String {
-    if m.is_null() { String::new() } else { meta_str(unsafe { (*m).file }) }
+    // cg31: one StrRef per file behind a pointer (null: unknown)
+    if m.is_null() || unsafe { (*m).file.is_null() } { String::new() } else { meta_str(unsafe { *(*m).file }) }
 }
 /// `Foo#bar` / `Foo.bar` / `bar`.
 pub fn me_label(me: Value) -> String {

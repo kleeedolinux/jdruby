@@ -1097,6 +1097,7 @@ pub fn init() {
         Ok(Value::NIL)
     });
     def(cl, "new", -1, c_new);
+    jdruby_runtime::call::kwflat_builtin(c_new); // al2: flat keywords on to initialize
     def(cl, "allocate", 0, c_allocate);
     def(cl, "superclass", 0, c_superclass);
     def(cl, "subclasses", 0, c_subclasses);

@@ -514,6 +514,25 @@ fn sym_to_s_chilled(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     jdruby_gc::fl_set(v, jdruby_runtime::entry::FL_CHILLED_SYM);
     Ok(v)
 }
+/// al3: Symbol#start_with?/end_with? on the Symbol's bytes when the Symbol and
+/// every argument are ASCII-only Strings of an ASCII-compatible encoding (no
+/// String copy of the Symbol; Rails ordered_options.rb: 57 Strings per
+/// request). None: the general path (Regexp, to_str, encodings, multibyte).
+/// JDRUBY_SYM_AFFIX=0: always the general path.
+fn sym_affix(s: Value, a: &[Value], start: bool) -> Option<Value> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("JDRUBY_SYM_AFFIX").as_deref() != Ok("0")) {
+        return None;
+    }
+    let sb = sym_bytes(s);
+    if !sb.is_ascii() || !a.iter().all(|&p| is_string(p) && matches!(str_enc(p), ENC_UTF8 | ENC_ASCII | ENC_BINARY) && crate::string::bytes(p).is_ascii()) {
+        return None;
+    }
+    Some(bool_v(a.iter().any(|&p| {
+        let pb: &[u8] = crate::string::bytes(p);
+        if start { sb.starts_with(pb) } else { sb.ends_with(pb) }
+    })))
+}
 fn sym_s(s: Value) -> Value {
     let v = str_new(sym_bytes(s));
     if sym_bytes(s).is_ascii() {
@@ -593,6 +612,8 @@ pub fn init() {
         call_blk(th, np, intern("initialize"), a, b)?;
         Ok(np)
     });
+    // al2: p_call accepts flat keywords (runtime call.rs kwflat_callee)
+    jdruby_runtime::call::kwflat_builtin(p_call);
     for (n, ar, f) in [
         ("call", -1, p_call as RFn),
         ("()", -1, p_call),
@@ -757,8 +778,8 @@ pub fn init() {
         ("next", 0, |th, s, a, b| via_string(th, s, "succ", a, b)),
         ("[]", -1, |th, s, a, b| { let st = sym_s(s); call_blk(th, st, sym::AREF, a, b) }),
         ("slice", -1, |th, s, a, b| { let st = sym_s(s); call_blk(th, st, sym::AREF, a, b) }),
-        ("start_with?", -1, |th, s, a, b| { let st = sym_s(s); call_blk(th, st, intern("start_with?"), a, b) }),
-        ("end_with?", -1, |th, s, a, b| { let st = sym_s(s); call_blk(th, st, intern("end_with?"), a, b) }),
+        ("start_with?", -1, |th, s, a, b| { if let Some(r) = sym_affix(s, a, true) { return Ok(r); } let st = sym_s(s); call_blk(th, st, intern("start_with?"), a, b) }),
+        ("end_with?", -1, |th, s, a, b| { if let Some(r) = sym_affix(s, a, false) { return Ok(r); } let st = sym_s(s); call_blk(th, st, intern("end_with?"), a, b) }),
         ("=~", 1, |th, s, a, b| { let st = sym_s(s); call_blk(th, st, sym::MATCH, a, b) }),
         ("match", -1, |th, s, a, b| { let st = sym_s(s); call_blk(th, st, intern("match"), a, b) }),
         ("match?", -1, |th, s, a, b| { let st = sym_s(s); call_blk(th, st, intern("match?"), a, b) }),

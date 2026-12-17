@@ -17,14 +17,17 @@ Implemented (`lib/jdruby/ractor.rb`, Ruby 4.0 API):
 - `Ractor.make_shareable`, `Ractor.shareable?`, `Ractor.shareable_proc`, `Ractor.shareable_lambda`
 - `Ractor::RemoteError` (with `#cause` and `#ractor`); the failing Ractor reports on STDERR, as in CRuby
 - arguments and messages are deep-copied unless they are shareable
+- `send(obj, move: true)` (Port and Ractor): the receiver gets the copy and the sender's object
+  becomes a `Ractor::MovedObject` (every method raises `Ractor::MovedError`; compat8,
+  `ObjectSpace.__jd_move` in kernel.rs; only the top-level object is marked)
 
 Not enforced yet (CRuby raises; JDRuby runs the code):
 
 - block isolation (`can not isolate a Proc because it accesses outer variables`)
 - access checks from non-main Ractors: global variables, class variables, constants holding
   unshareable objects, instance variables of shareable objects
-- `move: true` copies the object and leaves the sender's object usable (no `Ractor::MovedObject`)
 
 Test: `tests/stdlib/compat7_ractor.rb` (output identical to CRuby 4.0.9). For CRuby's
 `bootstraptest/test_ractor.rb` run through `tools/compat7_btest.rb`, CRuby passes 116 of 154
 and JDRuby 70 of 154. Before this change JDRuby passed about 0, because `Ractor.new` raised.
+compat8 (final ~/compat8w/bin6, `tools/compat8_final.sh`): CRuby 115 of 154, JDRuby 72 of 154.

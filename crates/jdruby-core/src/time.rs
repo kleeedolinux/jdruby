@@ -239,6 +239,27 @@ pub fn strftime(t: &TimeData, f: &[u8]) -> Vec<u8> {
         i += 1;
         // numeric with default width / pad
         let num = |v: i64, w: usize, pad: u8| -> String {
+            // cpx3: the usual case (non-negative, zero padded) with one allocation
+            // (was three format! calls per directive; same text)
+            if v >= 0 && !minus && !under && (zero || pad == b'0') {
+                let w = width.unwrap_or(w);
+                let mut buf = [0u8; 20];
+                let (mut k, mut x) = (20, v as u64);
+                loop {
+                    k -= 1;
+                    buf[k] = b'0' + (x % 10) as u8;
+                    x /= 10;
+                    if x == 0 {
+                        break;
+                    }
+                }
+                let mut s = String::with_capacity(w.max(20 - k));
+                for _ in (20 - k)..w {
+                    s.push('0');
+                }
+                s.push_str(std::str::from_utf8(&buf[k..]).unwrap_or(""));
+                return s;
+            }
             let s = v.abs().to_string();
             let neg = v < 0;
             if minus {
@@ -732,9 +753,33 @@ fn from_civil(th: &mut Thread, cls: Value, a: &[Value], mode: Mode) -> R {
     Ok(t)
 }
 
+/// al3 (approved 26405): Time.new is a flat-keyword builtin (call.rs
+/// kwflat_builtin, like CRuby's Ruby-level `def new(..., in: nil)`): `in:`
+/// alone is read in place (Rails ActiveModel time_value.rb
+/// `Time.new(string, in: "UTC")`: no Hash per call); any other keyword list
+/// gets its Hash as before. JDRUBY_KWFLAT_PROC=0 turns the registry off.
+fn s_new_flat(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
+    use jdruby_runtime::args::{is_kwflat, kwflat_names, kwflat_npos, kwflat_to_args};
+    if th.kw && is_kwflat(a) {
+        let names = kwflat_names(a[a.len() - 1]).unwrap();
+        if names.len() == 1 && names[0] == intern("in") {
+            th.take_kw();
+            let n = kwflat_npos(a);
+            return s_new_in(th, c, &a[..n], Some(a[n]), None);
+        }
+        let _g = root_scope();
+        let (v, kw) = kwflat_to_args(th, a)?;
+        th.kw = kw;
+        return s_new(th, c, &v, b);
+    }
+    s_new(th, c, a, b)
+}
 fn s_new(th: &mut Thread, c: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     let inz = kw_get(th, kw, "in")?;
+    s_new_in(th, c, &a, inz, kw)
+}
+fn s_new_in(th: &mut Thread, c: Value, a: &[Value], inz: Option<Value>, kw: Option<Value>) -> R {
     if a.is_empty() {
         let v = now(c);
         if let Some(z) = inz {
@@ -991,6 +1036,12 @@ fn plus(th: &mut Thread, s: Value, d: Value, neg: bool) -> R {
 }
 
 fn rational(th: &mut Thread, num: i64, den: i64) -> R {
+    // cpx3: built directly (was a Ruby call to Kernel#Rational with BigInt gcd:
+    // 0.4% of a Rails request through Time#subsec). JDRUBY_TIME_RAT=0: the call.
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if den != 0 && *FAST.get_or_init(|| std::env::var("JDRUBY_TIME_RAT").as_deref() != Ok("0")) {
+        return Ok(crate::numeric::rat_small(num, den));
+    }
     call(th, vm().c.kernel, intern("Rational"), &[fix(num), fix(den)])
 }
 
@@ -1000,7 +1051,8 @@ pub fn init() {
     include_module(main_thread(), t, c.comparable).ok();
     def_s(t, "now", -1, |th, c, a, _| { let (_, kw) = kwargs(th, a); let v = now(c); if let Some(z) = kw_get(th, kw, "in")? { apply_zone(th, v, z)?; } Ok(v) });
     def_s(t, "at", -1, s_at);
-    def_s(t, "new", -1, s_new);
+    def_s(t, "new", -1, s_new_flat);
+    jdruby_runtime::call::kwflat_builtin(s_new_flat); // al3: flat `in:` (s_new_flat)
     def_s(t, "local", -1, s_local);
     def_s(t, "mktime", -1, s_local);
     def_s(t, "utc", -1, s_utc);

@@ -81,9 +81,11 @@ pub struct LazyDef {
     pub col: u32,
     /// Annotation hints (`hot def`...) of the def.
     pub hints: u8,
-    /// Its `#:` signature comment, if any.
-    pub sig: Option<String>,
+    /// Its `#:` signature comment, if any (cg32: boxed, 8 B; almost always
+    /// None: 32 B per LazyDef instead of 48).
+    pub sig: Option<Box<String>>,
 }
+const _: () = assert!(std::mem::size_of::<LazyDef>() <= 32, "LazyDef grew (cg32)");
 
 impl Program {
     /// Function `fi` is a lazy-def stub (`Program::lazy`).
@@ -224,7 +226,7 @@ pub fn canon(p: &Program, fi: FuncId) -> String {
         let f = &p.funcs[order[k].0 as usize];
         let mut syms: Vec<SymId> = vec![];
         let mut strs: Vec<StrId> = vec![];
-        let mut pr = f.params.clone();
+        let mut pr = (*f.params).clone();
         for kw in pr.kw.iter_mut() {
             let n = syms.iter().position(|x| *x == kw.0).unwrap_or_else(|| {
                 syms.push(kw.0);
@@ -288,7 +290,8 @@ pub struct Function {
     pub kind: FuncKind,
     pub line: u32,
     pub parent: Option<FuncId>,
-    pub params: Params,
+    /// cg30: shared (interned at interp load once names are dropped): 8 B per Function instead of 72
+    pub params: std::sync::Arc<Params>,
     /// Number of virtual registers. Parameters arrive in registers
     /// `0..params.slot_count()` in `Params` order.
     pub nregs: u32,
@@ -305,7 +308,7 @@ pub struct Function {
 
 /// Parameter registers are assigned consecutively in this order: `req`,
 /// `opt`, `rest`, `post`, `kw`, `kwrest`, `block`.
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Params {
     pub req: u32,
     pub opt: u32,
@@ -415,6 +418,10 @@ pub struct CallFlags {
     /// Last element of `args` is the keyword Hash.
     pub kwargs: bool,
     pub assign: bool,
+    /// al3 (`Send` only, with `splat`): `args` = [`lead` positional regs,
+    /// the splat operand (any value, converted like `Splat` by the runtime),
+    /// keywords as for `kwargs`]; 0 = `args[0]` is the argument Array.
+    pub lead: u8,
 }
 
 #[derive(Debug, Clone)]

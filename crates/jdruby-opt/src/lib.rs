@@ -343,7 +343,7 @@ mod tests {
             kind: FuncKind::Method,
             line: 1,
             parent: None,
-            params: Params::default(),
+            params: Default::default(),
             nregs: 1,
             env_slots: vec![],
             full_env: false,

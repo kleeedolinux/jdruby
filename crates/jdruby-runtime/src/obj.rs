@@ -105,14 +105,51 @@ pub fn set_ivbuf(v: Value, b: Value) {
             jdruby_gc::add_weak_callback(exivar_weak);
             Default::default()
         });
+        if jdruby_gc::value_is_young(v) {
+            exivar_young().push(v.0 as usize);
+        }
         m.insert(v.0 as usize, b);
     }
     wb(v, b);
 }
+/// gcx5: keys of `EXIVARS` whose object was young when its entry was made
+/// or at the end of the last collection. Entries are removed only by
+/// `exivar_weak`, and a young collection frees young objects only, so it
+/// examines these keys instead of the whole table (thousands of old
+/// entries on Rails, one header read each: 80 us per young collection).
+static EXIVAR_YOUNG: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+fn exivar_young() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    EXIVAR_YOUNG.lock().unwrap_or_else(|e| e.into_inner())
+}
 unsafe fn exivar_weak(cx: &jdruby_gc::WeakCtx) {
-    if let Some(m) = exivars().as_mut() {
-        m.retain(|&k, _| cx.is_alive(Value(k as u64)));
+    let mut g = exivars();
+    let Some(m) = g.as_mut() else { return };
+    let mut y = exivar_young();
+    if cx.young_gc() {
+        y.sort_unstable();
+        y.dedup();
+        y.retain(|&k| {
+            if !m.contains_key(&k) {
+                return false;
+            }
+            let v = Value(k as u64);
+            if !cx.is_alive(v) {
+                m.remove(&k);
+                return false;
+            }
+            cx.stays_young(v)
+        });
+        return;
     }
+    y.clear();
+    m.retain(|&k, _| {
+        let v = Value(k as u64);
+        let alive = cx.is_alive(v);
+        if alive && cx.stays_young(v) {
+            y.push(k);
+        }
+        alive
+    });
 }
 /// Trace part of objects without an ivar word.
 #[inline]
@@ -367,7 +404,21 @@ macro_rules! cast {
 }
 cast!(rbasic, RBasic);
 cast!(rstr, RString);
-cast!(rary, RArray);
+/// Array object. ax1: a SPARSE Array (buf.rs ARY_SPARSE) becomes dense
+/// first, so every caller sees ordinary storage; only the `sparse_*`
+/// functions below read the sparse form (`rary_raw`).
+#[inline(always)]
+pub fn rary(v: Value) -> &'static mut RArray {
+    let r = unsafe { &mut *(v.as_ptr() as *mut RArray) };
+    if unsafe { (*v.as_ptr()).flags } & crate::buf::ARY_SPARSE != 0 {
+        ary_densify(v);
+    }
+    r
+}
+#[inline(always)]
+fn rary_raw(v: Value) -> &'static mut RArray {
+    unsafe { &mut *(v.as_ptr() as *mut RArray) }
+}
 cast!(rhash, RHash);
 cast!(rfloat, RFloat);
 cast!(rbig, RBignum);
@@ -568,6 +619,16 @@ pub fn typed<T: Payload>(v: Value) -> Option<&'static mut T> {
 #[inline]
 pub fn alloc_raw(size: usize, kind: Kind, class: Value) -> Value {
     let v = unsafe { Value::from_ptr(jdruby_gc::alloc(size, kind as u64, class)) };
+    let th = main_thread();
+    if th.rooting {
+        th.temps.push(v);
+    }
+    v
+}
+/// `alloc_raw` with extra header flags (`kind as u64 | bits`).
+#[inline]
+pub fn alloc_raw_flags(size: usize, flags: u64, class: Value) -> Value {
+    let v = unsafe { Value::from_ptr(jdruby_gc::alloc(size, flags, class)) };
     let th = main_thread();
     if th.rooting {
         th.temps.push(v);
@@ -795,13 +856,13 @@ pub const ARY_INLINE_MAX: usize = 16;
 #[inline]
 pub fn ary_with_capacity(cap: usize, class: Value) -> Value {
     let icap = ary_icap(cap);
-    let a = alloc_raw(owner_size::<Value>(icap), Kind::Array, class);
-    unsafe { rary(a).v.init(icap) };
-    // yj11: an empty Array is both packed kinds (vacuously); the first
-    // stores keep the one they fit (buf.rs unpack_for)
-    if ary_strategies_on() {
-        jdruby_gc::fl_set(a, crate::buf::ARY_PACKED);
-    }
+    // yj11/ax1: an empty Array is both packed kinds (vacuously); the first
+    // stores keep the one they fit (buf.rs unpack_for). The bits are part
+    // of the allocation flags: no extra header write.
+    // JDRUBY_ARRAY_EMPTY_PACK=0: an empty Array starts GENERIC.
+    let fl = if ary_empty_pack_on() { Kind::Array as u64 | crate::buf::ARY_PACKED } else { Kind::Array as u64 };
+    let a = alloc_raw_flags(owner_size::<Value>(icap), fl, class);
+    unsafe { rary_raw(a).v.init(icap) };
     if cap > icap {
         rary(a).v.reserve_exact(cap);
     }
@@ -818,6 +879,19 @@ pub fn ary_from_slice_class(s: &[Value], class: Value) -> Value {
     }
     ary_pack(a);
     a
+}
+#[inline]
+fn ary_empty_pack_on() -> bool {
+    static V: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = ary_strategies_on() && std::env::var("JDRUBY_ARRAY_EMPTY_PACK").as_deref() != Ok("0");
+            V.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
 }
 /// yj11 `JDRUBY_ARRAY_STRATEGIES=0`: every Array stays GENERIC.
 #[inline]
@@ -877,6 +951,211 @@ pub fn ary_new_class(v: Vec<Value>, class: Value) -> Value {
 pub fn ary_new(v: Vec<Value>) -> Value {
     ary_new_class(v, vm().c.array)
 }
+// ---- ax1: SPARSE Arrays (buf.rs ARY_SPARSE) ----
+// Table (a hidden Array): [len, count, inline cap, lazy, key0, val0, key1,
+// val1, ...]: open addressing over a power-of-two number of pairs, key =
+// fixnum index or nil (free). Entries are never removed (a nil store on a
+// set index keeps the entry with value nil).
+const SP_HDR: usize = 4;
+/// Longest SPARSE Array (dense storage counts elements in a u32).
+pub const SPARSE_MAX: usize = (u32::MAX - 16) as usize;
+/// `Array.new(n)` is born SPARSE from this length on.
+pub const SPARSE_NEW_MIN: usize = 65536;
+/// `JDRUBY_ARRAY_SPARSE=0`: no Array ever becomes SPARSE.
+#[inline]
+pub fn ary_sparse_on() -> bool {
+    static V: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("JDRUBY_ARRAY_SPARSE").as_deref() != Ok("0");
+            V.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+#[inline(always)]
+pub fn ary_is_sparse(a: Value) -> bool {
+    unsafe { (*a.as_ptr()).flags & crate::buf::ARY_SPARSE != 0 }
+}
+/// Length of any Array (no densify).
+#[inline(always)]
+pub fn ary_len(a: Value) -> usize {
+    if ary_is_sparse(a) { sparse_len(a) } else { rary_raw(a).v.len() }
+}
+/// Element `i` of any Array (no densify).
+#[inline(always)]
+pub fn ary_get(a: Value, i: usize) -> Option<Value> {
+    if ary_is_sparse(a) {
+        return if i < sparse_len(a) { Some(sparse_get(a, i)) } else { None };
+    }
+    rary_raw(a).v.get(i).copied()
+}
+#[inline(always)]
+fn sp_tab(a: Value) -> &'static mut AryVec {
+    &mut rary_raw(rary_raw(a).v.sparse_table()).v
+}
+#[inline(always)]
+fn sp_slot(s: &[Value], k: usize) -> (usize, bool) {
+    let m = (s.len() - SP_HDR) / 2;
+    let key = Value::fixnum(k as i64);
+    let mut j = ((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - m.trailing_zeros())) as usize;
+    loop {
+        let e = s[SP_HDR + 2 * j];
+        if e == key {
+            return (j, true);
+        }
+        if e.is_nil() {
+            return (j, false);
+        }
+        j = (j + 1) & (m - 1);
+    }
+}
+fn sp_new_table(m: usize, len: usize, lazy: bool) -> Value {
+    let t = ary_with_capacity(SP_HDR + 2 * m, vm().c.array);
+    let v = &mut rary_raw(t).v;
+    v.resize(SP_HDR + 2 * m, Value::NIL);
+    let s = v.as_mut_slice();
+    s[0] = Value::fixnum(len as i64);
+    s[1] = Value::fixnum(0);
+    s[2] = Value::fixnum(1);
+    s[3] = Value::fixnum(lazy as i64);
+    t
+}
+/// Adds index `k` (absent, non-nil `x`) to table `t` (room is guaranteed).
+fn sp_insert(t: Value, k: usize, x: Value) {
+    let v = &mut rary_raw(t).v;
+    let (j, _) = sp_slot(v.as_slice(), k);
+    let s = v.as_mut_slice();
+    s[SP_HDR + 2 * j] = Value::fixnum(k as i64);
+    s[1] = Value::fixnum(s[1].as_fixnum() + 1);
+    v.set_at(SP_HDR + 2 * j + 1, x);
+}
+pub fn sparse_len(a: Value) -> usize {
+    sp_tab(a).as_slice()[0].as_fixnum() as usize
+}
+/// Entries held (set indices; a few may hold nil).
+pub fn sparse_count(a: Value) -> usize {
+    sp_tab(a).as_slice()[1].as_fixnum() as usize
+}
+pub fn sparse_get(a: Value, i: usize) -> Value {
+    let s = sp_tab(a).as_slice();
+    match sp_slot(s, i) {
+        (j, true) => s[SP_HDR + 2 * j + 1],
+        _ => Value::NIL,
+    }
+}
+/// The set entries in index order.
+pub fn sparse_entries(a: Value) -> Vec<(usize, Value)> {
+    let s = sp_tab(a).as_slice();
+    let mut out = Vec::with_capacity(s[1].as_fixnum() as usize);
+    let mut j = SP_HDR;
+    while j < s.len() {
+        if !s[j].is_nil() {
+            out.push((s[j].as_fixnum() as usize, s[j + 1]));
+        }
+        j += 2;
+    }
+    out.sort_unstable_by_key(|e| e.0);
+    out
+}
+/// `a[i] = x` on a SPARSE Array (`i < SPARSE_MAX`); grows the length, and
+/// makes the Array dense once a quarter of it is set (1/256 for an Array
+/// born from `Array.new(n)`: it is usually filled next).
+pub fn sparse_set(a: Value, i: usize, x: Value) {
+    let tv = sp_tab(a);
+    let (len, cnt, lazy) = {
+        let s = tv.as_slice();
+        (s[0].as_fixnum() as usize, s[1].as_fixnum() as usize, s[3].as_fixnum() != 0)
+    };
+    let (j, found) = sp_slot(tv.as_slice(), i);
+    if found {
+        tv.set_at(SP_HDR + 2 * j + 1, x);
+    } else if !x.is_nil() {
+        let nlen = len.max(i + 1);
+        let dense = if lazy { (cnt + 1) * 256 >= nlen } else { (cnt + 1) * 4 >= nlen };
+        if dense {
+            ary_densify(a);
+            let v = &mut rary_raw(a).v;
+            if i >= v.len() {
+                v.resize(i + 1, Value::NIL);
+            }
+            v.set_at(i, x);
+            return;
+        }
+        let m = (tv.len() - SP_HDR) / 2;
+        if (cnt + 1) * 2 > m {
+            // grow: `a` keeps the old table alive until the new one is in
+            let nt = sp_new_table(m * 2, len, lazy);
+            let old = sp_tab(a);
+            rary_raw(nt).v.as_mut_slice()[2] = old.as_slice()[2];
+            let mut q = SP_HDR;
+            while q < old.len() {
+                let (k, v) = (old.as_slice()[q], old.as_slice()[q + 1]);
+                if !k.is_nil() {
+                    sp_insert(nt, k.as_fixnum() as usize, v);
+                }
+                q += 2;
+            }
+            rary_raw(a).v.sparse_set_table(nt);
+        }
+        sp_insert(rary_raw(a).v.sparse_table(), i, x);
+    }
+    if i >= len {
+        sp_tab(a).as_mut_slice()[0] = Value::fixnum(i as i64 + 1);
+    }
+}
+/// Makes the plain dense Array `a` SPARSE with logical length `len`
+/// (>= its length). False (nothing changed) when sparse Arrays are off or
+/// `a` cannot be one (frame-allocated, too long).
+pub fn ary_make_sparse(a: Value, len: usize, lazy: bool) -> bool {
+    if !ary_sparse_on() || ary_is_sparse(a) || jdruby_gc::is_stack_obj(a) || len >= SPARSE_MAX {
+        return false;
+    }
+    let set = rary_raw(a).v.iter().filter(|x| !x.is_nil()).count();
+    let m = (2 * set + 2).next_power_of_two().max(16);
+    // (the allocation may collect: `a` is read again after it)
+    let t = sp_new_table(m, len, lazy);
+    let n = rary_raw(a).v.len();
+    for i in 0..n {
+        let x = rary_raw(a).v.as_slice()[i];
+        if !x.is_nil() {
+            sp_insert(t, i, x);
+        }
+    }
+    jdruby_gc::fl_clear(a, crate::buf::ARY_PACKED);
+    let icap = rary_raw(a).v.sparse_enter();
+    rary_raw(t).v.as_mut_slice()[2] = Value::fixnum(icap as i64);
+    rary_raw(a).v.sparse_set_table(t);
+    jdruby_gc::fl_set(a, crate::buf::ARY_SPARSE);
+    true
+}
+/// Gives the SPARSE Array `a` ordinary dense storage (same elements).
+#[cold]
+#[inline(never)]
+pub fn ary_densify(a: Value) {
+    let v = &mut rary_raw(a).v;
+    let t = v.sparse_table();
+    let (len, icap) = {
+        let s = rary_raw(t).v.as_slice();
+        (s[0].as_fixnum() as usize, s[2].as_fixnum() as usize)
+    };
+    jdruby_gc::fl_clear(a, crate::buf::ARY_SPARSE);
+    unsafe { v.init(icap) };
+    // (may collect: the table stays reachable from this frame)
+    v.resize(len, Value::NIL);
+    let tv = &rary_raw(t).v;
+    let mut q = SP_HDR;
+    while q < tv.len() {
+        let (k, x) = (tv.as_slice()[q], tv.as_slice()[q + 1]);
+        if !k.is_nil() && !x.is_nil() {
+            v.set_at(k.as_fixnum() as usize, x);
+        }
+        q += 2;
+    }
+    std::hint::black_box(t);
+}
 /// Mutable access to an Array's elements. Does not remember the array: the
 /// Vec-like methods barrier their stores, and raw slice access (`DerefMut`,
 /// `as_mut_ptr_raw`) remembers the owner when taken, so raw stores are covered
@@ -903,6 +1182,12 @@ pub fn str_replace_bytes(s: Value, b: &[u8]) {
     rstr(s).s.set_slice(b);
 }
 pub fn ary_push(a: Value, x: Value) {
+    if ary_is_sparse(a) {
+        let n = sparse_len(a);
+        if n < SPARSE_MAX {
+            return sparse_set(a, n, x);
+        }
+    }
     // GcVec::push barriers the slot (card-marked for large storage)
     rary(a).v.push(x);
 }
@@ -925,7 +1210,7 @@ fn hash_empty_icap() -> usize {
     if v != usize::MAX {
         return v;
     }
-    let v = std::env::var("JDRUBY_HASH_ICAP").ok().and_then(|s| s.parse::<usize>().ok()).map_or(4, |n| n.min(crate::hash::HASH_INLINE_MAX));
+    let v = std::env::var("JDRUBY_HASH_ICAP").ok().and_then(|s| s.parse::<usize>().ok()).map_or(4, |n| n.min(crate::hash::hash_inline_max()));
     V.store(v, std::sync::atomic::Ordering::Relaxed);
     v
 }
@@ -977,7 +1262,7 @@ pub fn hash_with_capacity_class(n: usize, class: Value) -> Value {
     if n == 0 {
         return hash_new_class(class);
     }
-    let icap = if n <= crate::hash::HASH_INLINE_MAX { n } else { 0 };
+    let icap = if n <= crate::hash::hash_inline_max() { n } else { 0 };
     let h = alloc_raw(std::mem::size_of::<RHash>() + icap * std::mem::size_of::<crate::hash::Entry>(), Kind::Hash, class);
     unsafe {
         std::ptr::write(&mut rhash(h).h, HashData::new());

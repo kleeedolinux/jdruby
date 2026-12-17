@@ -56,7 +56,7 @@ one() {
   # with EADDRINUSE or got /posts answered by a foreign app ("no jd css link").
   local p lk="" k
   for k in $(seq 0 400); do
-    p=$((PBASE + (i * 7 + k) % 4000))
+    p=$((PBASE + (i * 7 + k) % 2200))
     if mkdir "/tmp/jd_portlock_$p" 2>/dev/null; then
       if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then rmdir "/tmp/jd_portlock_$p"; continue; fi
       lk="/tmp/jd_portlock_$p"; break
@@ -79,7 +79,9 @@ one() {
   fi
   rm -rf "$W" "$W.log"
 }
-PBASE=$((20000 + ($$ % 10) * 4000))
+# below the kernel ephemeral range (32768-60999): a client socket's local port there
+# made "rails server" fail with EADDRINUSE although nothing listened on it
+PBASE=$((10000 + ($$ % 10) * 2200))
 export -f one; export OUT CMD SC TMO PBASE
 seq "$N" | xargs -P "$P" -I{} bash -c 'one {}'
 bad=$(ls "$OUT"/fail*.log 2>/dev/null | wc -l)

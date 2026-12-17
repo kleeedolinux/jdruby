@@ -31,7 +31,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
 
-const MAGIC: u64 = 0x4a44_5449_4552_3030;
+const MAGIC: u32 = 0x4a44_5449; // cg31: u32 (was u64), packed with the counters
 const PROC_ENV_OFF: usize = std::mem::offset_of!(rt::RProc, env);
 const PROC_META_OFF: usize = std::mem::offset_of!(rt::RProc, meta);
 const NIL: Value = Value::NIL;
@@ -125,7 +125,6 @@ pub struct IFunc {
     pub meta: FuncMeta,
     // cg29: fields ordered by size (8-byte, then 4-byte, then 1-byte) so
     // repr(C) adds no padding: 216 B per IFunc instead of 232 (47k on Rails)
-    magic: u64,
     module: *const Module,
     /// Decoded ops (null until the first call; `release_code` frees those
     /// of run-once bodies when they return).
@@ -140,6 +139,7 @@ pub struct IFunc {
     /// baseline call sites call it directly instead of `tramp`.
     blx: AtomicUsize,
     fi: u32,
+    magic: u32,
     /// Activations of a `REL_ONCE` function now running.
     active: AtomicU32,
     /// Executions of cold send sites of its baseline code (`bl_op_cold`).
@@ -157,7 +157,7 @@ pub struct IFunc {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<IFunc>() <= std::mem::size_of::<FuncMeta>() + 88, "IFunc grew padding (cg29)");
+const _: () = assert!(std::mem::size_of::<IFunc>() <= std::mem::size_of::<FuncMeta>() + 80, "IFunc grew padding (cg29, cg31)");
 
 impl IFunc {
     /// Counts a respec request: true while fewer than 3 were made.
@@ -172,9 +172,9 @@ pub struct Module {
     pub prog: jdruby_ir::ProgCell,
     funcs: Box<[IFunc]>,
     syms: Vec<Value>,
-    arrays: Vec<Box<[u64]>>,
-    // boxed: most modules never compile (cg26, ~200 B each of 8.5k on Rails)
-    opt: OnceLock<Box<Program>>,
+    /// cg32: the compile-side fields, boxed on the first compile job or
+    /// deopt (most modules never compile).
+    jit: OnceLock<Box<ModJit>>,
     /// Env of the last activation of an Eval-kind entry (binding adoption).
     eval_env: Cell<Value>,
     /// Deopt module (ADR-0003): the interpreter's copy of a program that was
@@ -183,12 +183,6 @@ pub struct Module {
     /// references by index (literal blocks, method and class bodies) is the
     /// owning module's `IFunc` (`lits`), the one compiled code references.
     lits: Cell<*const Module>,
-    /// Deopt module of `opt` (the whole-program optimised compile).
-    dopt: OnceLock<&'static Module>,
-    /// Deopt modules of OSR compiles, by root function.
-    dosr: UnsafeCell<Option<Box<Vec<(u32, &'static Module)>>>>,
-    /// Typed speculations of `opt` that failed (function, block, inst).
-    bans: UnsafeCell<Option<Box<Vec<(u32, u32, u32)>>>>,
     /// Held by readers of other functions' bodies off the Ruby thread (the
     /// compiler thread's optimisers) and by `release_hir`.
     hir_lock: std::sync::Mutex<()>,
@@ -214,7 +208,35 @@ pub struct Module {
     hir_dropped: std::sync::atomic::AtomicBool,
     /// `prog.symbols` was emptied (cg29 `sym_drop_on`); `restore_syms`.
     syms_dropped: std::sync::atomic::AtomicBool,
+    /// cg32: `relower` reads a validated HIR cache entry (cheap, same
+    /// numbering): decoded bodies of this file module may drop their HIR.
+    relower_cached: std::sync::atomic::AtomicBool,
+    /// cg31: `FuncMeta::file` of every function points here (`prog.file`).
+    file_ref: StrRef,
 }
+
+/// cg32: `Module::jit`.
+#[derive(Default)]
+struct ModJit {
+    // cg26: most modules never compile
+    opt: OnceLock<Box<Program>>,
+    /// Deopt module of `opt` (the whole-program optimised compile).
+    dopt: OnceLock<&'static Module>,
+    /// Deopt modules of OSR compiles, by root function.
+    dosr: UnsafeCell<Option<Box<Vec<(u32, &'static Module)>>>>,
+    /// Typed speculations of `opt` that failed (function, block, inst).
+    bans: UnsafeCell<Option<Box<Vec<(u32, u32, u32)>>>>,
+}
+
+impl Module {
+    fn jit(&self) -> &ModJit {
+        self.jit.get_or_init(Default::default)
+    }
+}
+
+/// cg32: the metas' interned name arrays (kw/env/param names) of every
+/// module, bytes: modules are never freed, so the arrays are leaked.
+static META_ARRAY_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Lowers lazy def `d` of a module (`Program::lazy`, cg24): a program whose
 /// entry is the method (`jdruby_lower::lower_def`), or an error message.
@@ -241,6 +263,12 @@ pub type Partial = std::sync::Arc<(Vec<String>, Vec<(u32, u32, u32)>, Vec<u32>)>
 /// of its run-once bodies is released after they ran (`release_hir`).
 pub fn set_relower(m: &Module, r: Relower) {
     let _ = m.relower.set(r);
+}
+
+/// cg32: `m`'s relower reads its validated HIR cache entry (falls back to
+/// lowering the source): decoded bodies drop their HIR (`drop_hir`).
+pub fn set_relower_cached(m: &Module) {
+    m.relower_cached.store(true, Relaxed);
 }
 
 impl Module {
@@ -293,13 +321,9 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
         prog: jdruby_ir::ProgCell::new(prog),
         funcs: Box::new([]),
         syms,
-        arrays: vec![],
-        opt: OnceLock::new(),
+        jit: OnceLock::new(),
         eval_env: Cell::new(NIL),
         lits: Cell::new(std::ptr::null()),
-        dopt: OnceLock::new(),
-        dosr: UnsafeCell::new(None),
-        bans: UnsafeCell::new(None),
         hir_lock: std::sync::Mutex::new(()),
         relower: OnceLock::new(),
         jitted: std::sync::atomic::AtomicBool::new(false),
@@ -308,20 +332,21 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
         refetch: OnceLock::new(),
         hir_dropped: std::sync::atomic::AtomicBool::new(false),
         syms_dropped: std::sync::atomic::AtomicBool::new(false),
+        relower_cached: std::sync::atomic::AtomicBool::new(false),
+        file_ref: StrRef { ptr: std::ptr::null(), len: 0 },
     }));
     let once = once_bodies(&m.prog);
     let mp = m as *const Module;
-    let file = StrRef { ptr: m.prog.file.as_ptr(), len: m.prog.file.len() };
+    m.file_ref = StrRef { ptr: m.prog.file.as_ptr(), len: m.prog.file.len() };
+    let file: *const StrRef = &m.file_ref;
     let mut fs = Vec::with_capacity(m.prog.funcs.len());
-    let mut arrays: Vec<Box<[u64]>> = vec![];
-    let mut arr = |v: Vec<u64>| -> *const u64 {
+    // cg32: leaked like the module itself (no per-module Vec of them)
+    let arr = |v: Vec<u64>| -> *const u64 {
         if v.is_empty() {
             return std::ptr::null();
         }
-        let b = v.into_boxed_slice();
-        let p = b.as_ptr();
-        arrays.push(b);
-        p
+        META_ARRAY_BYTES.fetch_add(v.len() * 8, Relaxed);
+        Box::leak(v.into_boxed_slice()).as_ptr()
     };
     for (fi, f) in m.prog.funcs.iter().enumerate() {
         let pr = &f.params;
@@ -427,13 +452,27 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
             blx: AtomicUsize::new(0),
         });
     }
-    m.arrays = arrays;
     m.funcs = fs.into_boxed_slice();
     if hir_drop_on() {
         // cg26: parameter names live on as interned symbols in the metas
         // (`param_names`); nothing reads the strings after this point
+        // cg30: then the (now name-free) Params are shared process-wide:
+        // most functions have one of a few hundred shapes
+        let share = params_share_on();
+        let mut tab = PARAMS_TAB.lock().unwrap_or_else(|e| e.into_inner());
+        let tab = tab.get_or_insert_with(Default::default);
         for f in m.prog.get_mut().funcs.iter_mut() {
-            f.params.names = Vec::new();
+            if !f.params.names.is_empty() {
+                std::sync::Arc::make_mut(&mut f.params).names = Vec::new();
+            }
+            if share {
+                match tab.get(&f.params) {
+                    Some(p) => f.params = p.clone(),
+                    None => {
+                        tab.insert(f.params.clone());
+                    }
+                }
+            }
         }
     }
     if sym_drop_on() {
@@ -527,7 +566,7 @@ struct SendOp {
     dst: R,
     recv: R,
     name: Value,
-    args: Box<[R]>,
+    args: Regs,
     blk: Blk,
     flags: u64,
     cc: UnsafeCell<CallCache>,
@@ -568,34 +607,113 @@ unsafe fn relit_op(th: *mut ThreadHead, src: Value, opts: u64, c: &UnsafeCell<Va
     v
 }
 
+/// cg31: a thin register list (8 B instead of `Box<[R]>`'s 16): one
+/// allocation `[len, regs...]`; the empty list points at a static.
+struct Regs(std::ptr::NonNull<R>);
+static REGS_EMPTY: [R; 1] = [0];
+impl Regs {
+    fn new(v: &[R]) -> Regs {
+        if v.is_empty() {
+            return Regs(std::ptr::NonNull::from(&REGS_EMPTY[0]));
+        }
+        let mut b: Vec<R> = Vec::with_capacity(v.len() + 1);
+        b.push(v.len() as R);
+        b.extend_from_slice(v);
+        let p = Box::into_raw(b.into_boxed_slice()) as *mut R;
+        Regs(unsafe { std::ptr::NonNull::new_unchecked(p) })
+    }
+}
+impl std::ops::Deref for Regs {
+    type Target = [R];
+    #[inline]
+    fn deref(&self) -> &[R] {
+        unsafe {
+            let p = self.0.as_ptr();
+            std::slice::from_raw_parts(p.add(1), *p as usize)
+        }
+    }
+}
+impl Drop for Regs {
+    fn drop(&mut self) {
+        unsafe {
+            let p = self.0.as_ptr();
+            let n = *p as usize;
+            if n != 0 {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n + 1)));
+            }
+        }
+    }
+}
+
+/// cg31 wide operands of `Op` (each behind one Box so `Op` stays 16 B).
+struct StrLit {
+    p: *const u8,
+    n: usize,
+    fl: u64,
+}
+/// Frozen literal: the fstring, resolved on first evaluation and cached in
+/// `c` (pinned and rooted by the fstring table: assume.rs `jd_rt_fstr_site`).
+struct FStrLit {
+    n: u32,
+    fl: u32,
+    p: *const u8,
+    c: UnsafeCell<Value>,
+}
+/// Constant regexp literal (cg25): source reg, opts | site << 32, cell.
+struct ReSite {
+    src: R,
+    o: u64,
+    c: UnsafeCell<Value>,
+}
+/// A name (symbol) and its site cache (ivars, constants).
+struct NamedSc {
+    name: Value,
+    sc: UnsafeCell<SlotCache>,
+}
+struct ScopedSite {
+    b: R,
+    name: Value,
+    c: UnsafeCell<ic_const::ScopedIc>,
+}
+struct YieldSite {
+    args: Regs,
+    fl: u64,
+}
+struct FrameSite {
+    func: *const IFunc,
+    recv: R,
+    data: R,
+}
+
 enum Op {
     Imm(R, Value),
     SelfV(R),
     Mov(R, R),
-    Str(R, *const u8, usize, u64),
-    /// Frozen literal: the fstring, resolved on first evaluation and cached
-    /// in the cell (pinned and rooted by the fstring table:
-    /// assume.rs `jd_rt_fstr_site`). (dst, len, flags, bytes, cell)
-    FStr(R, u32, u32, *const u8, UnsafeCell<Value>),
+    Str(R, Box<StrLit>),
+    /// Frozen literal (`FStrLit`).
+    FStr(R, Box<FStrLit>),
     /// Constant regexp literal (cg25): the shared per-site Regexp
-    /// (assume.rs `jd_rt_regexp_lit`, pinned), cached in the cell after the
-    /// first evaluation. (dst, source reg, opts | site << 32, cell)
-    ReLit(R, R, u64, UnsafeCell<Value>),
+    /// (assume.rs `jd_rt_regexp_lit`, pinned), cached after the first
+    /// evaluation.
+    ReLit(R, Box<ReSite>),
     /// hops == NOH: own env (depth 0); else `outer` followed `hops` parents.
     EnvGet(R, u32, u32),
     EnvSet(u32, u32, R),
-    IvarGet(R, Value, Box<UnsafeCell<SlotCache>>),
-    IvarSet(Value, R, Box<UnsafeCell<SlotCache>>),
-    ConstLex(R, Value, Box<UnsafeCell<SlotCache>>),
+    /// (dst, name + cache)
+    IvarGet(R, Box<NamedSc>),
+    /// (src, name + cache)
+    IvarSet(R, Box<NamedSc>),
+    ConstLex(R, Box<NamedSc>),
     /// yj2 ic_const.rs: `::Name` (words [serial, value]).
-    ConstTop(R, Value, Box<UnsafeCell<SlotCache>>),
+    ConstTop(R, Box<NamedSc>),
     /// yj2 ic_const.rs: `base::Name` (dst, base, name, [serial, base, value]).
-    ConstScoped(R, R, Value, Box<UnsafeCell<ic_const::ScopedIc>>),
+    ConstScoped(R, Box<ScopedSite>),
     Send(Box<SendOp>),
     Bin(BinK, R, R, R),
-    Aset(R, R, R, R),
-    Yield(R, Box<[R]>, u64),
-    Arr(R, Box<[R]>),
+    /// (dst, [recv, index, value])
+    Aset(R, Box<[R; 3]>),
+    Yield(R, Box<YieldSite>),
+    Arr(R, Regs),
     Not(R, R),
     IsNil(R, R),
     IsType(R, R, u8),
@@ -603,7 +721,7 @@ enum Op {
     Poll,
     /// Inlined-callee virtual frames (only met in resumed compiled code).
     FrameSet(u32),
-    FramePush(u32, *const IFunc, R, R),
+    FramePush(u32, Box<FrameSite>),
     Gen(Box<Inst>),
     Jump(u32),
     Br(R, u32, u32),
@@ -613,6 +731,10 @@ enum Op {
     Throw(u64, R),
     Prop,
 }
+
+// cg31: 16 B per op (was 32); wide operands live behind a Box.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Op>() == 16, "Op grew past 16 B (cg31)");
 
 struct Code {
     ops: Vec<Op>,
@@ -627,6 +749,21 @@ struct Code {
     senv: usize,
     /// Why the Env stays on the heap (stats: 1 full_env, 2 large, 3 deopt, 4 kind).
     senv_why: u8,
+}
+
+impl Code {
+    /// Handler pc of op `pc` (an empty table: no handlers, cg30).
+    #[inline]
+    fn hand_at(&self, pc: usize) -> u32 {
+        self.hand.get(pc).copied().unwrap_or(NOH)
+    }
+}
+
+/// cg30: drop the per-op handler table of functions without handlers
+/// (`JDRUBY_HAND_COMPACT=0` keeps it).
+fn hand_compact_on() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_HAND_COMPACT").as_deref() != Ok("0"))
 }
 
 /// yj7: Envs with more slots than this stay on the heap.
@@ -661,6 +798,9 @@ fn call_flags(fl: &jdruby_ir::CallFlags) -> u64 {
     }
     if fl.splat {
         x |= CALL_SPLAT;
+        if fl.lead != 0 {
+            x |= jdruby_abi::CALL_SPLAT_LEAD | (fl.lead as u64) << jdruby_abi::CALL_LEAD_SHIFT;
+        }
     }
     if fl.kwargs {
         x |= CALL_KWARGS;
@@ -674,8 +814,8 @@ fn call_flags(fl: &jdruby_ir::CallFlags) -> u64 {
 fn zero_cc() -> UnsafeCell<CallCache> {
     UnsafeCell::new(CallCache { words: [0; 4] })
 }
-fn zero_sc() -> Box<UnsafeCell<SlotCache>> {
-    Box::new(UnsafeCell::new(SlotCache { words: [0; 2] }))
+fn named_sc(name: Value) -> Box<NamedSc> {
+    Box::new(NamedSc { name, sc: UnsafeCell::new(SlotCache { words: [0; 2] }) })
 }
 
 /// Env hops for `depth` (see emit.rs `env_at`).
@@ -821,27 +961,27 @@ fn decode(m: &Module, fi: usize) -> Code {
                 Inst::Str { dst, s, binary, frozen } => {
                     let b = &p.strings[s.0 as usize];
                     if *frozen && fstr_cache() && b.len() <= u32::MAX as usize {
-                        Op::FStr(*dst, b.len() as u32, (*binary as u32) | 2, b.as_ptr(), UnsafeCell::new(Value::UNDEF))
+                        Op::FStr(*dst, Box::new(FStrLit { n: b.len() as u32, fl: (*binary as u32) | 2, p: b.as_ptr(), c: UnsafeCell::new(Value::UNDEF) }))
                     } else {
-                        Op::Str(*dst, b.as_ptr(), b.len(), (*binary as u64) | ((*frozen as u64) << 1))
+                        Op::Str(*dst, Box::new(StrLit { p: b.as_ptr(), n: b.len(), fl: (*binary as u64) | ((*frozen as u64) << 1) }))
                     }
                 }
                 Inst::Regexp { dst, src, opts, site } if *opts & jdruby_ir::RE_STATIC != 0 && rt::assume::re_cache() => {
-                    Op::ReLit(*dst, *src, ((*site as u64) << 32) | *opts as u64, UnsafeCell::new(Value::UNDEF))
+                    Op::ReLit(*dst, Box::new(ReSite { src: *src, o: ((*site as u64) << 32) | *opts as u64, c: UnsafeCell::new(Value::UNDEF) }))
                 }
                 Inst::Move { dst, src } => Op::Mov(*dst, *src),
                 Inst::EnvGet { dst, depth, slot } => Op::EnvGet(*dst, env_hops(p, fi, *depth), *slot),
                 Inst::EnvSet { depth, slot, src } => Op::EnvSet(env_hops(p, fi, *depth), *slot, *src),
-                Inst::IvarGet { dst, name } => Op::IvarGet(*dst, m.syms[name.0 as usize], zero_sc()),
-                Inst::IvarSet { name, src } => Op::IvarSet(m.syms[name.0 as usize], *src, zero_sc()),
+                Inst::IvarGet { dst, name } => Op::IvarGet(*dst, named_sc(m.syms[name.0 as usize])),
+                Inst::IvarSet { name, src } => Op::IvarSet(*src, named_sc(m.syms[name.0 as usize])),
                 Inst::ConstGet { dst, base: ConstBase::Lexical, name } => {
-                    Op::ConstLex(*dst, m.syms[name.0 as usize], zero_sc())
+                    Op::ConstLex(*dst, named_sc(m.syms[name.0 as usize]))
                 }
                 Inst::ConstGet { dst, base: ConstBase::Top, name } if ic_const::enabled() => {
-                    Op::ConstTop(*dst, m.syms[name.0 as usize], zero_sc())
+                    Op::ConstTop(*dst, named_sc(m.syms[name.0 as usize]))
                 }
                 Inst::ConstGet { dst, base: ConstBase::Scoped(b), name } if ic_const::enabled() => {
-                    Op::ConstScoped(*dst, *b, m.syms[name.0 as usize], Box::new(UnsafeCell::new([0; 3])))
+                    Op::ConstScoped(*dst, Box::new(ScopedSite { b: *b, name: m.syms[name.0 as usize], c: UnsafeCell::new([0; 3]) }))
                 }
                 Inst::Send { dst, recv, name, args, blk, flags } => {
                     let nm = rt::sym::sym_str(m.syms[name.0 as usize]);
@@ -849,7 +989,7 @@ fn decode(m: &Module, fi: usize) -> Code {
                     if let (Some(k), true) = (op_kind(nm, args.len()), plain) {
                         Op::Bin(k, *dst, *recv, args[0])
                     } else if nm == "[]=" && args.len() == 2 && plain {
-                        Op::Aset(*dst, *recv, args[0], args[1])
+                        Op::Aset(*dst, Box::new([*recv, args[0], args[1]]))
                     } else {
                         // `& | ^`: compiled slow path sends without flags
                         let bitop = matches!(nm, "&" | "|" | "^") && args.len() == 1 && plain;
@@ -866,7 +1006,7 @@ fn decode(m: &Module, fi: usize) -> Code {
                             dst: *dst,
                             recv: *recv,
                             name: m.syms[name.0 as usize],
-                            args: args.clone().into_boxed_slice(),
+                            args: Regs::new(args),
                             blk,
                             flags: fl,
                             cc: zero_cc(),
@@ -874,8 +1014,8 @@ fn decode(m: &Module, fi: usize) -> Code {
                         }))
                     }
                 }
-                Inst::Yield { dst, args, flags } => Op::Yield(*dst, args.clone().into_boxed_slice(), call_flags(flags)),
-                Inst::Array { dst, elems } => Op::Arr(*dst, elems.clone().into_boxed_slice()),
+                Inst::Yield { dst, args, flags } => Op::Yield(*dst, Box::new(YieldSite { args: Regs::new(args), fl: call_flags(flags) })),
+                Inst::Array { dst, elems } => Op::Arr(*dst, Regs::new(elems)),
                 Inst::Not { dst, src } => Op::Not(*dst, *src),
                 Inst::IsNil { dst, src } => Op::IsNil(*dst, *src),
                 Inst::IsType { dst, src, ty } => Op::IsType(*dst, *src, *ty as u8),
@@ -883,7 +1023,7 @@ fn decode(m: &Module, fi: usize) -> Code {
                 Inst::Poll => Op::Poll,
                 Inst::FrameSet { slot } => Op::FrameSet(slot.unwrap_or(NOH)),
                 Inst::FramePush { slot, func, recv, data } => {
-                    Op::FramePush(*slot, &m.lits().funcs[func.0 as usize], *recv, *data)
+                    Op::FramePush(*slot, Box::new(FrameSite { func: &m.lits().funcs[func.0 as usize], recv: *recv, data: *data }))
                 }
                 other => {
                     if let Inst::Super { .. } = other {
@@ -936,6 +1076,13 @@ fn decode(m: &Module, fi: usize) -> Code {
         0
     };
     let senv = if ns != 0 && senv_why == 0 { rt::stack_env_words(ns) } else { 0 };
+    // cg30: functions without handlers (most) keep no per-op table (`Code::hand_at`)
+    let mut hand = hand;
+    if hand_compact_on() && hand.iter().all(|&h| h == NOH) {
+        hand = Vec::new();
+    } else {
+        hand.shrink_to_fit();
+    }
     Code { ops, hand, starts, nregs, nslots, senv, senv_why }
 }
 
@@ -1110,7 +1257,11 @@ unsafe fn enter_once(f: &'static IFunc, th: *mut ThreadHead, self_: Value, argc:
         let left = f.active.fetch_sub(1, Relaxed) - 1;
         let st = f.rel.load(Relaxed);
         if left == 0 && (st == REL_ONCE || st == REL_ONCE_HIR) && f.compiled.load(Relaxed) == 0 {
-            let hir = st == REL_ONCE_HIR && hir_release_on() && f.module().relower.get().is_some();
+            // cg32: a body that may run again (REL_ONCE) too when the relower
+            // is a cache read: a second entry lowers it back once (REL_NEVER)
+            let m = f.module();
+            let cheap = st == REL_ONCE && m.relower_cached.load(Relaxed) && release_once_cached_on();
+            let hir = (st == REL_ONCE_HIR || cheap) && hir_release_on() && m.relower.get().is_some();
             f.rel.store(if hir { REL_HIR_RELEASED } else { REL_RELEASED }, Relaxed);
             // baseline code embeds addresses of these ops: compile again if needed
             f.bl.store(0, Relaxed);
@@ -1202,6 +1353,13 @@ unsafe fn resolve_stub(f: &'static IFunc) -> Result<(), String> {
 /// modules that can lower their source again (`set_relower`: a re-entered
 /// body gets its HIR back from there, cg19). Default on;
 /// `JDRUBY_RELEASE_HIR=0` keeps every body.
+/// cg32: `JDRUBY_RELEASE_HIR_ONCE=0` keeps the HIR of run-once bodies that
+/// may run again (REL_ONCE) even when their module relowers from the cache.
+fn release_once_cached_on() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_RELEASE_HIR_ONCE").as_deref() != Ok("0") && !lazy_lower_on())
+}
+
 fn hir_release_on() -> bool {
     static T: OnceLock<bool> = OnceLock::new();
     *T.get_or_init(|| std::env::var("JDRUBY_RELEASE_HIR").as_deref() != Ok("0"))
@@ -1238,9 +1396,28 @@ unsafe fn release_hir(f: &IFunc) {
 // by lowering the def again through the defining module's lazy hook (a
 // `.defs` cache read when warm) before the optimisers see the module.
 // `JDRUBY_HIR_DROP=0` keeps every body.
+/// cg30: name-free `Params` shared across modules (`load_with`).
+/// `JDRUBY_PARAMS_SHARE=0` keeps one per function.
+static PARAMS_TAB: std::sync::Mutex<Option<std::collections::HashSet<std::sync::Arc<jdruby_ir::Params>>>> = std::sync::Mutex::new(None);
+fn params_share_on() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_PARAMS_SHARE").as_deref() != Ok("0"))
+}
+
 fn hir_drop_on() -> bool {
     static T: OnceLock<bool> = OnceLock::new();
     *T.get_or_init(|| std::env::var("JDRUBY_HIR_DROP").as_deref() != Ok("0") && !lazy_check())
+}
+
+/// cg32: a file module (not a lazy-def module) whose `relower` reads the
+/// validated HIR cache gets dropped bodies back from there.
+/// `JDRUBY_HIR_DROP_FILE=0` keeps the HIR of its decoded functions.
+fn file_refetch(m: &Module) -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    m.alias.is_none()
+        && m.relower_cached.load(Relaxed)
+        && m.relower.get().is_some()
+        && *T.get_or_init(|| std::env::var("JDRUBY_HIR_DROP_FILE").as_deref() != Ok("0") && !lazy_lower_on())
 }
 
 /// Bodies dropped / modules whose bodies were lowered again / refetch failures.
@@ -1248,7 +1425,7 @@ pub static HIR_DROP_STATS: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize:
 
 fn drop_hir(f: &IFunc) {
     let m = f.module();
-    if !hir_drop_on() || m.alias.is_none() || m.refetch.get().is_none() || m.is_deopt() || f.rel.load(Relaxed) != REL_NEVER {
+    if !hir_drop_on() || !(m.refetch.get().is_some() && m.alias.is_some() || file_refetch(m)) || m.is_deopt() || f.rel.load(Relaxed) != REL_NEVER {
         return;
     }
     let _g = m.hir_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1305,12 +1482,40 @@ fn restore_dropped(m: &'static Module) -> bool {
     if !m.hir_dropped.load(std::sync::atomic::Ordering::SeqCst) {
         return true;
     }
-    let p = m.refetch.get().and_then(|b| { let (pm, d) = &**b;
-        // SAFETY: modules are leaked, never freed
-        let pm = unsafe { &*(*pm as *const Module) };
-        pm.lazy_hook.get().and_then(|h| h(d).ok())
-    });
-    let Some(mut p) = p.filter(|p| p.funcs.len() == m.prog.funcs.len() && p.strings.len() == m.prog.strings.len() && p.symbols.len() == m.syms.len()) else {
+    let p = if m.alias.is_none() && m.refetch.get().is_none() {
+        // cg32 file module: its relower reads the validated HIR cache
+        m.relower.get().and_then(|r| r(None))
+    } else {
+        m.refetch.get().and_then(|b| { let (pm, d) = &**b;
+            // SAFETY: modules are leaked, never freed
+            let pm = unsafe { &*(*pm as *const Module) };
+            pm.lazy_hook.get().and_then(|h| h(d).ok())
+        })
+    };
+    // the same program: same shape, and every body still here has the
+    // same register count (a changed source is a miss, never a mixed module;
+    // a released run-once body holds a 1-block stand-in: `release_hir`)
+    let kept = |i: usize, a: &jdruby_ir::Function, b: &jdruby_ir::Function| {
+        b.blocks.is_empty() || m.funcs[i].rel.load(Relaxed) == REL_HIR_RELEASED || a.nregs == b.nregs && a.blocks.len() == b.blocks.len()
+    };
+    let same = |p: &Program| {
+        p.funcs.len() == m.prog.funcs.len()
+            && p.strings.len() == m.prog.strings.len()
+            && p.symbols.len() == m.syms.len()
+            && p.funcs.iter().zip(m.prog.funcs.iter()).enumerate().all(|(i, (a, b))| kept(i, a, b))
+    };
+    if std::env::var_os("JDRUBY_HIR_DROP_LOG").is_some() && !p.as_ref().is_some_and(&same) {
+        let why = match &p {
+            None => "no program".to_string(),
+            Some(p) => format!(
+                "funcs {}/{} strings {}/{} symbols {}/{} first body diff {:?}",
+                p.funcs.len(), m.prog.funcs.len(), p.strings.len(), m.prog.strings.len(), p.symbols.len(), m.syms.len(),
+                p.funcs.iter().zip(m.prog.funcs.iter()).enumerate().position(|(i, (a, b))| !kept(i, a, b))
+            ),
+        };
+        eprintln!("jdruby hir_drop: refetch of {} (alias {}) failed: {why}", m.prog.file, m.alias.is_some());
+    }
+    let Some(mut p) = p.filter(|p| same(p)) else {
         HIR_DROP_STATS[2].fetch_add(1, Relaxed);
         return false;
     };
@@ -1821,7 +2026,7 @@ fn compile_job(j: &Job) -> Result<Finish, String> {
         let prog = (h.optimize_osr)(&m.prog, f.fi as usize);
         return (h.compile)(&prog, f.fi as usize, j.osr.map(|b| (b as usize, m.prog.funcs[f.fi as usize].nregs)), &addrs, &[]);
     }
-    let prog: &Program = m.opt.get_or_init(|| Box::new((h.optimize)(&m.prog)));
+    let prog: &Program = m.jit().opt.get_or_init(|| Box::new((h.optimize)(&m.prog)));
     (h.compile)(prog, f.fi as usize, None, &addrs, &j.ban)
 }
 
@@ -2486,7 +2691,7 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
     let mut pc: usize = pc0;
     macro_rules! exc {
         () => {{
-            let h = code.hand[pc - 1];
+            let h = code.hand_at(pc - 1);
             if h == NOH {
                 return UNDEF_EXIT;
             }
@@ -2510,13 +2715,13 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
             Op::Imm(d, v) => cx.s(*d, *v),
             Op::SelfV(d) => cx.s(*d, cx.self_),
             Op::Mov(d, s) => cx.s(*d, cx.g(*s)),
-            Op::Str(d, p, n, fl) => {
-                let v = rt::jd_rt_str_new(th, *p, *n as _, *fl);
+            Op::Str(d, l) => {
+                let v = rt::jd_rt_str_new(th, l.p, l.n as _, l.fl);
                 cx.s(*d, v)
             }
-            Op::FStr(d, n, fl, p, c) => cx.s(*d, fstr_op(th, *n, *fl, *p, c)),
-            Op::ReLit(d, s, o, c) => {
-                let v = chk!(relit_op(th, cx.g(*s), *o, c));
+            Op::FStr(d, l) => cx.s(*d, fstr_op(th, l.n, l.fl, l.p, &l.c)),
+            Op::ReLit(d, r) => {
+                let v = chk!(relit_op(th, cx.g(r.src), r.o, &r.c));
                 cx.s(*d, v)
             }
             Op::EnvGet(d, hops, slot) => {
@@ -2531,7 +2736,8 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                     rt::jd_rt_write_barrier(e.0 as *mut Header, v);
                 }
             }
-            Op::IvarGet(d, name, sc) => {
+            Op::IvarGet(d, ns) => {
+                let (name, sc) = (&ns.name, &ns.sc);
                 let s = cx.self_;
                 let w = &(*sc.get()).words;
                 if s.is_heap() {
@@ -2547,7 +2753,8 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                 let v = chk!(rt::jd_rt_ivar_get(th, s, *name, sc.get()));
                 cx.s(*d, v)
             }
-            Op::IvarSet(name, src, sc) => {
+            Op::IvarSet(src, ns) => {
+                let (name, sc) = (&ns.name, &ns.sc);
                 let s = cx.self_;
                 let v = cx.g(*src);
                 let w = &(*sc.get()).words;
@@ -2565,7 +2772,8 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                 }
                 chk!(rt::jd_rt_ivar_set(th, s, *name, v, sc.get()));
             }
-            Op::ConstTop(d, name, sc) => {
+            Op::ConstTop(d, ns) => {
+                let (name, sc) = (&ns.name, &ns.sc);
                 let w = &(*sc.get()).words;
                 if w[0] == const_serial() {
                     cx.s(*d, Value(w[1]));
@@ -2574,11 +2782,12 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                     cx.s(*d, v)
                 }
             }
-            Op::ConstScoped(d, b, name, c) => {
-                let v = chk!(ic_const::scoped_get(th, cx.g(*b), *name, c.get()));
+            Op::ConstScoped(d, ss) => {
+                let v = chk!(ic_const::scoped_get(th, cx.g(ss.b), ss.name, ss.c.get()));
                 cx.s(*d, v)
             }
-            Op::ConstLex(d, name, sc) => {
+            Op::ConstLex(d, ns) => {
+                let (name, sc) = (&ns.name, &ns.sc);
                 let w = &(*sc.get()).words;
                 if w[0] == const_serial() && w[1] != 0 {
                     cx.s(*d, Value(w[1]));
@@ -2595,15 +2804,18 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                 let v = chk!(binop(th, *k, cx.g(*a), cx.g(*b)));
                 cx.s(*d, v)
             }
-            Op::Aset(d, a, i, v) => {
+            Op::Aset(d, r3) => {
+                let [a, i, v] = &**r3;
                 let r = chk!(rt::jd_rt_op_aset(th, cx.g(*a), cx.g(*i), cx.g(*v)));
                 cx.s(*d, r)
             }
-            Op::Yield(d, args, fl) => {
+            Op::Yield(d, y) => {
+                let (args, fl) = (&*y.args, &y.fl);
                 let v = chk!(cx.with_argv(args, |av| rt::jd_rt_yield(th, cx.fr, args.len() as _, av, *fl)));
                 cx.s(*d, v)
             }
             Op::Arr(d, elems) => {
+                let elems = &**elems;
                 let v = cx.with_argv(elems, |av| rt::jd_rt_array_new(th, elems.len() as _, av));
                 cx.s(*d, v)
             }
@@ -2635,7 +2847,8 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                     (*th).frame = cx.fr;
                 }
             }
-            Op::FramePush(s, func, recv, data) => {
+            Op::FramePush(s, fs) => {
+                let (func, recv, data) = (&fs.func, &fs.recv, &fs.data);
                 if !cx.ifrs.is_null() {
                     let nf = cx.ifrs.add(*s as usize);
                     let pf = &*(*func);
@@ -2798,9 +3011,9 @@ fn deopt_module(m: &'static Module, root: usize) -> &'static Module {
         d
     };
     if root == 0 {
-        return m.dopt.get_or_init(|| mk(Program::clone(m.opt.get().expect("deopt without an optimised program"))));
+        return m.jit().dopt.get_or_init(|| mk(Program::clone(m.jit().opt.get().expect("deopt without an optimised program"))));
     }
-    let tab = unsafe { (&mut *m.dosr.get()).get_or_insert_with(Default::default) };
+    let tab = unsafe { (&mut *m.jit().dosr.get()).get_or_insert_with(Default::default) };
     if let Some(x) = tab.iter().find(|x| x.0 as usize == root - 1) {
         return x.1;
     }
@@ -2839,7 +3052,7 @@ pub unsafe extern "C" fn jd_guard_fail(meta: *const FuncMeta, pos: u64) {
     if root != 0 || m.is_deopt() {
         return;
     }
-    let bans = (&mut *m.bans.get()).get_or_insert_with(Default::default);
+    let bans = (&mut *m.jit().bans.get()).get_or_insert_with(Default::default);
     if !bans.contains(&(f.fi, b, i)) {
         bans.push((f.fi, b, i));
     }
@@ -2885,7 +3098,7 @@ pub unsafe extern "C" fn jd_deopt(
             };
             eprintln!("jdruby tier: deopt {} ({}:{}) at bb{b}:{i}: {r} (#{n})", m.prog.funcs[f.fi as usize].name, m.prog.file, (*fr).line);
         }
-        let bans = (&mut *m.bans.get()).get_or_insert_with(Default::default);
+        let bans = (&mut *m.jit().bans.get()).get_or_insert_with(Default::default);
         if why == DEOPT_GUARD && root == 0 && !bans.contains(&(f.fi, b as u32, i as u32)) {
             bans.push((f.fi, b as u32, i as u32));
         }
@@ -3302,8 +3515,10 @@ fn shrink_prog(p: &mut Program) {
     for f in p.funcs.iter_mut() {
         f.name.shrink_to_fit();
         f.env_slots.shrink_to_fit();
-        f.params.names.shrink_to_fit();
-        f.params.kw.shrink_to_fit();
+        if let Some(p) = std::sync::Arc::get_mut(&mut f.params) {
+            p.names.shrink_to_fit();
+            p.kw.shrink_to_fit();
+        }
         f.blocks.shrink_to_fit();
         for b in f.blocks.iter_mut() {
             b.insts.shrink_to_fit();
@@ -3340,8 +3555,11 @@ fn func_bytes(f: &jdruby_ir::Function) -> usize {
     {
         n += f.name.capacity() + f.env_slots.capacity() * size_of::<String>();
         n += f.env_slots.iter().map(|s| s.capacity()).sum::<usize>();
-        n += f.params.names.capacity() * size_of::<String>() + f.params.names.iter().map(|s| s.capacity()).sum::<usize>();
-        n += f.params.kw.capacity() * 8 + f.blocks.capacity() * size_of::<jdruby_ir::Block>();
+        if std::sync::Arc::strong_count(&f.params) == 1 {
+            // shared Params (cg30) are counted in the JDMEM params line
+            n += size_of::<jdruby_ir::Params>() + f.params.names.capacity() * size_of::<String>() + f.params.names.iter().map(|s| s.capacity()).sum::<usize>() + f.params.kw.capacity() * 8;
+        }
+        n += f.blocks.capacity() * size_of::<jdruby_ir::Block>();
         for b in &f.blocks {
             n += b.insts.capacity() * size_of::<Inst>();
             for i in &b.insts {
@@ -3364,9 +3582,15 @@ fn code_bytes(c: &Code) -> usize {
     for o in &c.ops {
         n += match o {
             Op::Send(s) => size_of::<SendOp>() + 4 * s.args.len(),
-            Op::Yield(_, a, _) | Op::Arr(_, a) => 4 * a.len(),
-            Op::IvarGet(..) | Op::IvarSet(..) | Op::ConstLex(..) | Op::ConstTop(..) => size_of::<SlotCache>(),
-            Op::ConstScoped(..) => size_of::<ic_const::ScopedIc>(),
+            Op::Yield(_, y) => size_of::<YieldSite>() + 4 * (y.args.len() + 1),
+            Op::Arr(_, a) => 4 * (a.len() + 1),
+            Op::IvarGet(..) | Op::IvarSet(..) | Op::ConstLex(..) | Op::ConstTop(..) => size_of::<NamedSc>(),
+            Op::ConstScoped(..) => size_of::<ScopedSite>(),
+            Op::Str(..) => size_of::<StrLit>(),
+            Op::FStr(..) => size_of::<FStrLit>(),
+            Op::ReLit(..) => size_of::<ReSite>(),
+            Op::Aset(..) => 12,
+            Op::FramePush(..) => size_of::<FrameSite>(),
             Op::Gen(_) => size_of::<Inst>(),
             _ => 0,
         };
@@ -3441,6 +3665,8 @@ pub fn mem_report() -> String {
     // hir split: Function structs, symbols, strings, blocks+insts, the rest
     // (+ HIR of decoded functions, lazy stubs)
     let mut split = [0usize; 7];
+    // ops of functions with tier-2 code installed / with baseline code (cg30)
+    let mut ops_split = [0usize; 7];
     for &mp in &mods {
         let m = unsafe { &*(mp as *const Module) };
         if m.is_deopt() {
@@ -3496,27 +3722,46 @@ pub fn mem_report() -> String {
             top.push((never_kind[0] - before, m.prog.file.clone(), m.prog.lazy.len(), m.prog.funcs.iter().filter(|f| f.kind == FuncKind::Method).count()));
         }
         meta += m.funcs.len() * std::mem::size_of::<IFunc>() + m.syms.capacity() * 8 + std::mem::size_of::<Module>();
-        meta += m.arrays.iter().map(|a| a.len() * 8).sum::<usize>();
         for f in m.funcs.iter() {
             if let Some(c) = unsafe { f.code.load(Relaxed).as_ref() } {
                 nd += 1;
                 ops += code_bytes(c);
+                if f.compiled.load(Relaxed) != 0 {
+                    ops_split[0] += code_bytes(c);
+                } else if f.bl.load(Relaxed) > 1 {
+                    ops_split[1] += code_bytes(c);
+                }
+                use std::mem::size_of;
+                ops_split[2] += c.ops.capacity() * size_of::<Op>();
+                ops_split[3] += (c.hand.capacity() + c.starts.capacity()) * 4;
+                for o in &c.ops {
+                    if let Op::Send(s) = o {
+                        ops_split[4] += size_of::<SendOp>() + 4 * s.args.len();
+                        ops_split[5] += 1;
+                    }
+                }
+                ops_split[6] += c.ops.len();
             }
         }
-        if let Some(o) = m.opt.get() {
-            opt += prog_bytes(o);
-        }
-        if let Some(d) = m.dopt.get() {
-            deopt += prog_bytes(&d.prog);
-        }
-        for (_, d) in unsafe { &*m.dosr.get() }.iter().flat_map(|v| v.iter()) {
-            deopt += prog_bytes(&d.prog);
+        if let Some(j) = m.jit.get() {
+            meta += std::mem::size_of::<ModJit>();
+            if let Some(o) = j.opt.get() {
+                opt += prog_bytes(o);
+            }
+            if let Some(d) = j.dopt.get() {
+                deopt += prog_bytes(&d.prog);
+            }
+            for (_, d) in unsafe { &*j.dosr.get() }.iter().flat_map(|v| v.iter()) {
+                deopt += prog_bytes(&d.prog);
+            }
         }
     }
+    meta += META_ARRAY_BYTES.load(Relaxed);
     let (bn, _, bb, bm) = baseline::stats();
     let mb = |x: usize| x as f64 / 1048576.0;
+    eprintln!("JDMEM ops_split tier2={:.1} baseline={:.1} opvec={:.1} hand_starts={:.1} sends={:.1} (n {}) ops_n={}", mb(ops_split[0]), mb(ops_split[1]), mb(ops_split[2]), mb(ops_split[3]), mb(ops_split[4]), ops_split[5], ops_split[6]);
     eprintln!(
-        "JDMEM hir_split fn_structs={:.1} ({}B each) symbols={:.1} strings={:.1} bodies={:.1} names_args={:.1} decoded_hir={:.1} stubs={}",
+        "JDMEM hir_split fn_structs={:.1} ({}B each) symbols={:.1} strings={:.1} bodies={:.1} names_args={:.1} decoded_hir={:.1} stubs={} params_shared={}",
         mb(split[0]),
         std::mem::size_of::<jdruby_ir::Function>(),
         mb(split[1]),
@@ -3524,7 +3769,8 @@ pub fn mem_report() -> String {
         mb(split[3]),
         mb(split[4]),
         mb(split[5]),
-        split[6]
+        split[6],
+        PARAMS_TAB.lock().map(|t| t.as_ref().map_or(0, |t| t.len())).unwrap_or(0)
     );
     if top_n > 0 {
         top.sort_by(|a, b| b.0.cmp(&a.0));
@@ -3578,5 +3824,27 @@ pub(crate) fn is_type(v: Value, t: u8) -> bool {
         x if x == D::Array as u8 => rt::obj::is_array(v),
         x if x == D::Nil as u8 => v.0 == NIL_BITS,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod cg31_tests {
+    use super::*;
+
+    /// cg31: the thin register list and the 16-byte op layout.
+    #[test]
+    fn regs_and_op_layout() {
+        let e = Regs::new(&[]);
+        assert!(e.is_empty());
+        let r = Regs::new(&[3, 1, 4, 1, 5]);
+        assert_eq!(&*r, &[3, 1, 4, 1, 5]);
+        assert_eq!(r.len(), 5);
+        assert_eq!(std::mem::size_of::<Regs>(), 8);
+        assert_eq!(std::mem::size_of::<Op>(), 16);
+        let v: Vec<Regs> = (0..100u32).map(|n| Regs::new(&(0..n).collect::<Vec<_>>())).collect();
+        for (n, r) in v.iter().enumerate() {
+            assert_eq!(r.len(), n);
+            assert!(r.iter().enumerate().all(|(i, &x)| x == i as u32));
+        }
     }
 }

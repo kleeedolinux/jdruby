@@ -1,0 +1,3 @@
+require "rbconfig"
+p RUBY_VERSION, RUBY_RELEASE_DATE, RUBY_PATCHLEVEL
+p RbConfig::CONFIG.values_at("ruby_version", "MAJOR", "MINOR", "TEENY", "PATCHLEVEL", "RUBY_PROGRAM_VERSION", "RUBY_API_VERSION")

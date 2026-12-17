@@ -77,7 +77,29 @@ module OpenSSL
 
     attr_reader :name, :key_len, :iv_len, :block_size
 
+    # al3: AES names parsed once (Rails cookie encryption builds ~6 Ciphers
+    # per request: each made a MatchData, $1/$2, the name parts, a Hash, an
+    # Array and two IV Strings). JDRUBY_SSL_CIPHER_FAST=0: always parse.
+    AES_SPEC = %w[128 192 256].product(MODES).to_h { |b, m|
+      [-"aes-#{b}-#{m}", [b.to_i, -m, -(m == "gcm" ? "id-aes#{b}-GCM" : "AES-#{b}-#{m.upcase}"), { "gcm" => 12, "ecb" => 0 }.fetch(m, 16), %w[gcm ctr].include?(m) ? 1 : 16].freeze]
+    }.freeze
+    ZERO_IV = { 0 => "".b.freeze, 12 => ("\0" * 12).b.freeze, 16 => ("\0" * 16).b.freeze }.freeze
+    FAST = ENV["JDRUBY_SSL_CIPHER_FAST"] != "0"
+    private_constant :AES_SPEC, :ZERO_IV, :FAST
+
     def initialize(name)
+      if FAST && (sp = AES_SPEC[name])
+        @bits, @mode, nm, @iv_len, @block_size = sp
+        @name = +nm
+        @key_len = @bits / 8
+        @padding = true
+        @encrypt = true
+        @key = nil
+        @iv = +ZERO_IV[@iv_len]
+        @auth_tag_len = 16
+        reset
+        return
+      end
       n = name.to_s.downcase
       n = "aes-#{$1}-cbc" if n =~ /\Aaes-?(128|192|256)\z/
       if n == "chacha20-poly1305"

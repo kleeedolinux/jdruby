@@ -76,7 +76,7 @@ fn bind_args_semantics() {
     // def m(a, o = 1, *r, p, b:, **kw)
     let meta = FuncMeta {
         name: StrRef { ptr: b"m".as_ptr(), len: 1 },
-        file: StrRef { ptr: b"t.rb".as_ptr(), len: 4 },
+        file: Box::leak(Box::new(StrRef { ptr: b"t.rb".as_ptr(), len: 4 })),
         line: 1,
         kind: FuncKind::Method,
         params: ParamSpec { req: 1, opt: 1, post: 1, rest_slot: 2, kw_names: kwn.as_ptr(), kw_count: 1, kw_required: 1, kwrest_slot: 5, block_slot: 6, flags: 0 },

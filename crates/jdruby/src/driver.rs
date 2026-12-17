@@ -602,9 +602,13 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
                         if part.is_some() {
                             return None;
                         }
-                        lower_required_opts(&l2.get().ok()?, &p2, true).ok()
+                        // cg32: the validated cache entry first (lowers on a miss)
+                        lower_required_cached(&l2.get().ok()?, &p2).ok()
                     }),
                 );
+                if hir_cache_dir().is_some() && jdruby_runtime::vfs::get(path).is_none() {
+                    jdruby_interp::set_relower_cached(m);
+                }
                 jdruby_interp::set_lazy_def(m, lazy_hook_for(path, ls, None));
             } else {
                 let src = match std::fs::read(path) {
@@ -663,9 +667,13 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
                         if part.is_some() {
                             return None;
                         }
-                        lower_required_opts(&l2.get().ok()?, &p2, true).ok()
+                        // cg32: the validated cache entry first (lowers on a miss)
+                        lower_required_cached(&l2.get().ok()?, &p2).ok()
                     }),
                 );
+                if hir_cache_dir().is_some() && jdruby_runtime::vfs::get(path).is_none() {
+                    jdruby_interp::set_relower_cached(m);
+                }
                 jdruby_interp::set_lazy_def(m, lazy_hook_for(path, ls, None));
             } else {
                 jdruby_interp::set_relower(m, relower_for(path, &src, false));
@@ -1432,21 +1440,59 @@ static DEF_CACHE_STATS: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync
 // decoding (the whole side files were held for the process lifetime: ~12 MB
 // on the Rails server). The file is append-only, so offsets stay valid; a
 // payload whose hash no longer matches (rewritten or truncated file) is a miss.
+// cg32: the index holds a hash of each key, not the key (32 B per record
+// instead of ~90): a read checks the key bytes stored in the file before the
+// payload, so a hash collision or a rewritten file is a miss, never another
+// def's program (the side-file format is unchanged).
 struct DefIdx {
     file: PathBuf,
-    map: std::collections::HashMap<Vec<u8>, (usize, usize, u64)>,
+    map: std::collections::HashMap<u64, DefRec>,
+}
+
+/// One record of a side file: offset of its key, key and payload lengths,
+/// payload hash (`off == u64::MAX`: appended by this process, not readable).
+#[derive(Clone, Copy)]
+struct DefRec {
+    off: u64,
+    kl: u32,
+    pl: u32,
+    h: u64,
 }
 
 impl DefIdx {
-    fn payload(&self, o: usize, n: usize, h: u64) -> Option<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
-        // opened per read: holding ~900 side files open would eat the fd limit
-        let mut f = std::fs::File::open(&self.file).ok()?;
-        f.seek(SeekFrom::Start(o as u64)).ok()?;
-        let mut b = vec![0u8; n];
-        f.read_exact(&mut b).ok()?;
-        (src_hash(&b) == h).then_some(b)
+    fn get(&self, key: &[u8]) -> Option<DefRec> {
+        self.map.get(&src_hash(key)).copied().filter(|r| r.kl as usize == key.len() && r.off != u64::MAX)
     }
+    /// Marks `key` as appended by this process; false when it was known.
+    fn mark(&mut self, key: &[u8]) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.map.entry(src_hash(key)) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(v) => {
+                v.insert(DefRec { off: u64::MAX, kl: key.len() as u32, pl: 0, h: 0 });
+                true
+            }
+        }
+    }
+    fn payload(&self, key: &[u8], r: DefRec) -> Option<Vec<u8>> {
+        // opened per read: holding ~900 side files open would eat the fd limit
+        let f = std::fs::File::open(&self.file).ok()?;
+        rec_read(&f, key, r)
+    }
+}
+
+/// Key bytes, payload length + hash, payload of record `r` (layout of
+/// `def_idx_append`): the payload when the key and the hash match.
+fn rec_read(f: &std::fs::File, key: &[u8], r: DefRec) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let (kl, pl) = (r.kl as usize, r.pl as usize);
+    let mut b = vec![0u8; kl + 12 + pl];
+    f.read_exact_at(&mut b, r.off).ok()?;
+    if &b[..kl] != key || u32::from_le_bytes(b[kl..kl + 4].try_into().ok()?) as usize != pl || u64::from_le_bytes(b[kl + 4..kl + 12].try_into().ok()?) != r.h {
+        return None;
+    }
+    b.drain(..kl + 12);
+    (src_hash(&b) == r.h).then_some(b)
 }
 
 // cg26: lowered programs of binding-free string evals (`class_eval` /
@@ -1495,11 +1541,8 @@ fn with_eval_cache<T>(f: impl FnOnce(&mut EvalCache) -> Option<T>) -> Option<T> 
 /// The cached program of an eval (None: not cached / unreadable).
 fn eval_cache_get(key: &[u8], file: &str) -> Option<Program> {
     let p = with_eval_cache(|c| {
-        use std::os::unix::fs::FileExt;
-        let &(o, n, h) = c.idx.map.get(key)?;
-        let mut b = vec![0u8; n];
-        c.fd.as_ref()?.read_exact_at(&mut b, o as u64).ok()?;
-        (src_hash(&b) == h).then_some(())?;
+        let r = c.idx.get(key)?;
+        let b = rec_read(c.fd.as_ref()?, key, r)?;
         jdruby_ir::ser::decode(&b).filter(|p| p.file == file && p.entry.is_some())
     });
     EVAL_CACHE_STATS[if p.is_some() { 0 } else { 1 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1510,7 +1553,7 @@ fn eval_cache_put(key: &[u8], p: &Program) {
     with_eval_cache(|c| {
         // once per process and key (the same text evaluated again is a miss
         // until the next process reads the index)
-        if c.idx.map.insert(key.to_vec(), (usize::MAX, 0, 0)).is_some() {
+        if !c.idx.mark(key) {
             return None;
         }
         def_idx_append(&c.idx.file, key, &jdruby_ir::ser::encode(p));
@@ -1557,7 +1600,7 @@ fn def_idx_load(file: PathBuf) -> DefIdx {
         if src_hash(&data[ps..ps + pl]) != h {
             break;
         }
-        map.insert(data[ks..ks + kl].to_vec(), (ps, pl, h));
+        map.insert(src_hash(&data[ks..ks + kl]), DefRec { off: ks as u64, kl: kl as u32, pl: pl as u32, h });
         i = ps + pl;
     }
     map.shrink_to_fit();
@@ -1613,7 +1656,7 @@ fn lazy_hook_for(path: &str, src: std::sync::Arc<LazySrc>, eval_line: Option<i32
             let mut g = idx.lock().unwrap_or_else(|e| e.into_inner());
             let ix = g.get_or_insert_with(|| def_cache_file(&path, &src).map(def_idx_load));
             if let Some(ix) = ix.as_ref() {
-                if let Some(b) = ix.map.get(&key).and_then(|&(o, n, h)| ix.payload(o, n, h)) {
+                if let Some(b) = ix.get(&key).and_then(|r| ix.payload(&key, r)) {
                     if let Some(mut p) = jdruby_ir::ser::decode(&b).filter(|p| p.file == path && p.entry.is_some()) {
                         p.file = path.clone();
                         cached = Some(p);
@@ -1713,7 +1756,7 @@ fn hir_cache_key(abs: &str, size: u64) -> Vec<u8> {
     use std::io::Write;
     let mut h = Vec::new();
     let fsl = jdruby_lower::FROZEN_STRING_LITERAL.load(std::sync::atomic::Ordering::Relaxed);
-    let _ = write!(h, "jdhir {} {} {} {fsl} {}\n{abs}\n", jdruby_ir::ser::VERSION, exe_id_cached(), size, jdruby_lower::lazy_min() + (jdruby_lower::fwd_direct() as usize) * 1_000_000_007 + (jdruby_lower::kwflat_on() as usize) * 2_000_000_011);
+    let _ = write!(h, "jdhir {} {} {} {fsl} {}\n{abs}\n", jdruby_ir::ser::VERSION, exe_id_cached(), size, jdruby_lower::lazy_min() + (jdruby_lower::fwd_direct() as usize) * 1_000_000_007 + (jdruby_lower::kwflat_on() as usize) * 2_000_000_011 + (jdruby_lower::kwflat_yield_on() as usize) * 3_000_000_019 + (jdruby_lower::kwflat_new_on() as usize) * 5_000_000_029 + jdruby_lower::al3_lower_bits() * 7_000_000_001);
     h
 }
 
@@ -2401,6 +2444,10 @@ fn startup(o: &Opts) {
             exit(handle_toplevel(th));
         }
     }
+    // compat9: CRuby always defines Gem; lazy RubyGems keeps it an autoload until first use
+    if o.gems != Some(false) && const_get_own(vm().c.object, intern("Gem")).is_none() && resolve_feature("rubygems").is_some() {
+        let _ = call(th, vm().c.object, intern("autoload"), &[intern("Gem"), str_from("rubygems")]);
+    }
     if let Some(l) = o.warn {
         let v = match l {
             0 => Value::NIL,
@@ -2491,6 +2538,87 @@ fn mem_stats_line() {
         mb(mi.fordblks),
         jdruby_codegen::llvm_loaded()
     );
+    if std::env::var_os("JDRUBY_MI_STATS").is_some() {
+        mi_size_class_stats();
+    }
+}
+
+/// cg31 `JDRUBY_MI_STATS=1` (with JDRUBY_MEM_STATS): mimalloc v3's main
+/// heap (shared by all threads) per block size: pages, blocks in use, bytes used vs
+/// committed vs reserved, so fragmentation / retained free pages show.
+fn mi_size_class_stats() {
+    #[repr(C)]
+    struct Area {
+        blocks: *mut u8,
+        reserved: usize,
+        committed: usize,
+        used: usize,
+        block_size: usize,
+        full_block_size: usize,
+    }
+    extern "C" {
+        fn mi_heap_main() -> *mut u8;
+        fn mi_heap_visit_blocks(
+            heap: *const u8,
+            visit_all: bool,
+            f: extern "C" fn(*const u8, *const Area, *mut u8, usize, *mut u8) -> bool,
+            arg: *mut u8,
+        ) -> bool;
+        fn mi_collect(force: bool);
+    }
+    // block_size -> (pages, used blocks, used bytes, committed, reserved)
+    type M = std::collections::BTreeMap<usize, [usize; 5]>;
+    extern "C" fn visit(_h: *const u8, a: *const Area, b: *mut u8, _s: usize, arg: *mut u8) -> bool {
+        if b.is_null() && !a.is_null() {
+            let a = unsafe { &*a };
+            let m = unsafe { &mut *(arg as *mut M) };
+            let e = m.entry(a.block_size).or_default();
+            e[0] += 1;
+            e[1] += a.used;
+            e[2] += a.used * a.block_size;
+            e[3] += a.committed;
+            e[4] += a.reserved;
+        }
+        true
+    }
+    let run = |tag: &str| {
+        let mut m: M = Default::default();
+        unsafe { mi_heap_visit_blocks(mi_heap_main(), false, visit, &mut m as *mut M as *mut u8) };
+        let mb = |x: usize| x as f64 / 1048576.0;
+        let (mut tu, mut tc, mut tr) = (0, 0, 0);
+        for (bs, e) in &m {
+            tu += e[2];
+            tc += e[3];
+            tr += e[4];
+            if e[3] >= 64 * 1024 || e[2] >= 64 * 1024 {
+                eprintln!(
+                    "JDMI {tag} bs={bs} pages={} blocks={} used={:.2} committed={:.2} reserved={:.2}",
+                    e[0],
+                    e[1],
+                    mb(e[2]),
+                    mb(e[3]),
+                    mb(e[4])
+                );
+            }
+        }
+        eprintln!("JDMI {tag} total used={:.1} committed={:.1} reserved={:.1} classes={}", mb(tu), mb(tc), mb(tr), m.len());
+    };
+    run("before_collect");
+    unsafe { mi_collect(true) };
+    run("after_collect");
+    // mimalloc's own counters (process-wide, all threads)
+    extern "C" {
+        fn mi_stats_print_out(out: extern "C" fn(*const std::ffi::c_char, *mut u8), arg: *mut u8);
+    }
+    extern "C" fn out(msg: *const std::ffi::c_char, _arg: *mut u8) {
+        let s = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy();
+        for l in s.lines() {
+            if !l.trim().is_empty() {
+                eprintln!("JDMI stats {l}");
+            }
+        }
+    }
+    unsafe { mi_stats_print_out(out, std::ptr::null_mut()) };
 }
 
 fn tune_malloc() {

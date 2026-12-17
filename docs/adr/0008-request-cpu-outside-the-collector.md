@@ -187,3 +187,68 @@ these are the measured pieces, largest first, none started:
     not attributed).
 11. The fixed-load metric is bimodal (low mode or +3..12 M) for a reason not
     found; it limits the resolution of every A/B below about 2%.
+
+## Follow-up (cpx2, 2026-12-16): what landed after the list above
+
+All default on; each has a kill switch. Emit-time switches (`*_DIRECT`,
+`BIND_INLINE`) are read by the compiling process and are not part of the JIT
+object cache key: an A/B needs one `XDG_CACHE_HOME` per side
+(`bench/cpx2_fx.sh` does that, interleaved rounds, one warm run per side).
+
+| # | change | where | switch | instructions per op (same binary, old -> new; YJIT) |
+|---|--------|-------|--------|------------------------------------------------------|
+| 6 | frame-block handler written field by field (no memset, no `fill_proc`, no cref walk) | `call.rs stack_proc_make` | `JDRUBY_STACK_PROC_LEAN=0` | `m { }` 570 -> 347 (105) together with 7 |
+| 7 | direct yield: tier-2 `yield` without splat/keywords calls the block body itself when the block is a compiled Proc | `emit.rs yield_direct`, `entry.rs jd_rt_yield_ret` | `JDRUBY_YIELD_DIRECT=0` (emit) | `Array#each` 768 -> 668 (429) |
+| 8 | per-site `super` cache `[class, serial + GC epoch, me, next]`, compiled target called directly | `call.rs super_site`, `entry.rs jd_rt_super_cc` | `JDRUBY_SUPER_SITE=0` | `super` 435 -> 312 (100) |
+| 9 | sends with `&blk` (nil or a Proc) take the cached direct call | `emit.rs Inst::Send`, `bp_live` | `JDRUBY_BLOCKPASS_DIRECT=0` (emit) | `m(&b)` with `b.call` 909 -> 813 (488) |
+| 10 | inline argument binding for functions with only required/optional positionals and `&blk` (the fast path of `bind_args`, without the call and without linking the frame) | `emit.rs` prologue | `JDRUBY_BIND_INLINE=0` (emit) | `def m(x, y = 2)` 232 -> 107 (58) |
+| 11 | writes to a regular file / character device skip the per-write `fcntl` + `getsockopt` | `io.rs Io::write_out`, `sys.rs fd_plain` | `JDRUBY_WRITE_PLAIN=0` | 3 -> 1 syscalls per log line |
+| 12 | `Dir.glob`: a run of literal path components costs one stat, brace expansion remembered | `io.rs glob_rec`, `expand_braces` | `JDRUBY_GLOB_RUN=0` | ~160 `statx` per Rails request gone |
+| 13 | a builtin yielding to a compiled block takes the plain case of `call_proc_full` inside `yield_` | `call.rs yield_` | `JDRUBY_YIELD_LEAN=0` | `Array#each` (3 elements) 738 -> 636 (429) |
+
+Fixed load (instructions per request, `bench/cpx2_fx.sh`, JIT_SYNC, own JIT
+cache per side, 3 interleaved rounds): 6-12 together, old 60.72 / 60.77 /
+60.95 M -> new 57.16 / 57.24 / 57.51 M user (-5.8%) and 4.5-4.6 M -> 3.6-3.8 M
+kernel. YJIT on the same load: 39.80 M user.
+
+Item 10 of the open list (kernel) is now attributed. Syscalls per request,
+JDRuby vs YJIT, before 11/12: 1270 vs 615: `statx` 207/70 (glob walking
+every prefix), `fcntl` 154/51 and `getsockopt` 144/2 (every write asked
+whether its fd is a blocking stream socket), `fstat` 118/24, `getdents64`
+96/48, `prctl` 42/0 (`PR_SET_NAME` twice per green-thread switch,
+`sched.rs apply_os_name`: left alone, the name is user visible), `poll` 20/0.
+
+Found, not mine to change:
+* Oniguruma copies its match stack to the heap at the end of every
+  `match_at` (`onig_sys` `regexec.c` `STACK_SAVE`): malloc + ~5 KB memcpy +
+  free per match, ~2.6% of a request's instructions. Needs a patched
+  `onig_sys`.
+* `args.rs kwflat_names` is a SipHash `HashMap` in a thread local, looked up
+  up to three times per keyword call: ~1.0%.
+
+Lane (req/s, `bench/cpx2_ab.sh`, 3 interleaved rounds, binary 213ffac5 =
+6-12): new 63.2 / 61.8 / 62.4, the same binary with the seven switches off
+59.4 / 60.6 / 59.8, YJIT 62.9 / 63.2 / 62.9, CRuby 43.6 / 43.6 / 42.5.
+Binary 966f3079 (6-13): 62.0 / 62.5 / 63.1, with 13 off 62.0 / 62.6 / 61.2,
+YJIT 63.6 / 62.6 / 63.6, CRuby 43.2 / 43.0 / 43.2.
+
+Attribution after (57.7 M user instructions per request, same grouping as
+above, M per request): call path and argument binding 8.7, tier-2 code 8.2,
+other runtime 4.2, Rust-heap allocator 4.1, regexp 3.7, Hash 3.6, other core
+library 3.4, collector 3.4, memmove/memcmp 2.5, class/method lookup 2.3,
+runtime entries 2.2, Rust std 2.1, String 1.6, interpreter 1.5, LLVM 0.9,
+baseline 0.25, rest 1.9.
+
+Still open from the list:
+* 1, the tier-2 call sequence. Measured from the cached JIT object
+  (`objdump` of a one-call loop): the steady state is about 27 caller + 7
+  callee instructions above the empty loop, not 80 (the `cpx_calls` figure
+  includes the warm-up tiers). Left in it: argv in memory, class + serial
+  compare, stack check, `th.kw` store, two line-number stores, UNDEF check.
+  The ahead-of-time path (`--dump-llvm`) inlines a trivial callee but still
+  builds and tears down its `Frame` because of the callee's poll.
+* 6, 7, 9 not started.
+* 11: the fixed-load metric has a low mode (53.3 M instead of 57-58 M), seen
+  3 times in 14 runs with address randomisation and 0 times in the runs
+  with `CPX_NOASLR=1`; which address-dependent structure causes it is not
+  known.

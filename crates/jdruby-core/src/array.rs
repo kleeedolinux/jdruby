@@ -29,11 +29,12 @@ fn modify(th: &mut Thread, a: Value) -> R<()> {
     check_frozen(th, a)
 }
 // reads must not dirty the array (ary() remembers it whole for the GC)
+// (ax1: both read a SPARSE Array without making it dense)
 fn len(a: Value) -> usize {
-    ary_ref(a).len()
+    ary_len(a)
 }
 fn get(a: Value, i: usize) -> Option<Value> {
-    ary_ref(a).get(i).copied()
+    ary_get(a, i)
 }
 fn new_like(_a: Value, v: Vec<Value>) -> Value {
     ary_new(v)
@@ -91,6 +92,10 @@ fn a_init(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         }
     } else {
         let v = arg(a, 1);
+        // ax1: a long all-nil Array is born SPARSE (no storage until used)
+        if v.is_nil() && n as usize >= SPARSE_NEW_MIN && ary_make_sparse(s, n as usize, true) {
+            return Ok(s);
+        }
         ary_replace(s, vec![v; n as usize]);
     }
     jdruby_runtime::obj::ary_pack(s);
@@ -281,8 +286,19 @@ fn a_aset(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if k < 0 {
         return Err(th.index_error(format!("index {} too small for array; minimum: -{}", i, n)));
     }
+    // ax1: SPARSE Arrays store by index; a store far past the end (hole
+    // > 1024 elements and index > 4x the capacity) makes the Array SPARSE
+    if ary_is_sparse(s) && (k as u64) < SPARSE_MAX as u64 {
+        sparse_set(s, k as usize, val);
+        return Ok(val);
+    }
     let v = ary(s);
     if k as usize >= v.len() {
+        let ku = k as usize;
+        if ku - v.len() > 1024 && ku / 4 > v.capacity().max(v.len()) && ary_make_sparse(s, v.len(), false) {
+            sparse_set(s, ku, val);
+            return Ok(val);
+        }
         v.resize(k as usize + 1, Value::NIL);
     }
     v[k as usize] = val;
@@ -325,7 +341,10 @@ fn a_first(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn a_last(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(match take_n(th, a)? {
-        None => ary(s).last().copied().unwrap_or(Value::NIL),
+        None => match len(s) {
+            0 => Value::NIL,
+            n => get(s, n - 1).unwrap_or(Value::NIL),
+        },
         Some(n) => {
             let v = ary(s);
             let k = v.len().saturating_sub(n);
@@ -414,10 +433,21 @@ fn a_plus(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     v.extend_from_slice(ary(o));
     Ok(ary_new(v))
 }
+/// al3: element sets of uniq / - / | / & are internal tables: String elements
+/// are stored as is (CRuby ary_add_hash), not copied+frozen per element.
+/// JDRUBY_ARY_HASH_NODUP=0: hash_set (old).
+fn ary_hash_add(th: &mut Thread, h: Value, x: Value) -> R<()> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("JDRUBY_ARY_HASH_NODUP").as_deref() != Ok("0")) {
+        jdruby_runtime::hash::hash_set_nodup(th, h, x, Value::TRUE)
+    } else {
+        hash_set(th, h, x, Value::TRUE)
+    }
+}
 fn hash_set_of(th: &mut Thread, v: &[Value]) -> R<Value> {
     let h = hash_new();
     for &x in v {
-        hash_set(th, h, x, Value::TRUE)?;
+        ary_hash_add(th, h, x)?;
     }
     Ok(h)
 }
@@ -463,7 +493,7 @@ fn uniq_vec(th: &mut Thread, v: &[Value], b: Value) -> R<Vec<Value>> {
     for &x in v {
         let k = if b.truthy() { yield1(th, b, x)? } else { x };
         if hash_get(th, h, k)?.is_none() {
-            hash_set(th, h, k, Value::TRUE)?;
+            ary_hash_add(th, h, k)?;
             out.push(x);
         }
     }
@@ -962,6 +992,9 @@ fn a_sort_by_bang(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     Ok(s)
 }
 fn a_compact(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    if ary_is_sparse(s) {
+        return Ok(ary_new(sparse_entries(s).into_iter().map(|e| e.1).filter(|x| !x.is_nil()).collect()));
+    }
     Ok(ary_new(ary(s).iter().copied().filter(|x| !x.is_nil()).collect()))
 }
 fn a_compact_bang(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
@@ -1682,6 +1715,21 @@ fn a_minmax_simple(th: &mut Thread, s: Value, a: &[Value], b: Value, want_max: b
         let m = find_method(vm().c.enumerable, intern(name)).unwrap();
         return invoke(th, s, m, a, b, false);
     }
+    // yj12: packed fixnum Array: same result as the compare() loop below
+    // (which orders two fixnums numerically without dispatch), one pass
+    {
+        let v = ary_ref(s);
+        if !v.is_empty() && v.packed() & jdruby_runtime::buf::ARY_PACK_FIX != 0 {
+            let mut best = v[0];
+            for &x in v.iter() {
+                let (xi, bi) = (x.as_fixnum(), best.as_fixnum());
+                if want_max && xi > bi || !want_max && xi < bi {
+                    best = x;
+                }
+            }
+            return Ok(best);
+        }
+    }
     let mut best = Value::UNDEF;
     let mut i = 0;
     while let Some(v) = get(s, i) {
@@ -1706,6 +1754,21 @@ fn a_count(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     }
     let mut n = 0;
     let mut i = 0;
+    if !a.is_empty() && a[0].is_nil() && ary_is_sparse(s) {
+        // ax1 `count(nil)`: the unset elements are nil; the set ones compare
+        let es = sparse_entries(s);
+        let total = len(s);
+        let mut set = 0;
+        for (_, v) in es {
+            if !v.is_nil() {
+                set += 1;
+                if rb_eq(th, v, Value::NIL)? {
+                    n += 1;
+                }
+            }
+        }
+        return Ok(usz(total - set + n));
+    }
     while let Some(v) = get(s, i) {
         let hit = if a.is_empty() { yield1(th, b, v)?.truthy() } else { rb_eq(th, v, a[0])? };
         if hit {

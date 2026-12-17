@@ -153,6 +153,14 @@ fn fd_of(th: &mut Thread, v: Value) -> R<Option<i32>> {
     }
     Ok(None)
 }
+/// boolean exec option (nil = false); anything else: CRuby's ArgumentError
+fn bool_opt(th: &mut Thread, v: Value, name: &str) -> R<bool> {
+    if v.is_nil() || v == Value::FALSE || v == Value::TRUE {
+        return Ok(v == Value::TRUE);
+    }
+    let i = inspect_str(th, v)?;
+    Err(th.arg_error(format!("expected true or false as {}: {}", name, i)))
+}
 fn parse_opts(th: &mut Thread, sp: &mut Spec, h: Value) -> R<()> {
     for (k, v) in hash_pairs(h) {
         let targets: Vec<i32> = if is_array(k) {
@@ -232,13 +240,23 @@ fn parse_opts(th: &mut Thread, sp: &mut Spec, h: Value) -> R<()> {
                 let p = crate::io::path_arg(th, v)?;
                 sp.chdir = Some(sys::cstr(&p));
             }
-            "unsetenv_others" => sp.unsetenv_others = v.truthy(),
+            "unsetenv_others" => sp.unsetenv_others = bool_opt(th, v, "unsetenv_others")?,
             "pgroup" => {
-                sp.pgroup = if v.is_nil() || v == Value::FALSE { None } else if v == Value::TRUE { Some(0) } else { Some(expect_int(th, v)? as i32) };
+                sp.pgroup = if v.is_nil() || v == Value::FALSE {
+                    None
+                } else if v == Value::TRUE {
+                    Some(0)
+                } else {
+                    let g = expect_int(th, v)?;
+                    if g < 0 {
+                        return Err(th.arg_error(format!("negative process group ID : {}", g)));
+                    }
+                    Some(g as i32)
+                };
             }
             "new_pgroup" => {}
             "umask" => sp.umask = Some(expect_int(th, v)? as u32),
-            "close_others" => sp.close_others = v.truthy(),
+            "close_others" => sp.close_others = bool_opt(th, v, "close_others")?,
             "exception" => sp.exception = v.truthy(),
             "rlimit_core" | "rlimit_cpu" | "rlimit_nofile" | "rlimit_data" | "rlimit_as" | "rlimit_stack" => {}
             o => return Err(th.arg_error(format!("wrong exec option symbol: {}", o))),
@@ -265,7 +283,13 @@ pub fn parse_spawn(th: &mut Thread, a: &[Value]) -> R<Spec> {
                 if k.contains('=') {
                     return Err(th.arg_error(format!("environment name contains a equal : {}", k)));
                 }
+                if k.contains('\0') {
+                    return Err(th.arg_error("string contains null byte"));
+                }
                 let v = if v.is_nil() { None } else { Some(expect_string(th, v)?) };
+                if v.as_deref().is_some_and(|v| v.contains('\0')) {
+                    return Err(th.arg_error("string contains null byte"));
+                }
                 sp.env.push((k, v));
             }
         }
@@ -273,12 +297,20 @@ pub fn parse_spawn(th: &mut Thread, a: &[Value]) -> R<Spec> {
     if a.is_empty() {
         return Err(raise_argc(th, 0, 1, -1));
     }
+    // [cmd, argv0]: an Array or anything with #to_ary
+    if !is_array(a[0]) && !is_string(a[0]) && a[0].is_heap() && respond_to(a[0], intern("to_ary"), true) {
+        a[0] = call(th, a[0], intern("to_ary"), &[])?;
+    }
     let (prog, argv0) = if is_array(a[0]) {
         let pair = ary(a[0]).to_vec();
         if pair.len() != 2 {
             return Err(th.arg_error("wrong first argument"));
         }
-        (expect_string(th, pair[0])?, Some(expect_string(th, pair[1])?))
+        let (p, z) = (expect_string(th, pair[0])?, expect_string(th, pair[1])?);
+        if p.contains('\0') || z.contains('\0') {
+            return Err(th.arg_error("string contains null byte"));
+        }
+        (p, Some(z))
     } else {
         let s = expect_str(th, a[0])?;
         if str_bytes(s).contains(&0) {
@@ -717,7 +749,7 @@ pub fn popen_str(th: &mut Thread, cmd: &str, mode: &str) -> R {
     let sp = parse_spawn(th, &[str_from(cmd)])?;
     popen_spec(th, sp, mode)
 }
-pub fn popen(th: &mut Thread, _c: Value, a: &[Value], b: Value) -> R {
+pub fn popen(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     check_args(th, &a, 1, 3)?;
     let mut a = a;
@@ -787,7 +819,36 @@ pub fn popen(th: &mut Thread, _c: Value, a: &[Value], b: Value) -> R {
         }
     }
     let sp = parse_spawn(th, &args)?;
-    let v = popen_spec(th, sp, &mode)?;
+    let v = popen_spec(th, sp, mode.split(':').next().unwrap_or("r"))?;
+    let _g = root_scope();
+    root(v);
+    // IO subclass receiver: an instance of it (SubIO.popen)
+    if c != vm().c.io && is_a(c, vm().c.class) && hdr(v).class != c {
+        hdr(v).class = c;
+    }
+    // encodings from the mode ("r:EUC-JP:UTF-8") or the IO options, as File.open
+    let mut ext = mode.split_once(':').map(|(_, e)| str_from(e));
+    let mut int = None;
+    if let Some(k) = kw {
+        if let Some(e) = kw_get(th, Some(k), "encoding")?.filter(|e| !e.is_nil()) {
+            ext = Some(e);
+        }
+        if let Some(e) = kw_get(th, Some(k), "external_encoding")?.filter(|e| !e.is_nil()) {
+            ext = Some(e);
+        }
+        if let Some(e) = kw_get(th, Some(k), "internal_encoding")?.filter(|e| !e.is_nil()) {
+            int = Some(e);
+        }
+    }
+    if ext.is_some() || int.is_some() {
+        let e = match ext {
+            Some(e) => e,
+            None => call(th, vm().c.encoding, intern("default_external"), &[])?,
+        };
+        let mut sa = vec![e];
+        sa.extend(int);
+        call(th, v, intern("set_encoding"), &sa)?;
+    }
     if b.is_nil() {
         return Ok(v);
     }

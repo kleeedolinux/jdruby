@@ -152,6 +152,15 @@ impl<T: Ser> Ser for Vec<T> {
         Some(v)
     }
 }
+// cg32: same bytes as T
+impl<T: Ser> Ser for Box<T> {
+    fn enc(&self, w: &mut W) {
+        (**self).enc(w)
+    }
+    fn dec(r: &mut Rd) -> Option<Self> {
+        T::dec(r).map(Box::new)
+    }
+}
 impl<T: Ser> Ser for Option<T> {
     fn enc(&self, w: &mut W) {
         match self {
@@ -312,12 +321,17 @@ ser_enum!(Inst {
 
 impl Ser for CallFlags {
     fn enc(&self, w: &mut W) {
-        let b = self.fcall as u8 | (self.vcall as u8) << 1 | (self.splat as u8) << 2 | (self.kwargs as u8) << 3 | (self.assign as u8) << 4;
-        w.0.push(b)
+        let b = self.fcall as u8 | (self.vcall as u8) << 1 | (self.splat as u8) << 2 | (self.kwargs as u8) << 3 | (self.assign as u8) << 4 | ((self.lead != 0) as u8) << 5;
+        w.0.push(b);
+        // al3: the lead count follows only when bit 5 is set
+        if self.lead != 0 {
+            w.0.push(self.lead);
+        }
     }
     fn dec(r: &mut Rd) -> Option<Self> {
         let b = u8::dec(r)?;
-        Some(CallFlags { fcall: b & 1 != 0, vcall: b & 2 != 0, splat: b & 4 != 0, kwargs: b & 8 != 0, assign: b & 16 != 0 })
+        let lead = if b & 32 != 0 { u8::dec(r)? } else { 0 };
+        Some(CallFlags { fcall: b & 1 != 0, vcall: b & 2 != 0, splat: b & 4 != 0, kwargs: b & 8 != 0, assign: b & 16 != 0, lead })
     }
 }
 
@@ -382,7 +396,7 @@ impl Ser for Function {
             kind: Ser::dec(r)?,
             line: Ser::dec(r)?,
             parent: Ser::dec(r)?,
-            params: Ser::dec(r)?,
+            params: std::sync::Arc::new(Ser::dec(r)?),
             nregs: Ser::dec(r)?,
             env_slots: Ser::dec(r)?,
             full_env: Ser::dec(r)?,
@@ -529,7 +543,7 @@ mod tests {
             kind: FuncKind::Method,
             line: 3,
             parent: None,
-            params: Params { req: 1, kw: vec![(SymId(0), true)], names: vec!["a".into(), "k".into()], ..Default::default() },
+            params: Params { req: 1, kw: vec![(SymId(0), true)], names: vec!["a".into(), "k".into()], ..Default::default() }.into(),
             nregs: 4,
             env_slots: vec!["x".into()],
             full_env: false,
@@ -553,7 +567,7 @@ mod tests {
             entry: Some(FuncId(0)),
             symbols: vec!["k".into()],
             strings: vec![b"xy".to_vec()],
-            lazy: vec![LazyDef { func: FuncId(0), start: 1, end: 9, line: 2, col: 0, hints: 4, sig: Some("(Integer) -> Integer".into()) }],
+            lazy: vec![LazyDef { func: FuncId(0), start: 1, end: 9, line: 2, col: 0, hints: 4, sig: Some(Box::new("(Integer) -> Integer".into())) }],
             ..Default::default()
         };
         let b = encode(&p);

@@ -40,6 +40,15 @@ use crate::obj::{remember_obj, wb, INT_ABUF, INT_SBUF};
 pub const ARY_PACK_FIX: u64 = 1 << 26;
 pub const ARY_PACK_FLO: u64 = 1 << 27;
 pub const ARY_PACKED: u64 = ARY_PACK_FIX | ARY_PACK_FLO;
+/// ax1 SPARSE Array (header bit 28): the Array has a logical length and few
+/// set elements, kept in a hidden table Array (obj.rs `sparse_*`). Its GcVec
+/// is empty inline storage with `cap == 0` (`n == 0`, `ptr` = inline), and
+/// the first inline word holds the table. Every inline JIT path therefore
+/// misses (reads are out of range, pushes have no room) and asks the runtime;
+/// every Rust access through `rary()` / `ary()` / `ary_ref()` makes the
+/// Array dense first (obj.rs `ary_densify`). Never set together with the
+/// packed bits. Kill switch `JDRUBY_ARRAY_SPARSE=0`.
+pub const ARY_SPARSE: u64 = 1 << 28;
 use jdruby_abi::{Header, Kind, Value};
 use std::ops::{Bound, Deref, DerefMut, RangeBounds};
 
@@ -332,6 +341,10 @@ impl<T: Elem> GcVec<T> {
         if T::IS_VALUE && self.packed() == 0 {
             v.visit_slice(self.ptr as *mut Value, self.n as usize);
         }
+        // ax1: a SPARSE Array references its table from the first inline word
+        if T::IS_VALUE && (*self.owner_ptr()).flags & ARY_SPARSE != 0 {
+            v.visit_slice(self.inline_ptr() as *mut Value, 1);
+        }
     }
     /// The owner was copied from `old` (evacuation): rebase inline storage.
     pub(crate) unsafe fn moved_from(&mut self, old: *mut Header) {
@@ -339,6 +352,26 @@ impl<T: Elem> GcVec<T> {
         if self.ptr == old_inline {
             self.ptr = self.inline_ptr();
         }
+    }
+    /// ax1: the hidden table of a SPARSE Array.
+    #[inline(always)]
+    pub fn sparse_table(&self) -> Value {
+        unsafe { *(self.inline_ptr() as *const Value) }
+    }
+    /// ax1: installs table `t` (the owner is small: plain barrier).
+    pub fn sparse_set_table(&mut self, t: Value) {
+        unsafe { *(self.inline_ptr() as *mut Value) = t };
+        wb(self.owner(), t);
+    }
+    /// ax1: drops the storage (the elements were copied to the table):
+    /// empty inline, `cap == 0`. Returns the inline capacity to restore
+    /// (`init`) when the Array becomes dense again (>= 1: obj.rs ary_icap).
+    pub fn sparse_enter(&mut self) -> usize {
+        let icap = if self.is_inline() { (self.cap as usize).max(1) } else { 1 };
+        self.ptr = self.inline_ptr();
+        self.n = 0;
+        self.cap = 0;
+        icap
     }
     /// Initialise freshly allocated (zeroed) storage with `icap` inline slots.
     #[inline(always)]
@@ -575,6 +608,9 @@ impl<T: Elem> GcVec<T> {
             let min = if T::IS_VALUE { 4 } else { 24 };
             // (1.5x from 1 MiB on was tried by rt16: array_ops peak RSS
             // +10 MB and more sys time, hash_ops unchanged; not used)
+            // (al3 tried 4x growth from 64 B below 1 KiB for Strings: Rails
+            // -73 INT_SBUF objects but +49 KB allocated per request, and big
+            // append loops grew in place less often; not used)
             self.grow_exact(need.max(self.cap as usize * 2).max(min));
         }
     }

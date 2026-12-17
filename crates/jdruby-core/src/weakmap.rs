@@ -26,7 +26,16 @@ static MAPS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 fn lock_maps() -> std::sync::MutexGuard<'static, Vec<usize>> {
     MAPS.lock().unwrap_or_else(|e| e.into_inner())
 }
+/// gcx5: young-entry state of all WeakMaps together.
+static WMAP_WT: jdruby_gc::WeakTable = jdruby_gc::WeakTable::new();
 unsafe fn wmap_weak(cx: &jdruby_gc::WeakCtx) {
+    if cx.skip(&WMAP_WT) {
+        return;
+    }
+    wmap_walk(cx);
+    cx.done(&WMAP_WT);
+}
+unsafe fn wmap_walk(cx: &jdruby_gc::WeakCtx) {
     let maps: Vec<usize> = lock_maps().clone();
     for p in maps {
         let w = &mut *(p as *mut WMap);
@@ -81,6 +90,7 @@ pub fn init() {
     });
     def(c, "[]=", 2, |th, s, a, _| {
         let w = wm(th, s)?;
+        WMAP_WT.touch();
         if w.m.insert(a[0].0, (a[0], a[1])).is_none() {
             w.order.push(a[0].0);
         }

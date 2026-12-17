@@ -97,6 +97,13 @@ const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456
 fn too_few(th: &mut Thread) -> Exc {
     th.arg_error("too few arguments")
 }
+/// compat9: pack's integer directives word a nil item as CRuby rb_to_int does.
+fn pk_nil(th: &mut Thread, v: Value) -> R<()> {
+    if v.is_nil() {
+        return Err(th.type_error("no implicit conversion of nil into Integer"));
+    }
+    Ok(())
+}
 pub fn pack(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     check_args(th, &a, 1, 1)?;
@@ -141,6 +148,7 @@ pub fn pack(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
             for _ in 0..n {
                 let v = next(th)?;
                 let v = if is_float(v) { crate::util::fix(float_val(v) as i64) } else { v };
+                pk_nil(th, v)?;
                 let x = big_of(expect_integer(th, v)?);
                 let (_, mut bytes) = x.to_bytes_le();
                 // two's complement truncation
@@ -234,6 +242,7 @@ pub fn pack(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
                 let n = if d.star { items.len().saturating_sub(idx.get()) } else { count };
                 for _ in 0..n {
                     let v = next(th)?;
+                    pk_nil(th, v)?;
                     let x = expect_int(th, v)?;
                     if x < 0 {
                         return Err(th.range_error("pack(U): value out of range"));
@@ -256,6 +265,7 @@ pub fn pack(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
                 let n = if d.star { items.len().saturating_sub(idx.get()) } else { count };
                 for _ in 0..n {
                     let v = next(th)?;
+                    pk_nil(th, v)?;
                     let x = big_of(expect_integer(th, v)?);
                     if x.sign() == num_bigint::Sign::Minus {
                         return Err(th.arg_error("can't compress negative numbers"));
@@ -532,7 +542,7 @@ pub fn unpack(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
                     st.push(b'0' + bit);
                 }
                 pos += n.div_ceil(8);
-                emit(th, str_from_vec(st, ENC_UTF8))?;
+                emit(th, str_from_vec(st, ENC_ASCII))?;
             }
             b'h' | b'H' => {
                 let n = if d.star { rest * 2 } else { d.count.unwrap_or(1).min(rest * 2) };
@@ -543,7 +553,7 @@ pub fn unpack(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
                     st.push(char::from_digit(nib as u32, 16).unwrap());
                 }
                 pos += n.div_ceil(2);
-                emit(th, str_from(st))?;
+                emit(th, str_from_vec(st.into_bytes(), ENC_ASCII))?;
             }
             b'U' => {
                 let n = if d.star { usize::MAX } else { d.count.unwrap_or(1) };
@@ -683,14 +693,16 @@ pub fn unpack(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
                 pos += n;
             }
             b'X' => {
-                let n = if d.star { 0 } else { d.count.unwrap_or(1) };
+                // X*: back by the bytes still unread (CRuby pack.c unpack 'X')
+                let n = if d.star { src.len() - pos } else { d.count.unwrap_or(1) };
                 if n > pos {
                     return Err(th.arg_error("X outside of string"));
                 }
                 pos -= n;
             }
             b'@' => {
-                let n = if d.star { 0 } else { d.count.unwrap_or(1) };
+                // @ without a count is @0; @* is the offset "bytes still unread" (CRuby pack.c)
+                let n = if d.star { src.len() - pos } else { d.count.unwrap_or(0) };
                 if n > src.len() {
                     return Err(th.arg_error("@ outside of string"));
                 }

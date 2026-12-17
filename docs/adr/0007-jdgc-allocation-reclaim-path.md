@@ -119,7 +119,33 @@ soak of every raw-pointer holder. Not started; see "Next".
    `regrow` and index growth) belong to the layout owner (yj8); patch
    posted in chat 25493.
 
+7. **A collection chased by large buffers gets marking time in proportion
+   (gcx4, 2026-12-16).** A slice runs only on an allocation slow path. A
+   program that allocates multi-MB pointer buffers enters it once per
+   buffer, and each ~300 us slice marked less than the next buffer added,
+   so the collection never ended (`array_sparse`: 229 MB allocated, zero
+   collections completed, peak 250 MB). Young slices and full-cycle slices
+   that follow >= 2 MB of large buffers allocated during the running
+   collection now get 1 ms per MB, capped at 8 ms (`JDRUBY_GC_YASSIST=0`
+   off; `JDRUBY_GC_YASSIST_US_PER_MB`, `_CAP_US`, `_MIN_KB`). The count
+   starts when the collection starts: counting from the previous
+   collection gave every Rails collection a long second slice (GC time
+   -35%, pause p99 x2) and was rejected. `Visitor::scan_range` skips
+   1024-word chunks without heap words (`JDRUBY_GC_RANGE_FAST=0` off).
+   Numbers: bench/gc/README.md round 14.
+
 ## Next (not done; in order of expected gain)
+
+* **Stack scan once per collection** (gcx4 data): each failed termination
+   attempt rescans the whole stack (26k words on Rails). Fewer, longer
+   slices cut GC time per window from 541 to 322-363 ms, which bounds what
+   a stack watermark or return barrier can win. It needs precise frame
+   maps, or a barrier on writes through env pointers into frames below
+   the watermark.
+* **NOREF Array strategy** (asked of yj11, chat 25978): an Array of
+   immediates only (nil, true, false, fixnum, flonum, static symbols)
+   needs no marking at all; today a nil-padded sparse array is scanned
+   word by word.
 
 * **Typed payloads inline, no finalizer** (runtime obj.rs `RTyped`, owner:
    object-layout lane): removes about 1450 mallocs, frees and finalizer
@@ -150,3 +176,24 @@ soak of every raw-pointer holder. Not started; see "Next".
 * `Heap::aged_pending` must be empty before a collection starts; every path
   that starts one goes through `finish_sweep`, which calls `unage_pending`.
   `JDRUBY_GC_VERIFY` and `JDRUBY_GC_YSWEEP=2` cover the new invariants.
+* gcx5 (`JDRUBY_GC_UNAGE_LAZY`, default on): the terminating pause of a young
+  collection no longer writes the survivors' headers. `aged_pending` now has
+  two passes: headers (`unage_headers`, 1024 per allocation slow path from
+  `Heap::aged_hdr` on; forced by `pause_begin` and by the bitmap pass) and
+  then the mark bitmap (`unage_pending`, after the sweep, as before). Until
+  its header pass a survivor carries `GC_MARK | GC_AGING` with no collection
+  running, the state aging objects already have between two pauses of an
+  incremental young collection. Two rules follow, both found the hard way:
+  a survivor remembered in that window (a store of a young value into it)
+  must not be promoted (premature promotion of request-scoped holders: 359k
+  vs 36k promoted objects per Rails run) and must not stay a root either
+  (mark phase 417-437 vs 245-250 ms per run): it loses `GC_REM` with its marks,
+  and the young collector drops a remembered-set entry that names a white
+  young object (`rescan_entry_inner`). The estimate `finish_cost_ns` still
+  comes off every slice's budget: it paces marking.
+* gcx5: weak tables. The runtime's weak callbacks ran over whole tables in
+  every terminating young pause. `jdruby_gc::WeakTable` (skip a table with
+  no young entry) and `WeakCtx::young_gc` / `stays_young` (tables that list
+  their young entries: the global method cache, the exivar table) make that
+  work proportional to young entries. A new weak table should use one of
+  the two; `JDRUBY_GC_WEAK_YOUNG=0` restores full walks.

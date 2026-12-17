@@ -29,6 +29,8 @@ Dir.mktmpdir do |d|
   p File.binread(fn)
   File.open(fn, "w", newline: :crlf) { |f| f.write("a\nb\n") }
   p File.binread(fn)
+  File.open(fn, "w", newline: :cr) { |f| f.puts("a"); f.write("b\nc") }
+  p File.binread(fn)
   File.write(fn, "")
   File.open(fn, "r") do |f|
     p f.write("")

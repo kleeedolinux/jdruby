@@ -599,7 +599,18 @@ fn enc_match_check(th: &mut Thread, rr: &Re, s: Value) -> R<()> {
 /// malloc/free on every search).
 fn re_fast() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| std::env::var("JDRUBY_RE_FAST").as_deref() != Ok("0"))
+    *F.get_or_init(|| {
+        // cpx3: vendor/onig_sys regexec.c STACK_SAVE keeps the alloca'd match stack
+        // off the heap; JDRUBY_ONIG_STACK_SAVE=1 restores upstream (malloc + copy +
+        // free per search). Set here, before this process' first search.
+        if std::env::var("JDRUBY_ONIG_STACK_SAVE").as_deref() == Ok("1") {
+            unsafe { JdOnigStackSave = 1 };
+        }
+        std::env::var("JDRUBY_RE_FAST").as_deref() != Ok("0")
+    })
+}
+extern "C" {
+    static mut JdOnigStackSave: std::ffi::c_int;
 }
 const _: () = assert!(std::mem::size_of::<Regex>() == std::mem::size_of::<onig_sys::OnigRegex>());
 thread_local! {
@@ -691,6 +702,13 @@ pub fn re_match_at(th: &mut Thread, r: Value, s: Value, pos: usize) -> R<Option<
 /// (String#sub/gsub with a String pattern): no Regexp is compiled; MatchData#regexp
 /// builds the escaped Regexp on first use (CRuby match_regexp does the same).
 pub fn md_for_str(s: Value, at: usize, pat: &[u8]) -> Value {
+    // al3: the pattern is the matched text itself (s[at, len] == pat): `re`
+    // = true marks it, MatchData#regexp reads it from the subject (no String
+    // per sub/gsub call). JDRUBY_MD_STR_SPAN=0: a frozen copy of the pattern.
+    static SPAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SPAN.get_or_init(|| std::env::var("JDRUBY_MD_STR_SPAN").as_deref() != Ok("0")) {
+        return inline_new(vm().c.match_data, Kind::MatchData, Md::new(s, Value::TRUE, &[Some((at, at + pat.len()))]));
+    }
     let p = freeze(str_new_class(pat, str_enc(s), vm().c.string));
     inline_new(vm().c.match_data, Kind::MatchData, Md::new(s, p, &[Some((at, at + pat.len()))]))
 }
@@ -1472,7 +1490,15 @@ pub fn init() {
     def(m, "regexp", 0, |th, s, _, _| {
         // md_for_str keeps the String pattern: its escaped Regexp is built on first use
         let d = md(s);
-        if is_string(d.re) {
+        if d.re == Value::TRUE {
+            // al3 md_for_str: the pattern is the text of group 0
+            let (a, b) = d.regs()[0].unwrap_or((0, 0));
+            let src = rstr(d.str).s[a..b].to_vec();
+            let r = regexp_new(th, &escape(&src), 0)?;
+            let d = md(s);
+            d.re = r;
+            wb(s, r);
+        } else if is_string(d.re) {
             let r = regexp_new(th, &escape(&rstr(d.re).s), 0)?;
             let d = md(s);
             d.re = r;
@@ -1480,5 +1506,22 @@ pub fn init() {
         }
         Ok(md(s).re)
     });
+    // compat9: CRuby match_equal: same string (String#==), same regexp (Regexp#==), same spans
+    for n in ["==", "eql?"] {
+        def(m, n, 1, |th, s, a, _| {
+            let o = a[0];
+            if o == s {
+                return Ok(Value::TRUE);
+            }
+            if typed::<Md>(o).is_none() || typed::<Md>(s).is_none() {
+                return Ok(Value::FALSE);
+            }
+            if !call_str(th, md(s).str, "==", &[md(o).str])?.truthy() {
+                return Ok(Value::FALSE);
+            }
+            let (x, y) = (call_str(th, s, "regexp", &[])?, call_str(th, o, "regexp", &[])?);
+            Ok(bool_v(re_equal(x, y) && md(s).regs() == md(o).regs()))
+        });
+    }
     def(m, "values_at", -1, m_values_at);
 }

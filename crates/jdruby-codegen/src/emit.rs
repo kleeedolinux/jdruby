@@ -254,9 +254,11 @@ pub fn emit_module(p: &Program, opts: &EmitOpts) -> String {
     let _ = writeln!(head, "%ParamSpec = type {{ i32, i32, i32, i32, ptr, i32, i32, i32, i32, i32 }}");
     let _ = writeln!(
         head,
-        "%FuncMeta = type {{ %StrRef, %StrRef, i32, i8, %ParamSpec, i32, ptr, i32, ptr, ptr }}"
+        "%FuncMeta = type {{ %StrRef, ptr, i32, i8, %ParamSpec, i32, i32, ptr, ptr, ptr }}"
     );
     let _ = writeln!(head, "@{pre}file = private unnamed_addr constant [{} x i8] {}", file.len(), bytes_lit(file));
+    // cg31: FuncMeta.file points at one StrRef per module
+    let _ = writeln!(head, "@{pre}fileref = internal constant %StrRef {{ ptr @{pre}file, i64 {} }}", file.len());
     if opts.only.is_none() {
         for (i, s) in p.strings.iter().enumerate() {
             let _ = writeln!(head, "@{pre}str{i} = private unnamed_addr constant [{} x i8] {}", s.len(), bytes_lit(s));
@@ -387,9 +389,8 @@ pub fn emit_module(p: &Program, opts: &EmitOpts) -> String {
         let kw_req = pr.kw.iter().filter(|k| k.1).count();
         let _ = writeln!(
             head,
-            "@{pre}meta{fi} = internal global %FuncMeta {{ %StrRef {{ ptr @{pre}fname{fi}, i64 {} }}, %StrRef {{ ptr @{pre}file, i64 {} }}, i32 {}, i8 {kind}, %ParamSpec {{ i32 {}, i32 {}, i32 {}, i32 {rest_slot}, ptr {kw_names}, i32 {}, i32 {kw_req}, i32 {kwrest_slot}, i32 {block_slot}, i32 {pflags} }}, i32 {}, ptr {env_names}, i32 {}, ptr {param_names}, ptr {parent_meta} }}",
+            "@{pre}meta{fi} = internal global %FuncMeta {{ %StrRef {{ ptr @{pre}fname{fi}, i64 {} }}, ptr @{pre}fileref, i32 {}, i8 {kind}, %ParamSpec {{ i32 {}, i32 {}, i32 {}, i32 {rest_slot}, ptr {kw_names}, i32 {}, i32 {kw_req}, i32 {kwrest_slot}, i32 {block_slot}, i32 {pflags} }}, i32 {}, i32 {}, ptr {env_names}, ptr {param_names}, ptr {parent_meta} }}",
             nm.len(),
-            file.len(),
             f.line,
             pr.req,
             pr.opt,
@@ -1062,6 +1063,14 @@ fn blockpass_direct_emit() -> bool {
     *V.get_or_init(|| std::env::var("JDRUBY_BLOCKPASS_DIRECT").map_or(true, |v| v != "0") && stack_proc_emit().0 && !stack_proc_emit().1)
 }
 
+/// cpx2 `JDRUBY_BIND_INLINE=0` (read at emit time): functions with optional
+/// or `&blk` parameters always call `jd_rt_bind_args`.
+fn bind_inline_emit() -> bool {
+    use std::sync::OnceLock;
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_BIND_INLINE").map_or(true, |v| v != "0"))
+}
+
 /// Register states inside a specialised version.
 const ST_UNK: u8 = 0;
 /// Tagged fixnum in `%r`.
@@ -1650,6 +1659,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
         }
         if fl.splat {
             x |= abi::CALL_SPLAT;
+            if fl.lead != 0 {
+                x |= abi::CALL_SPLAT_LEAD | (fl.lead as u64) << abi::CALL_LEAD_SHIFT;
+            }
         }
         if fl.kwargs {
             x |= abi::CALL_KWARGS;
@@ -2396,9 +2408,19 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 self.line(&format!("{e} = load i64, ptr {ep}"));
                 self.line(&format!("br label %{lj}"));
                 self.start(&lout);
+                // ax1: a SPARSE Array (runtime buf.rs ARY_SPARSE = 1 << 28)
+                // has no inline elements: its reads ask the runtime
+                let sfl = self.load_field(a, 0);
+                let sb = self.tmp();
+                self.line(&format!("{sb} = and i64 {sfl}, {}", 1u64 << 28));
+                let sc = self.tmp();
+                self.line(&format!("{sc} = icmp eq i64 {sb}, 0"));
+                let lnil = self.label();
+                self.line(&format!("br i1 {sc}, label %{lnil}, label %{lslow}, !prof !2"));
+                self.start(&lnil);
                 self.line(&format!("br label %{lj}"));
                 fast.push((e, lin));
-                fast.push((NIL.to_string(), lout));
+                fast.push((NIL.to_string(), lnil));
             }
             Some(val) => {
                 self.line(&format!("br i1 {inr}, label %{lin}, label %{lslow}, !prof !2"));
@@ -2448,7 +2470,8 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let (p, len) = self.array_guard(a, &lslow);
         let fl = self.load_field(a, 0);
         let fz = self.tmp();
-        self.line(&format!("{fz} = and i64 {fl}, {}", abi::FL_FROZEN));
+        // (ax1: or SPARSE, 1 << 28: its pushes go through the runtime)
+        self.line(&format!("{fz} = and i64 {fl}, {}", abi::FL_FROZEN | 1u64 << 28));
         let nf = self.tmp();
         self.line(&format!("{nf} = icmp eq i64 {fz}, 0"));
         self.packed_adjust(a, &fl, v);
@@ -2533,7 +2556,13 @@ impl<'m, 'a> FnCx<'m, 'a> {
         let sy = self.sym(name);
         let cn = self.tmp();
         self.line(&format!("{cn} = icmp eq i64 {orig}, {sy}"));
-        let ok = self.and_all(&[ck, co, cn]);
+        // ax1: not SPARSE (1 << 28: its length lives in the runtime table)
+        let sfl = self.load_field(r, 0);
+        let sb = self.tmp();
+        self.line(&format!("{sb} = and i64 {sfl}, {}", 1u64 << 28));
+        let ns = self.tmp();
+        self.line(&format!("{ns} = icmp eq i64 {sb}, 0"));
+        let ok = self.and_all(&[ck, co, cn, ns]);
         let lf = self.label();
         self.line(&format!("br i1 {ok}, label %{lf}, label %{lslow}, !prof !2"));
         self.start(&lf);
@@ -4887,6 +4916,40 @@ impl<'m, 'a> FnCx<'m, 'a> {
         } else {
             let n = pr.slot_count().max(1);
             let _ = writeln!(o, "  %locals = alloca [{n} x i64]");
+            // cpx2: only required/optional positionals (and `&blk`), called
+            // without keywords and with an argument count in range: the fast
+            // path of args.rs bind_args, inline (no call, the frame stays
+            // unlinked): ~10k of the ~11k binder calls of a Rails request.
+            // A lenient block that may auto-splat its one argument, any
+            // keyword flag and any other count take the call.
+            if !pr.rest && pr.post == 0 && pr.kw.is_empty() && !pr.kwrest && !pr.no_kwargs && !pr.forward_all && bind_inline_emit() {
+                let (req, opt) = (pr.req, pr.opt);
+                let _ = writeln!(pc, "  %bkw = getelementptr inbounds i8, ptr %th, i64 {THREAD_KW_OFFSET}");
+                pc.push_str("  %bkv = load i8, ptr %bkw\n  %bk0 = icmp eq i8 %bkv, 0\n");
+                let _ = writeln!(pc, "  %bge = icmp uge i64 %argc, {req}\n  %ble = icmp ule i64 %argc, {}", req + opt);
+                pc.push_str("  %bc1 = and i1 %bk0, %bge\n  %bc2 = and i1 %bc1, %ble\n");
+                let strict = matches!(f.kind, FuncKind::Method | FuncKind::Lambda);
+                if !strict && (pr.autosplat || req + opt > 1) {
+                    pc.push_str("  %bn1 = icmp ne i64 %argc, 1\n  %bc3 = and i1 %bc2, %bn1\n");
+                } else {
+                    pc.push_str("  %bc3 = and i1 %bc2, true\n");
+                }
+                pc.push_str("  br i1 %bc3, label %bfast, label %bslow, !prof !2\nbfast:\n");
+                for i in 0..req + opt {
+                    let _ = writeln!(pc, "  %bp{i} = getelementptr inbounds i64, ptr %argv, i64 {i}\n  %bl{i} = getelementptr inbounds i64, ptr %locals, i64 {i}");
+                    if i < req {
+                        let _ = writeln!(pc, "  %bv{i} = load i64, ptr %bp{i}\n  store i64 %bv{i}, ptr %bl{i}");
+                    } else {
+                        let _ = writeln!(pc, "  %bh{i} = icmp ugt i64 %argc, {i}\n  br i1 %bh{i}, label %bhy{i}, label %bhn{i}");
+                        let _ = writeln!(pc, "bhy{i}:\n  %bv{i} = load i64, ptr %bp{i}\n  br label %bhj{i}\nbhn{i}:\n  br label %bhj{i}");
+                        let _ = writeln!(pc, "bhj{i}:\n  %bo{i} = phi i64 [ %bv{i}, %bhy{i} ], [ {UNDEF}, %bhn{i} ]\n  store i64 %bo{i}, ptr %bl{i}");
+                    }
+                }
+                if pr.block {
+                    let _ = writeln!(pc, "  %blb = getelementptr inbounds i64, ptr %locals, i64 {}\n  store i64 %blk, ptr %blb", req + opt);
+                }
+                pc.push_str("  br label %bound\nbslow:\n");
+            }
             pc.push_str(&lnk);
             let _ = writeln!(
                 pc,

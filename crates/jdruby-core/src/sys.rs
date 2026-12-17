@@ -96,6 +96,9 @@ extern "C" {
     pub fn poll(fds: *mut pollfd, n: u64, timeout: c_int) -> c_int;
     pub fn fsync(fd: c_int) -> c_int;
     pub fn ftruncate(fd: c_int, len: off_t) -> c_int;
+    pub fn pwrite(fd: c_int, buf: *const u8, n: usize, off: off_t) -> ssize_t;
+    pub fn pread(fd: c_int, buf: *mut u8, n: usize, off: off_t) -> ssize_t;
+    pub fn posix_fadvise(fd: c_int, off: off_t, len: off_t, advice: c_int) -> c_int;
     pub fn truncate(path: *const i8, len: off_t) -> c_int;
     pub fn fork() -> pid_t;
     pub fn execvp(file: *const i8, argv: *const *const i8) -> c_int;
@@ -114,6 +117,7 @@ extern "C" {
     pub fn getgid() -> u32;
     pub fn getegid() -> u32;
     pub fn chdir(p: *const i8) -> c_int;
+    pub fn fchdir(fd: c_int) -> c_int;
     pub fn umask(m: mode_t) -> mode_t;
     pub fn chmod(p: *const i8, m: mode_t) -> c_int;
     pub fn fchmod(fd: c_int, m: mode_t) -> c_int;
@@ -288,6 +292,38 @@ pub fn write_all_fd(fd: i32, mut b: &[u8]) -> Result<(), i32> {
             }
             if e == 11 {
                 // nonblocking fd: wait until writable
+                if wait_fd_sched_r(fd, POLLOUT, -1).is_err() {
+                    return Err(E_SCHED);
+                }
+                continue;
+            }
+            return Err(e);
+        }
+        b = &b[n as usize..];
+    }
+    Ok(())
+}
+/// cpx2: is `fd` a regular file or a character device (a write to it never
+/// needs the scheduler: `write_all_fd` would take its plain loop)?
+/// `JDRUBY_WRITE_PLAIN=0`: never.
+pub fn fd_plain(fd: i32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("JDRUBY_WRITE_PLAIN").as_deref() != Ok("0")) {
+        return false;
+    }
+    stat_fd(fd).is_ok_and(|s| matches!(s.mode & 0o170000, 0o100000 | 0o020000))
+}
+/// The plain loop of [`write_all_fd`] (partial writes, EINTR, EAGAIN on a
+/// nonblocking fd) for an fd [`fd_plain`] accepted.
+pub fn write_all_plain(fd: i32, mut b: &[u8]) -> Result<(), i32> {
+    while !b.is_empty() {
+        let n = unsafe { write(fd, b.as_ptr(), b.len()) };
+        if n < 0 {
+            let e = errno();
+            if e == 4 {
+                continue;
+            }
+            if e == 11 {
                 if wait_fd_sched_r(fd, POLLOUT, -1).is_err() {
                     return Err(E_SCHED);
                 }

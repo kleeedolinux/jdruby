@@ -151,6 +151,30 @@ fn e_inject(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         (1, false) => (Value::UNDEF, Some(expect_sym(th, a[0])?)),
         _ => (a[0], Some(expect_sym(th, a[1])?)),
     };
+    // ax1: an Array whose #each is the builtin walks its elements here (no
+    // each dispatch, no native block per element). JDRUBY_ARRAY_INJECT=0: old.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if is_array(s)
+        && *ON.get_or_init(|| !std::env::var("JDRUBY_ARRAY_INJECT").is_ok_and(|v| v == "0"))
+        && find_method(class_of(s), sym::EACH).is_some_and(|m| rme(m).owner == vm().c.array && rme(m).kind == MeKind::Builtin)
+    {
+        let mut i = 0;
+        while let Some(v) = ary_get(s, i) {
+            acc = if acc.is_undef() {
+                v
+            } else if let Some(op) = op {
+                if op == sym::PLUS && acc.is_fixnum() && v.is_fixnum() {
+                    int_from_i128(acc.as_fixnum() as i128 + v.as_fixnum() as i128)
+                } else {
+                    call(th, acc, op, &[v])?
+                }
+            } else {
+                yield_(th, b, &[acc, v])?
+            };
+            i += 1;
+        }
+        return Ok(if acc.is_undef() { Value::NIL } else { acc });
+    }
     each_val(th, s, &mut |th, v| {
         acc = if acc.is_undef() {
             v

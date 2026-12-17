@@ -3,8 +3,8 @@
 # Ractor.new runs its block in a green Thread, with the Ruby 4.0 API on top (ractor.rb of
 # CRuby 4.0): Ractor::Port (send/<</receive/close), Ractor#send/<<, Ractor.receive,
 # #join/#value, #monitor/#unmonitor, Ractor.select, ractor-local storage, make_shareable /
-# shareable?. Messages and arguments are deep-copied unless shareable (move: true copies too
-# and leaves the sender's object usable: no MovedObject). Ractors are CONCURRENT, NOT
+# shareable?. Messages and arguments are deep-copied unless shareable (move: true copies and
+# turns the sender's object into a Ractor::MovedObject, compat8). Ractors are CONCURRENT, NOT
 # PARALLEL, and the block is not checked for access to outer variables (CRuby's
 # "can not isolate a Proc" ArgumentError is not raised).
 class Ractor
@@ -16,7 +16,13 @@ class Ractor
   class IsolationError < ArgumentError; end
   class MovedError < Error; end
   class UnsafeError < Error; end
-  class MovedObject < BasicObject; end
+  # what the sender's object becomes after send(obj, move: true) (CRuby ractor.c)
+  class MovedObject < BasicObject
+    def method_missing(*) = ::Kernel.raise(::Ractor::MovedError, "can not send any methods to a moved object")
+    %i[__send__ ! == != __id__ equal? instance_eval instance_exec].each do |m|
+      define_method(m) { |*| ::Kernel.raise(::Ractor::MovedError, "can not send any methods to a moved object") }
+    end
+  end
 
   @next_id = 1
   @mutex = Thread::Mutex.new
@@ -153,7 +159,10 @@ class Ractor
     CLOSED = Object.new.freeze # :nodoc:
     def send(obj, move: false)
       raise Ractor::ClosedError, "The port was already closed" if @closed
-      @q << Ractor.__copy(obj)
+      c = Ractor.__copy(obj)
+      # move: the receiver gets the object, the sender's reference becomes a MovedObject
+      ObjectSpace.__jd_move(obj, Ractor::MovedObject) if move && !c.equal?(obj)
+      @q << c
       self
     end
     alias << send

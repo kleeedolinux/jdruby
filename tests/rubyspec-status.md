@@ -38,12 +38,37 @@ All 1241 files of the main set load and pass under the reference: 18374 examples
 0 failures, 0 errors. Specs guarded out for 4.0 / linux by `ruby_version_is` /
 `platform_is` are not run by either side and not counted.
 
+## compat8 round (2026-12-17: c8s3 = ~/compat8w/bin3, c8f5 = bin5, c8f6 = ~/compat8w/bin6 final)
+
+Run by `tools/compat6_spec.sh <frozen dir> <tag>` (`tools/compat8_final.sh 6`).
+
+| set | c7f4 (compat7 final) | c8s3 | c8f5 | **c8f6 (final)** | target |
+|---|---|---|---|---|---|
+| main (18374) | 17948 (97.7%) | 17948 | 17981 | **17980 (97.9%)** | >= 99% (not reached) |
+| widened (14250) | 12847 (90.2%) | 13029 | 13029 | **13029 (91.4%)** | >= 95% (not reached) |
+
+Regressions vs c5a baseline (not compat8 code): core/string/uminus_spec 6 -> 5 on c8f6 only (al3 "lit".freeze lowering, chat 26366), language/redo_spec 5 -> 4 (`eval("def m;
+redo; end")` gives no SyntaxError; told cg29), library/rbconfig 12 -> 11 (RUBY_DESCRIPTION
+says 4.0.9 while RUBY_VERSION is "4.0.0"; question to main, chat 26301).
+Files fixed (per-file runs with `tools/compat8_specdir.sh`, each change has a compat8_* test):
+core/io write_spec 8F/2E -> 0, pwrite_spec 10E -> 0, advise_spec 13E -> 0, pread_spec
+8F/1E -> 0, readchar_spec 9F -> 0, pipe_spec 12F -> 1F, reopen_spec 11F/4E -> 0, popen_spec
+8F -> 0, lineno_spec 5F -> 0, set_encoding_spec 7F/3E -> 1E, set_encoding_by_bom 9F -> 1E,
+each_codepoint 10E -> 3F, external_encoding 6F/1E -> 0, internal_encoding 1E -> 0; core/file
+dirname/join/basename/extname/split/path/size/umask/zero 0 failures, expand_path 4F/2E ->
+3F/2E; core/dir fchdir 6E -> 0, seek 2E -> 0; core/process/spawn 5F/4E -> 1F/2E; core/string
+squeeze/to_f/chomp 0 failures, scrub/rstrip/lstrip/delete 1 left, encode 6 -> 2, modulo 3 ->
+1E (sprintf_spec likewise), core/string/unpack + core/array/pack 0 failures.
+Still open: library/coverage (lines/branches/methods: 100+ examples), core/marshal load 10F/4E
++ dump 8F/4E, core/process/daemon, TracePoint, Symbol#to_proc parameters/visibility (runtime
+call.rs), Regexp.union encodings.
+
 ## compat7 round (2026-12-16: c7f3 = ~/compat7w/bin3, c7f4 = ~/compat7w/bin4 final)
 
 Run by `tools/compat6_spec.sh <frozen dir> <tag>` (stage = the frozen binary + its lib, `-O0`).
 
 | set | c6d (compat6 bin10) | c7f3 | **c7f4 (final)** | target |
-|---|---|---|---|---|
+|---|---|---|---|---|---|
 | main (18374) | 17929 (97.6%) | 17930 | **17948 (97.7%)** | >= 99% (not reached) |
 | widened (14250) | 12706 (89.2%) | 12792 | **12847 (90.2%)** | >= 95% (not reached) |
 

@@ -48,6 +48,23 @@ pub fn rat_make(n: BigInt, d: BigInt) -> Value {
     let (n, d) = (int_from_big(n), int_from_big(d));
     freeze(inline_new(vm().c.rational, Kind::Rational, Rat { n, d }))
 }
+/// cpx3: `rat_make` for machine integers (`d != 0`): the same reduced, frozen
+/// Rational without BigInt arithmetic (Time#subsec / #to_r on every log line).
+pub fn rat_small(n: i64, d: i64) -> Value {
+    if n == i64::MIN || d == i64::MIN {
+        return rat_make(BigInt::from(n), BigInt::from(d));
+    }
+    let (mut n, mut d) = if d < 0 { (-n, -d) } else { (n, d) };
+    let (mut a, mut b) = (n.unsigned_abs(), d as u64);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    if a > 1 {
+        n /= a as i64;
+        d /= a as i64;
+    }
+    freeze(inline_new(vm().c.rational, Kind::Rational, Rat { n: int_from_i64(n), d: int_from_i64(d) }))
+}
 pub fn rational_new(th: &mut Thread, n: Value, d: Value) -> R {
     let (n, d) = (big_of(expect_integer(th, n)?), big_of(expect_integer(th, d)?));
     if d.is_zero() {

@@ -426,6 +426,43 @@ unsafe fn store_young(o: *mut Header) -> i64 {
     id(z)
 }
 
+/// gcx4: the runtime's default promotion age is 2 (vm.rs; the crate default
+/// stays 1): an object is promoted by its THIRD young collection, and an
+/// old holder's edge to a child that is still aging across several young
+/// collections must keep the child (and its referents) alive every time
+/// (rt18's dangling-key hazard), with the heap verified after each one.
+#[test]
+fn promotion_age_two() {
+    with_thread(|| unsafe {
+        init(Config { young_age: 2, verify: true, ..Config::default() });
+        let o = new_obj(1);
+        root(0, o);
+        collect(false);
+        assert_eq!((*o).flags & (GC_MARK | GC_AGED), GC_AGED, "age 2: first survival, young");
+        collect(false);
+        assert_eq!((*o).flags & GC_MARK, 0, "age 2: second survival, still young");
+        collect(false);
+        assert_ne!((*o).flags & GC_MARK, 0, "age 2: third collection promotes");
+        // old holder -> child that ages over the next collections
+        let zid = store_young(get_root(0));
+        let mut seen_young = 0;
+        for _ in 0..4 {
+            clobber_stack();
+            let _ = make_garbage(2_000, 2);
+            collect(false);
+            let y = get(get_root(0), 1);
+            assert_eq!(id(get(y, 1)), zid, "child of an old holder lost while aging");
+            assert!(!finalized(zid));
+            if (*y).flags & GC_MARK == 0 {
+                seen_young += 1;
+            }
+        }
+        assert!(seen_young >= 2, "the child stays young for two collections at age 2 (saw {seen_young})");
+        assert_ne!((*get(get_root(0), 1)).flags & GC_MARK, 0, "and is old in the end");
+        init(Config::default());
+    });
+}
+
 #[test]
 fn remembered_set() {
     with_thread(|| unsafe {
@@ -2002,5 +2039,90 @@ fn try_extend_newest_object_in_place() {
         collect(true);
         assert_eq!((*slot(get(p, 1), 0)).as_fixnum(), qid);
         assert_eq!((*slot(a, 0)).as_fixnum() > 0, true);
+    });
+}
+
+/// gcx5 (`JDRUBY_GC_UNAGE_LAZY`): the survivors of a young collection keep
+/// `GC_MARK | GC_AGING` in their headers until `unage_headers` reaches them.
+/// One that receives a young reference in that window is remembered by the
+/// barrier (it looks black); it must become young again all the same, the
+/// next young collection must keep what it refers to (through the entry),
+/// and the entry must not outlive it (a dead young object in a remembered
+/// set is traced after its memory was reused). The verifier runs at the end
+/// of every collection here.
+#[test]
+fn survivor_remembered_before_lazy_unage() {
+    with_thread(|| unsafe {
+        const N: usize = 6000;
+        let pending = |o: *mut Header| (*o).flags & (GC_MARK | GC_AGING) == GC_MARK | GC_AGING;
+        let mut caught = false;
+        for _trial in 0..40 {
+            init(Config { verify: true, ..Config::default() });
+            // a fresh list of N nodes (slot 1 = next, slot 2 = payload)
+            let head = new_obj(2);
+            root(2, head);
+            let mut last = head;
+            for _ in 1..N {
+                let n = new_obj(2);
+                set(last, 1, Value::from_ptr(n));
+                last = n;
+            }
+            // until an allocation-triggered young collection has ended (an
+            // explicit `collect` finishes the sweep and with it the lazy pass)
+            let c0 = stats().young_collections;
+            let mut k = 0;
+            while (stats().young_collections == c0 || young_active()) && k < 2_000_000 {
+                let _ = make_garbage(4, 2);
+                k += 1;
+            }
+            // the last node whose header pass is still pending
+            let mut s = core::ptr::null_mut();
+            let mut n = head;
+            loop {
+                if pending(n) {
+                    s = n;
+                }
+                if !(*slot(n, 1)).is_heap() {
+                    break;
+                }
+                n = get(n, 1);
+            }
+            if s.is_null() {
+                continue;
+            }
+            caught = true;
+            let y = new_obj(1);
+            let yid = id(y);
+            if !pending(s) {
+                // (that allocation's slow path reached it)
+                continue;
+            }
+            set(s, 2, Value::from_ptr(y));
+            assert!((*s).flags & GC_REM != 0, "a marked survivor that receives a young reference is remembered");
+            // every header pass done: s is young again and still remembered
+            let c1 = stats().young_collections;
+            let mut k = 0;
+            while pending(s) && stats().young_collections == c1 && k < 10_000 {
+                let _ = make_garbage(200, 2);
+                k += 1;
+            }
+            assert!(!pending(s) || stats().young_collections != c1, "header pass never reached the survivor");
+            collect(false);
+            assert!(!finalized(yid), "referent of a survivor remembered in the lazy window was freed");
+            assert_eq!(id(get(s, 2)), yid);
+            assert!((*s).flags & GC_REM == 0 || (*s).flags & (GC_MARK | GC_AGING) == GC_MARK, "young object left in a remembered set");
+            // drop the list: s and y die; no entry may still name them
+            TROOTS[2].store(Value::NIL.0, Ordering::Relaxed);
+            clobber_stack();
+            for _ in 0..4 {
+                let _ = make_garbage(4000, 2);
+                collect(false);
+            }
+            collect(true);
+            break;
+        }
+        TROOTS[2].store(Value::NIL.0, Ordering::Relaxed);
+        init(Config::default());
+        assert!(caught || !collect::unage_lazy_on(), "no survivor seen in the lazy window");
     });
 }

@@ -73,11 +73,17 @@ impl ClassData {
 /// Every heap-allocated `ClassData` (stable Box addresses) whose `subclasses` list is
 /// pruned after each collection; entries are removed when the class is finalized.
 static CLASS_DATAS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// gcx5: young-entry state of the subclass lists / the global method cache
+/// (`jdruby_gc::WeakTable`).
+static SUBCLASSES_WT: jdruby_gc::WeakTable = jdruby_gc::WeakTable::new();
 static CLASS_WEAK_ONCE: std::sync::Once = std::sync::Once::new();
 fn lock_class_datas() -> std::sync::MutexGuard<'static, Vec<usize>> {
     CLASS_DATAS.lock().unwrap_or_else(|e| e.into_inner())
 }
 unsafe fn subclasses_weak(cx: &jdruby_gc::WeakCtx) {
+    if cx.skip(&SUBCLASSES_WT) {
+        return;
+    }
     let all: Vec<usize> = lock_class_datas().clone();
     for p in all {
         let d = &mut *(p as *mut ClassData);
@@ -86,6 +92,7 @@ unsafe fn subclasses_weak(cx: &jdruby_gc::WeakCtx) {
             *s = cx.forwarded(*s);
         }
     }
+    cx.done(&SUBCLASSES_WT);
 }
 pub(crate) fn register_class_data(d: *mut ClassData) {
     CLASS_WEAK_ONCE.call_once(|| jdruby_gc::add_weak_callback(subclasses_weak));
@@ -161,6 +168,8 @@ pub fn cdata_raw(c: Value) -> &'static mut ClassData {
 /// Barriered push onto a `ClassData` Vec field of `c`.
 #[inline]
 pub fn class_push(c: Value, f: impl FnOnce(&mut ClassData) -> &mut Vec<Value>, v: Value) {
+    // (subclass lists are weak: `subclasses_weak`)
+    SUBCLASSES_WT.touch_if_young(v);
     f(cdata(c)).push(v);
     wb(c, v);
 }
@@ -724,23 +733,63 @@ fn gmc_index(c: Value, name: Value) -> usize {
     let h = (c.0 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (name.0.wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
     (h >> 52) as usize & (GMC_N - 1)
 }
+/// gcx5: slots of `GMC` filled with an entry that refers to a young object
+/// (class, name or method) since the last collection, plus those that still
+/// did at its end. A young collection can only free or (never) move young
+/// objects, so `gmc_weak` examines just these slots then instead of all
+/// 4096 x 3 headers (65 us per young collection on Rails, the largest weak
+/// callback). `overflow`: too many to list, walk everything once.
+struct GmcYoung(std::cell::UnsafeCell<(Vec<u32>, bool)>);
+// (as `Gmc`: Ruby code runs on one OS thread at a time, the GC with it stopped)
+unsafe impl Sync for GmcYoung {}
+static GMC_YOUNG: GmcYoung = GmcYoung(std::cell::UnsafeCell::new((Vec::new(), true)));
 #[inline]
 fn gmc_fill(i: usize, c: Value, name: Value, serial: u64, m: Value) {
     GMC_ONCE.call_once(|| jdruby_gc::add_weak_callback(gmc_weak));
+    if jdruby_gc::value_is_young(c) || jdruby_gc::value_is_young(m) || jdruby_gc::value_is_young(name) {
+        let y = unsafe { &mut *GMC_YOUNG.0.get() };
+        if y.0.len() < GMC_N {
+            y.0.push(i as u32);
+        } else {
+            y.1 = true;
+        }
+    }
     unsafe { (*GMC.0.get())[i] = [c.0, name.0, serial, m.0] };
 }
+/// One slot of `gmc_weak`; true if the entry stays and still refers to a
+/// young object.
+#[inline]
+unsafe fn gmc_weak_slot(cx: &jdruby_gc::WeakCtx, e: &mut [u64; 4]) -> bool {
+    if e[0] == 0 {
+        return false;
+    }
+    let (c, n, m) = (Value(e[0]), Value(e[1]), Value(e[3]));
+    if !cx.is_alive(c) || !cx.is_alive(n) || !cx.is_alive(m) {
+        *e = [0; 4];
+        return false;
+    }
+    let (c, n, m) = (cx.forwarded(c), cx.forwarded(n), cx.forwarded(m));
+    e[0] = c.0;
+    e[1] = n.0;
+    e[3] = m.0;
+    cx.stays_young(c) || cx.stays_young(n) || cx.stays_young(m)
+}
 unsafe fn gmc_weak(cx: &jdruby_gc::WeakCtx) {
-    for e in (*GMC.0.get()).iter_mut() {
-        if e[0] == 0 {
-            continue;
-        }
-        let (c, n, m) = (Value(e[0]), Value(e[1]), Value(e[3]));
-        if !cx.is_alive(c) || !cx.is_alive(n) || !cx.is_alive(m) {
-            *e = [0; 4];
-        } else {
-            e[0] = cx.forwarded(c).0;
-            e[1] = cx.forwarded(n).0;
-            e[3] = cx.forwarded(m).0;
+    let y = &mut *GMC_YOUNG.0.get();
+    let g = &mut *GMC.0.get();
+    if cx.young_gc() && !y.1 {
+        let mut l = std::mem::take(&mut y.0);
+        l.sort_unstable();
+        l.dedup();
+        l.retain(|&i| gmc_weak_slot(cx, &mut g[i as usize]));
+        y.0 = l;
+        return;
+    }
+    y.0.clear();
+    y.1 = false;
+    for (i, e) in g.iter_mut().enumerate() {
+        if gmc_weak_slot(cx, e) {
+            y.0.push(i as u32);
         }
     }
 }

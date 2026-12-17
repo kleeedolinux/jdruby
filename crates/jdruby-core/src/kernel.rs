@@ -1088,6 +1088,19 @@ pub fn init_location() {
     if let Ok(io) = call(main_thread(), vm().c.object, intern("const_get"), &[intern("IO")]) {
         let _ = call(main_thread(), io, intern("autoload"), &[intern("Buffer"), str_from("jdruby/io_buffer")]);
     }
+    // Ractor#send(obj, move: true) (lib/jdruby/ractor.rb): after the copy is sent, the
+    // sender's object becomes a Ractor::MovedObject (every method raises MovedError)
+    def_s(vm().c.object_space, "__jd_move", 2, |_, _, a, _| {
+        let (v, cls) = (a[0], a[1]);
+        if v.is_heap() && !is_module(v) && hdr(v).class != cls {
+            hdr(v).class = cls;
+            wb(v, cls);
+            jdruby_gc::fl_clear(v, FL_SINGLETON);
+            vm().hier_serial += 1;
+            vm().method_serial += 1;
+        }
+        Ok(v)
+    });
     // Coverage (lib/coverage.rb) switches the loader's script-loaded hook on/off
     def_s(vm().c.object_space, "__coverage_hook=", 1, |_, _, a, _| {
         jdruby_runtime::entry::COVERAGE_ON.store(a[0].truthy(), std::sync::atomic::Ordering::Relaxed);
@@ -1655,9 +1668,24 @@ pub fn refine_from_caller(th: &mut Thread) {
         unsafe { (*f).flags |= FRAME_REFINE_CALLER };
     }
 }
+/// al2: flat keywords (runtime args.rs) with no positional left for the
+/// method name: the Hash form (send(k: 1) names the Hash, as in CRuby).
+fn send_kwflat_fix(th: &mut Thread, s: Value, a: &[Value], b: Value, kw: bool, f: RFn) -> Option<R> {
+    if !kw || !jdruby_runtime::args::is_kwflat(a) || jdruby_runtime::args::kwflat_npos(a) > 0 {
+        return None;
+    }
+    let _g = root_scope();
+    Some(jdruby_runtime::args::kwflat_to_args(th, a).and_then(|(v, k)| {
+        th.kw = k;
+        f(th, s, &v, b)
+    }))
+}
 fn k_send(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     refine_from_caller(th);
     let kw = th.take_kw();
+    if let Some(r) = send_kwflat_fix(th, s, a, b, kw, k_send) {
+        return r;
+    }
     if a.is_empty() {
         return Err(th.arg_error("no method name given"));
     }
@@ -1667,6 +1695,9 @@ fn k_send(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 fn k_public_send(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     refine_from_caller(th);
     let kw = th.take_kw();
+    if let Some(r) = send_kwflat_fix(th, s, a, b, kw, k_public_send) {
+        return r;
+    }
     if a.is_empty() {
         return Err(th.arg_error("no method name given"));
     }
@@ -2255,13 +2286,39 @@ fn k_backtick(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 }
 
 // ---- nil / true / false -------------------------------------------------------------------
+/// al3: `nil.to_s` / `true.to_s` / `false.to_s` return one shared frozen
+/// US-ASCII String each, like CRuby (rb_nil_to_s: no allocation; Rails
+/// to_query.rb:88 made 71 Strings per request). JDRUBY_SHARED_TO_S=0: a new
+/// frozen UTF-8 String per call (old).
+fn shared_to_s(i: usize, b: &'static [u8]) -> Option<Value> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("JDRUBY_SHARED_TO_S").as_deref() != Ok("0")) {
+        return None;
+    }
+    static C: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let v = C[i].load(Ordering::Relaxed);
+    if v != 0 {
+        return Some(Value(v));
+    }
+    // fstring: frozen, pinned and rooted for the life of the process
+    let s = jdruby_runtime::entry::fstring(b, ENC_ASCII);
+    C[i].store(s.0, Ordering::Relaxed);
+    Some(s)
+}
 fn nil_to_s(_th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
+    if let Some(s) = shared_to_s(0, b"") {
+        return Ok(s);
+    }
     Ok(freeze(str_from("")))
 }
 fn nil_inspect(_th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
     Ok(str_from("nil"))
 }
 fn bool_to_s(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    if let Some(v) = if s.truthy() { shared_to_s(1, b"true") } else { shared_to_s(2, b"false") } {
+        return Ok(v);
+    }
     Ok(freeze(str_from(if s.truthy() { "true" } else { "false" })))
 }
 fn and_op(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -2360,6 +2417,8 @@ pub fn init() {
     def(k, "kind_of?", 1, k_is_a);
     def(k, "is_a?", 1, k_is_a);
     def(k, "send", -1, k_send);
+    jdruby_runtime::call::kwflat_builtin(k_send);
+    jdruby_runtime::call::kwflat_builtin(k_public_send);
     def(k, "public_send", -1, k_public_send);
     def(k, "respond_to?", -1, k_respond_to);
     def_private(k, "respond_to_missing?", 2, k_respond_to_missing);

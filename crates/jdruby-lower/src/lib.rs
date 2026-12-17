@@ -71,6 +71,39 @@ pub fn kwflat_on() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var("JDRUBY_KWFLAT").as_deref() != Ok("0"))
 }
+/// al2: flat keywords for `yield k: v` (JDRUBY_KWFLAT_YIELD=0: a Hash).
+pub fn kwflat_yield_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_KWFLAT_YIELD").as_deref() != Ok("0"))
+}
+/// al2: flat keywords for `X.new(k: v)` (core Class#new passes them on to
+/// initialize; other `new`s get the Hash in invoke). JDRUBY_KWFLAT_NEW=0: off.
+pub fn kwflat_new_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_KWFLAT_NEW").as_deref() != Ok("0"))
+}
+/// al3: `f(a, *x)` / `f(a, ...)` pass the lead args + the splat operand
+/// (CallFlags::lead) instead of a combined Array. JDRUBY_SPLAT_LEAD=0: old.
+pub fn splat_lead_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_SPLAT_LEAD").as_deref() != Ok("0"))
+}
+/// al3: `"#{x}"` starts from a frozen (interned) empty literal, not a new
+/// String per evaluation. JDRUBY_INTERP_FROZEN=0: old.
+pub fn interp_frozen_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_INTERP_FROZEN").as_deref() != Ok("0"))
+}
+/// al3: `'lit'.freeze` / `-'lit'` start from the interned frozen literal.
+/// JDRUBY_LIT_FREEZE=0: old (a new String, then the send).
+pub fn lit_freeze_on() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("JDRUBY_LIT_FREEZE").as_deref() != Ok("0"))
+}
+/// al3 lowering switches, for the HIR cache key (driver.rs hir_cache_key).
+pub fn al3_lower_bits() -> usize {
+    splat_lead_on() as usize | (interp_frozen_on() as usize) << 1 | (lit_freeze_on() as usize) << 2
+}
 pub fn lazy_min() -> usize {
     static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var("JDRUBY_LAZY_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -115,7 +148,7 @@ pub fn lower_def(src: &[u8], file: &str, d: &jdruby_ir::LazyDef) -> Result<Progr
         l.sigs = annot::scan_sigs(&text, 1).into_iter().map(|(ln, s)| ((ln as i32 - 1 + po.line) as u32, s)).collect();
     }
     if let Some(sg) = d.sig.as_ref().filter(|_| typed) {
-        l.sigs.insert(d.line.max(1) as u32, sg.clone());
+        l.sigs.insert(d.line.max(1) as u32, (**sg).clone());
     }
     l.set_pending_hints(d.hints);
     l.fsl_force = FROZEN_STRING_LITERAL.load(std::sync::atomic::Ordering::Relaxed) == 1 && magic_fsl(src) != Some(false);

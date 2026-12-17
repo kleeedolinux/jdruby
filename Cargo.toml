@@ -21,6 +21,12 @@ jdruby-core = { path = "crates/jdruby-core" }
 jdruby-native = { path = "crates/jdruby-native" }
 jdruby-capi = { path = "crates/jdruby-capi" }
 
+# cpx3: Oniguruma with one change in regexec.c (STACK_SAVE no longer copies the
+# match stack to the heap after every search: docs/adr/0008). vendor/onig_sys is
+# onig_sys 69.9.3 from crates.io minus docs/tests/build-system files.
+[patch.crates-io]
+onig_sys = { path = "vendor/onig_sys" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

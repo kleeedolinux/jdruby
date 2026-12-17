@@ -1366,6 +1366,23 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
                 typed::<crate::regexp::Md>(m).unwrap().str
             }
         },
+        // al3: a frozen receiver is searched first too (no match: no copy;
+        // Rails journey escape on clean segments). With a block or a Hash
+        // CRuby's $~ reads the receiver itself; a String replacement gets
+        // the private copy (as before). JDRUBY_SUB_FROZEN_LAZY=0: old.
+        Pat::Re(re) if sub_lazy_src() && sub_frozen_lazy() => match re_search(th, *re, s, 0, true)? {
+            None => return Ok(None),
+            Some(m) if rep.map_or(true, is_hash) => {
+                first_m = Some(m);
+                s
+            }
+            Some(_) => freeze(new_like(s, bytes(s).clone())),
+        },
+        // al3: a String pattern that does not occur: no subject copy ($~ = nil)
+        Pat::Str(p) if sub_frozen_lazy() && find_bytes(&bytes(s)[..], p, 0).is_none() => {
+            set_last_match(th, Value::NIL);
+            return Ok(None);
+        }
         _ => freeze(new_like(s, bytes(s).clone())),
     };
     let src: &[u8] = &bytes(srcv)[..];
@@ -1481,6 +1498,10 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
         buf_append_enc(th, &mut out, &mut enc, &src[last..], se)?;
     }
     Ok(Some((out, enc)))
+}
+fn sub_frozen_lazy() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_SUB_FROZEN_LAZY").as_deref() != Ok("0"))
 }
 fn sub_lazy_src() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2171,6 +2192,36 @@ bang_pair!(s_chomp, s_chomp_b, |th, s, a| {
         return Ok(bytes(s).clone());
     }
     let sep = bytes(expect_str(th, sv)?).clone();
+    // UTF-16/32 receiver: the smart chomp works on code units ("abc\r\n" in UTF-32BE)
+    let wide = match mb_kind(str_enc(s)) {
+        MbKind::Utf16Le => Some((2usize, false)),
+        MbKind::Utf16Be => Some((2, true)),
+        MbKind::Utf32Le => Some((4, false)),
+        MbKind::Utf32Be => Some((4, true)),
+        _ => None,
+    };
+    if let (Some((w, be)), true) = (wide, sep == b"\n") {
+        let unit = |c: u8| -> Vec<u8> {
+            let mut u = vec![0u8; w];
+            if be { u[w - 1] = c } else { u[0] = c }
+            u
+        };
+        let (cr, lf) = (unit(b'\r'), unit(b'\n'));
+        let b = bytes(s);
+        let mut e = b.len() - b.len() % w;
+        if e >= w && b[e - w..e] == lf[..] {
+            e -= w;
+            if e >= w && b[e - w..e] == cr[..] {
+                e -= w;
+            }
+        } else if e >= w && b[e - w..e] == cr[..] {
+            e -= w;
+        }
+        if e == b.len() - b.len() % w {
+            return Ok(b.clone());
+        }
+        return Ok(b[..e].to_vec());
+    }
     if sep == b"\n" {
         return Ok(chomp_bytes(bytes(s), None));
     }
@@ -2283,7 +2334,13 @@ impl CharSet {
         let mut sets = Vec::new();
         for &v in a {
             let v = expect_str(th, v)?;
-            sets.push(parse_ranges(bytes(v)));
+            let r = parse_ranges(bytes(v));
+            // CRuby tr_setup_table: a descending range is an error (count/delete/squeeze/strip selectors)
+            if let Some(&(x, y)) = r.1.iter().find(|(x, y)| y < x) {
+                let (cx, cy) = (char::from_u32(x).unwrap_or('?'), char::from_u32(y).unwrap_or('?'));
+                return Err(th.arg_error(format!("invalid range \"{}-{}\" in string transliteration", cx, cy)));
+            }
+            sets.push(r);
         }
         let mut cs = CharSet { sets, ascii: [false; 128] };
         for i in 0..128u32 {
@@ -2540,6 +2597,9 @@ pub fn str_to_f(b: &[u8]) -> f64 {
             }
             out.push(c);
             seen_dot = true;
+        } else if c == '.' && seen_digit && !seen_dot && !seen_e && i + 1 < cs.len() && (cs[i + 1] == 'e' || cs[i + 1] == 'E') {
+            // "1.e-2": an exponent right after the dot (Ruby 3.4+, bug #20705)
+            seen_dot = true;
         } else if (c == 'e' || c == 'E') && seen_digit && !seen_e {
             let mut j = i + 1;
             let mut tmp = String::from("e");
@@ -2738,6 +2798,16 @@ fn s_unary_minus(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
             return Ok(s);
         }
         return Ok(freeze(new_like(s, bytes(s).clone())));
+    }
+    // al3: the frozen-literal fstring table (keyed by bytes + encoding), so
+    // -dynamic is the very object of an equal frozen literal ('lit'.freeze,
+    // frozen_string_literal files) like CRuby. JDRUBY_FSTR_UNIFY=0: the
+    // separate per-encoding Hash below (old).
+    static UNIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *UNIFY.get_or_init(|| std::env::var("JDRUBY_FSTR_UNIFY").as_deref() != Ok("0")) {
+        if let Some(f) = jdruby_runtime::entry::fstring_intern(s, 200_000) {
+            return Ok(f);
+        }
     }
     // one table per encoding: Hash#eql? equates 7-bit strings of different encodings, but
     // -"id".encode("EUC-JP") must stay EUC-JP (compat4: ActiveRecord column names)
@@ -3009,7 +3079,7 @@ fn str_to_sym(th: &mut Thread, s: Value) -> R {
     }
     Ok(intern_bytes_enc(b, enc))
 }
-fn enc_valid(b: &[u8], enc: u64) -> bool {
+pub fn enc_valid(b: &[u8], enc: u64) -> bool {
     match enc_info(enc).name {
         "UTF-8" | "UTF8-MAC" | "CESU-8" => std::str::from_utf8(b).is_ok(),
         "US-ASCII" => b.is_ascii(),
@@ -3047,6 +3117,17 @@ fn decode_unicode(b: &[u8], enc: u64) -> Result<Vec<Unit>, ()> {
     let v = decode_units(b, enc).ok_or(())?;
     if v.iter().any(|u| matches!(u, Unit::Bad(_))) { Err(()) } else { Ok(v) }
 }
+/// IBM437 (CP437) bytes 0x80..=0xFF (not a WHATWG codec; CRuby has the transcoder)
+const IBM437_HI: [u16; 128] = [
+    0xC7, 0xFC, 0xE9, 0xE2, 0xE4, 0xE0, 0xE5, 0xE7, 0xEA, 0xEB, 0xE8, 0xEF, 0xEE, 0xEC, 0xC4, 0xC5,
+    0xC9, 0xE6, 0xC6, 0xF4, 0xF6, 0xF2, 0xFB, 0xF9, 0xFF, 0xD6, 0xDC, 0xA2, 0xA3, 0xA5, 0x20A7, 0x192,
+    0xE1, 0xED, 0xF3, 0xFA, 0xF1, 0xD1, 0xAA, 0xBA, 0xBF, 0x2310, 0xAC, 0xBD, 0xBC, 0xA1, 0xAB, 0xBB,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+    0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F, 0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B, 0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+    0x3B1, 0xDF, 0x393, 0x3C0, 0x3A3, 0x3C3, 0xB5, 0x3C4, 0x3A6, 0x398, 0x3A9, 0x3B4, 0x221E, 0x3C6, 0x3B5, 0x2229,
+    0x2261, 0xB1, 0x2265, 0x2264, 0x2320, 0x2321, 0xF7, 0x2248, 0xB0, 0x2219, 0xB7, 0x221A, 0x207F, 0xB2, 0x25A0, 0xA0,
+];
 /// encoding_rs (WHATWG) codec for a Ruby encoding without a hand-written transcoder:
 /// the CJK multibyte families and the ISO-8859 / Windows / KOI8 / IBM single-byte tables.
 /// Labels the WHATWG standard maps to a *different* codec (US-ASCII, ISO-8859-1 ->
@@ -3092,6 +3173,7 @@ fn decode_units(b: &[u8], enc: u64) -> Option<Vec<Unit>> {
         }
         "US-ASCII" | "ASCII-8BIT" => out.extend(b.iter().map(|&c| if c < 0x80 { Unit::Cp(c as u32) } else { Unit::Bad(vec![c]) })),
         "ISO-8859-1" => out.extend(b.iter().map(|&c| Unit::Cp(c as u32))),
+        "IBM437" => out.extend(b.iter().map(|&c| Unit::Cp(if c < 0x80 { c as u32 } else { IBM437_HI[c as usize - 0x80] as u32 }))),
         n @ ("UTF-16LE" | "UTF-16BE") => {
             let le = n.ends_with("LE");
             let mut i = 0;
@@ -3171,6 +3253,16 @@ fn encode_cp(cp: u32, enc: u64, out: &mut Vec<u8>) -> Option<bool> {
             }
             out.push(cp as u8);
         }
+        "IBM437" => {
+            if cp < 0x80 {
+                out.push(cp as u8);
+            } else {
+                match IBM437_HI.iter().position(|&u| u as u32 == cp) {
+                    Some(k) => out.push(0x80 + k as u8),
+                    None => return Some(false),
+                }
+            }
+        }
         n @ ("UTF-16LE" | "UTF-16BE") => {
             let c = char::from_u32(cp)?;
             let mut buf = [0u16; 2];
@@ -3191,12 +3283,43 @@ fn encode_cp(cp: u32, enc: u64, out: &mut Vec<u8>) -> Option<bool> {
             let mut buf = [0u8; 4];
             let (r, _, unmappable) = e.encode(c.encode_utf8(&mut buf));
             if unmappable {
+                // WHATWG's EUC-JP encoder has no JIS X 0212 (0x8F lead); CRuby's EUC-JP does
+                // ("é" -> 8F AB B1): reverse table built once from the decoder
+                if e == encoding_rs::EUC_JP && matches!(enc_info(enc).name, "EUC-JP" | "eucJP-ms" | "EUC-JIS-2004") && !NO_0212.with(|c| c.get()) {
+                    if let Some(b3) = jis0212_rev().get(&cp) {
+                        out.extend_from_slice(b3);
+                        return Some(true);
+                    }
+                }
                 return Some(false);
             }
             out.extend_from_slice(&r);
         }
     }
     Some(true)
+}
+thread_local! {
+    /// set while EUC-JP is only the intermediate step to ISO-2022-JP (no JIS X 0212 there)
+    static NO_0212: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// code point -> EUC-JP bytes 8F xx yy for the JIS X 0212 rows (decoded with encoding_rs)
+fn jis0212_rev() -> &'static std::collections::HashMap<u32, [u8; 3]> {
+    static T: std::sync::OnceLock<std::collections::HashMap<u32, [u8; 3]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for a in 0xA1u8..=0xFE {
+            for b in 0xA1u8..=0xFE {
+                let bs = [0x8F, a, b];
+                if let Some(s) = encoding_rs::EUC_JP.decode_without_bom_handling_and_without_replacement(&bs) {
+                    let mut it = s.chars();
+                    if let (Some(c), None) = (it.next(), it.next()) {
+                        m.entry(c as u32).or_insert(bs);
+                    }
+                }
+            }
+        }
+        m
+    })
 }
 fn has_encoder(enc: u64) -> bool {
     encode_cp(0x41, enc, &mut vec![]).is_some()
@@ -3239,7 +3362,15 @@ fn transcode(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>) -
     if src != dst && (sn == "ISO-2022-JP" || dn == "ISO-2022-JP") {
         if let Some(euc) = enc_index_by_name("EUC-JP") {
             if dn == "ISO-2022-JP" {
-                let e = if src == euc { b.to_vec() } else { transcode(th, b, src, euc, kw)? };
+                // JIS X 0212 has no ISO-2022-JP form: the EUC-JP step must not produce it
+                let e = if src == euc {
+                    b.to_vec()
+                } else {
+                    NO_0212.with(|c| c.set(true));
+                    let r = transcode(th, b, src, euc, kw);
+                    NO_0212.with(|c| c.set(false));
+                    r?
+                };
                 let mut out = Vec::with_capacity(e.len() + 6);
                 let mut jis = false;
                 let mut i = 0;
@@ -3582,8 +3713,12 @@ fn s_scrub(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     })
 }
 fn s_scrub_b(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
-    modify(th, s)?;
+    // a frozen String that is already valid is left alone (CRuby str_scrub_bang)
+    if !is_frozen(s) {
+        modify(th, s)?;
+    }
     if let Some(v) = scrub_bytes(th, s, a, b)? {
+        modify(th, s)?;
         str_replace_bytes(s, &v);
     }
     Ok(s)
@@ -3795,7 +3930,7 @@ pub fn init() {
         ("ljust", -1, |th, s, a, _| pad(th, s, a, 'l')),
         ("rjust", -1, |th, s, a, _| pad(th, s, a, 'r')),
         ("to_i", -1, s_to_i),
-        ("to_f", 0, |_, s, _, _| Ok(float_new(str_to_f(bytes(s))))),
+        ("to_f", 0, |th, s, _, _| { let ei = enc_info(str_enc(s)); if !ei.ascii { return Err(th.raise(compat_error_class(), format!("ASCII incompatible encoding: {}", ei.name))); } Ok(float_new(str_to_f(bytes(s)))) }),
         ("to_sym", 0, |th, s, _, _| str_to_sym(th, s)),
         ("intern", 0, |th, s, _, _| str_to_sym(th, s)),
         ("to_r", 0, |th, s, _, _| {

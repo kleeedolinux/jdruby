@@ -241,7 +241,7 @@ pub fn binding_local_set(b: Value, name: Value, v: Value) {
     let names: &'static [u64] = Box::leak(vec![name.0].into_boxed_slice());
     let m: &'static FuncMeta = Box::leak(Box::new(FuncMeta {
         name: StrRef { ptr: std::ptr::null(), len: 0 },
-        file: StrRef { ptr: std::ptr::null(), len: 0 },
+        file: std::ptr::null(),
         line: 0,
         kind: FuncKind::Eval,
         params: unsafe { std::mem::zeroed() },

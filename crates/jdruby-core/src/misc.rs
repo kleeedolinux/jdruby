@@ -700,7 +700,7 @@ pub fn init(args: &[String]) {
     gvar_define("$~", Value::NIL, Some(|th| Ok(last_match(th))), Some(|th, v| { set_last_match(th, v); Ok(()) }));
     gvar_define("$_", Value::NIL, Some(|th| Ok(last_line(th))), Some(|th, v| { set_last_line(th, v); Ok(()) }));
     let o = c.object;
-    for (n, v) in [("RUBY_VERSION", "4.0.0"), ("RUBY_PLATFORM", "x86_64-linux"), ("RUBY_ENGINE", "ruby"), ("RUBY_RELEASE_DATE", "2025-12-25"), ("RUBY_COPYRIGHT", "jdruby - Copyright (C) 2026"), ("RUBY_DESCRIPTION", "jdruby 0.1.0 (ruby 4.0.9 compatible) [x86_64-linux]"), ("RUBY_ENGINE_VERSION", "4.0.0"), ("RUBY_REVISION", "jdruby"), ("JDRUBY_VERSION", "0.1.0")] {
+    for (n, v) in [("RUBY_VERSION", "4.0.9"), ("RUBY_PLATFORM", "x86_64-linux"), ("RUBY_ENGINE", "ruby"), ("RUBY_RELEASE_DATE", "2026-10-23"), ("RUBY_COPYRIGHT", "jdruby - Copyright (C) 2026"), ("RUBY_DESCRIPTION", "jdruby 0.1.0 (ruby 4.0.9 compatible) [x86_64-linux]"), ("RUBY_ENGINE_VERSION", "4.0.9"), ("RUBY_REVISION", "jdruby"), ("JDRUBY_VERSION", "0.1.0")] {
         const_set(o, intern(n), freeze(str_from(v)));
     }
     const_set(o, intern("RUBY_PATCHLEVEL"), Value::fixnum(0));
@@ -1085,7 +1085,16 @@ pub mod fin {
             }
         }
     }
+    /// gcx5: young-entry state of the finalizer table.
+    static FIN_WT: jdruby_gc::WeakTable = jdruby_gc::WeakTable::new();
     unsafe fn weak(cx: &jdruby_gc::WeakCtx) {
+        if cx.skip(&FIN_WT) {
+            return;
+        }
+        weak_walk(cx);
+        cx.done(&FIN_WT);
+    }
+    unsafe fn weak_walk(cx: &jdruby_gc::WeakCtx) {
         let es = entries();
         let mut i = 0;
         while i < es.len() {
@@ -1141,6 +1150,7 @@ pub mod fin {
         unsafe { jdruby_gc::set_finalizable(obj.as_ptr()) };
         // one entry per call (no search: define_finalizer stays O(1) with many
         // finalizable objects; an object's procs still run in definition order)
+        FIN_WT.touch_if_young(obj);
         entries().push(Entry { obj, id, procs: vec![p] });
         Ok(ary_new(vec![Value::fixnum(0), p]))
     }

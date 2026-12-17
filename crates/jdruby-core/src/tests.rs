@@ -232,7 +232,7 @@ static M_NAME: &[u8] = b"each2";
 fn meta(name: &'static [u8], kind: FuncKind, req: u32) -> &'static FuncMeta {
     Box::leak(Box::new(FuncMeta {
         name: StrRef { ptr: name.as_ptr(), len: name.len() },
-        file: StrRef { ptr: FILE.as_ptr(), len: FILE.len() },
+        file: Box::leak(Box::new(StrRef { ptr: FILE.as_ptr(), len: FILE.len() })),
         line: 1,
         kind,
         params: ParamSpec { req, opt: 0, post: 0, rest_slot: -1, kw_names: std::ptr::null(), kw_count: 0, kw_required: 0, kwrest_slot: -1, block_slot: -1, flags: 0 },

@@ -102,6 +102,9 @@ pub struct Heap {
     /// bitmap bit is still set (the pending sweep must see them as live);
     /// `collect::unage_pending` clears the bits once every block is swept.
     pub aged_pending: Vec<usize>,
+    /// gcx5: entries of `aged_pending` before this index have had their
+    /// header pass (`collect::unage_headers`).
+    pub aged_hdr: usize,
     /// Old large buffers replaced while a full cycle marks: already marked
     /// (black) by it, so it would keep them to the next cycle; its
     /// termination unmarks the unpinned ones, so its sweep frees them.
@@ -146,6 +149,9 @@ pub struct Heap {
     /// (`tenure_all`) stays off until a cycle finds little (collect.rs
     /// `adapt_tenure`, `sweep_done_full`).
     pub tenure_block: bool,
+    /// gcx5: process RSS was within 10% of `JDRUBY_GC_MEMLIMIT` (or over
+    /// it) at the last young collection (`collect::memlimit`).
+    pub over_limit: bool,
     /// The world is stopped by this heap's holder (`pause_begin`..`pause_end`).
     pub in_pause: bool,
     /// Pause time of young pauses since the last young collection ended, and
@@ -198,6 +204,7 @@ impl Heap {
             pinned: Vec::new(),
             retired: Vec::new(),
             aged_pending: Vec::new(),
+            aged_hdr: 0,
             retired_cycle: Vec::new(),
             pauses: Vec::new(),
             pauses_cpu: Vec::new(),
@@ -214,6 +221,7 @@ impl Heap {
             full_freed: 0,
             promoted_objs: 0,
             tenure_block: false,
+            over_limit: false,
             in_pause: false,
             young_gc_acc_ns: 0,
             young_end: None,

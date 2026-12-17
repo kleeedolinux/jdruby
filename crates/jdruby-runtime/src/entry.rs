@@ -120,8 +120,16 @@ pub unsafe extern "C" fn jd_rt_bind_args(th: *mut ThreadHead, fr: *mut Frame, me
             C::bind_other
         });
     }
+    // al2: an ArgumentError raised while binding reports the def line (CRuby);
+    // tier-2 frames have no line yet at this point
+    let line0 = if fr.is_null() { 0 } else { std::mem::replace(&mut (*fr).line, (*meta).line) };
     match bind_args(th, fr, &*meta, sl(argv, argc), kw, locals) {
-        Ok(()) => Value::NIL,
+        Ok(()) => {
+            if !fr.is_null() {
+                (*fr).line = line0;
+            }
+            Value::NIL
+        }
         Err(_) => Value::UNDEF,
     }
 }
@@ -735,7 +743,22 @@ fn specials_get(th: &Thread, fr: *mut Frame, idx: usize) -> Value {
         return Value::NIL;
     }
     let s = unsafe { (*f).specials };
-    if is_array(s) { ary(s).get(idx).copied().unwrap_or(Value::NIL) } else { Value::NIL }
+    if is_array(s) {
+        ary(s).get(idx).copied().unwrap_or(Value::NIL)
+    } else if idx == 0 && s.is_heap() {
+        // al3: `$~` alone, stored directly (specials_set)
+        s
+    } else {
+        Value::NIL
+    }
+}
+/// al3: `Frame::specials` holds nil, the `$~` MatchData itself, or (once `$_`
+/// is set, or with JDRUBY_SPECIALS_DIRECT=0) the [$~, $_] Array: a frame that
+/// only matches allocates no Array (Rails: ~380 per request; CRuby's svar
+/// slot). The slot is a conservatively scanned root: no barrier.
+fn specials_direct() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("JDRUBY_SPECIALS_DIRECT").as_deref() != Ok("0"))
 }
 fn specials_set(th: &Thread, fr: *mut Frame, idx: usize, v: Value) {
     let f = special_frame(th, fr);
@@ -743,7 +766,20 @@ fn specials_set(th: &Thread, fr: *mut Frame, idx: usize, v: Value) {
         return;
     }
     unsafe {
-        if !is_array((*f).specials) {
+        let s = (*f).specials;
+        if !is_array(s) && idx == 0 && specials_direct() && (v.is_nil() || v.is_heap() && kind_of_heap(v) == Kind::MatchData as u8) {
+            (*f).specials = v;
+            return;
+        }
+        if !is_array(s) {
+            // (a directly stored `$~` moves into the Array)
+            if s.is_heap() {
+                let a = ary_new(vec![s, Value::NIL]);
+                (*f).specials = a;
+                ary(a)[idx] = v;
+                wb(a, v);
+                return;
+            }
             (*f).specials = ary_new(vec![Value::NIL, Value::NIL]);
         }
         ary((*f).specials)[idx] = v;
@@ -1034,6 +1070,31 @@ static mut FSTRING_ROOTS: jdruby_gc::GenRoots = jdruby_gc::GenRoots::new();
 unsafe fn fstring_roots(v: &mut jdruby_gc::Visitor) {
     (*(&raw mut FSTRING_ROOTS)).visit(v);
 }
+/// al3: String#-@ of a plain String through the same table as frozen
+/// literals (CRuby: one fstring table): the existing entry for its bytes and
+/// encoding, else `s` itself when frozen (a frozen copy otherwise), entered.
+/// `None`: the table is full (`cap` entries): the caller keeps its fallback.
+pub fn fstring_intern(s: Value, cap: usize) -> Option<Value> {
+    let m = unsafe { &mut *(&raw mut FSTRINGS) };
+    if m.is_none() {
+        jdruby_gc::add_root_provider(fstring_roots);
+        *m = Some(Default::default());
+    }
+    let m = m.as_mut().unwrap();
+    let enc = str_enc(s);
+    if let Some(&v) = m.get(&(rstr(s).s.to_vec(), enc)) {
+        return Some(v);
+    }
+    if m.len() >= cap {
+        return None;
+    }
+    let chilled = hdr(s).flags & (FL_CHILLED | FL_CHILLED_SYM) != 0;
+    let f = if is_frozen(s) && !chilled { s } else { freeze(str_new_class(&rstr(s).s, enc, vm().c.string)) };
+    jdruby_gc::pin_permanent(f);
+    m.insert((rstr(f).s.to_vec(), enc), f);
+    unsafe { (*(&raw mut FSTRING_ROOTS)).push(f) };
+    Some(f)
+}
 /// Interned frozen String for a `frozen_string_literal` literal: the same
 /// object for equal content and encoding (CRuby fstring table).
 pub fn fstring(b: &[u8], enc: u64) -> Value {
@@ -1116,28 +1177,6 @@ pub fn splat(th: &mut Thread, v: Value) -> R {
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_splat(th: *mut ThreadHead, v: Value) -> Value {
     unr(splat(t(th), v))
-}
-/// al1: argument array of a call whose ONLY positional argument is `*v`
-/// (`f(*a)`, `f(*a, **h)`, `f(*a, &b)`): an Array is passed as is, since
-/// send_flags copies its elements before the callee runs and nothing else
-/// writes the argument array; anything else converts like `splat`.
-#[no_mangle]
-pub unsafe extern "C" fn jd_rt_splat_arg(th: *mut ThreadHead, v: Value) -> Value {
-    if is_array(v) {
-        return v;
-    }
-    unr(splat(t(th), v))
-}
-/// al1: keyword Hash of a call whose ONLY keyword element is `**v`: an empty
-/// (or nil) source passes one shared frozen empty Hash, which every call path
-/// strips as "no keywords" (strip_empty_kw / bind_args), so nothing is
-/// allocated; otherwise a fresh copy, as `{}` + jd_rt_hash_merge made.
-#[no_mangle]
-pub unsafe extern "C" fn jd_rt_kw_splat(th: *mut ThreadHead, v: Value) -> Value {
-    if v.is_nil() || is_hash(v) && hash_len(v) == 0 {
-        return crate::args::fwd_empty(1);
-    }
-    jd_rt_hash_merge(th, hash_new(), v)
 }
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_array_push(_th: *mut ThreadHead, a: Value, v: Value) -> Value {
@@ -1550,7 +1589,7 @@ pub unsafe extern "C" fn jd_rt_op_not(th: *mut ThreadHead, a: Value) -> Value {
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_op_aref(th: *mut ThreadHead, a: Value, i: Value) -> Value {
     let red = vm().redef;
-    if red & REDEF_ARRAY_INDEX == 0 && is_array(a) && i.is_fixnum() && class_of(a) == vm().c.array {
+    if red & REDEF_ARRAY_INDEX == 0 && is_array(a) && i.is_fixnum() && class_of(a) == vm().c.array && !ary_is_sparse(a) {
         let v = ary(a);
         let mut k = i.as_fixnum();
         if k < 0 {
@@ -1566,7 +1605,7 @@ pub unsafe extern "C" fn jd_rt_op_aref(th: *mut ThreadHead, a: Value, i: Value) 
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_op_aset(th: *mut ThreadHead, a: Value, i: Value, v: Value) -> Value {
     let red = vm().redef;
-    if red & REDEF_ARRAY_INDEX == 0 && is_array(a) && i.is_fixnum() && !is_frozen(a) && class_of(a) == vm().c.array {
+    if red & REDEF_ARRAY_INDEX == 0 && is_array(a) && i.is_fixnum() && !is_frozen(a) && class_of(a) == vm().c.array && !ary_is_sparse(a) {
         let x = ary(a);
         let k = i.as_fixnum();
         if k >= 0 && (k as usize) < x.len() {
@@ -1687,7 +1726,9 @@ pub fn handle_toplevel(th: &mut Thread) -> i32 {
         }
         // CRuby ruby_cleanup: an uncaught SignalException ends the process by that signal
         // (default action) after at_exit; only Interrupt is reported (puma test_term_exit_code)
-        if is_a(p, vm().c.signal_exception) {
+        // ... and so does a SystemCallError carrying a signal number (CRuby
+        // rb_sys_fail_on_write: Errno::EPIPE on STDOUT has signo SIGPIPE; compat8)
+        if is_a(p, vm().c.signal_exception) || (is_a(p, vm().c.system_call_error) && ivar_get(p, intern("__signo")).is_fixnum()) {
             let n = ivar_get(p, intern("__signo"));
             if n.is_fixnum() && n.as_fixnum() > 0 && n.as_fixnum() < 65 {
                 if is_a(p, vm().c.interrupt) {

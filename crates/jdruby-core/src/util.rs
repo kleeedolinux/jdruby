@@ -99,6 +99,16 @@ pub fn str_inspect_bytes(b: &[u8], enc: u64) -> String {
                             continue;
                         }
                     }
+                } else if crate::string::mb_kind(enc) != crate::string::MbKind::Single && enc != ENC_BINARY {
+                    // a valid multibyte character of another encoding (EUC-JP, Shift_JIS...):
+                    // CRuby rb_str_buf_cat_escaped_char writes its code point as \x{HEX}
+                    let len = crate::string::enc_char_len(enc, b, i);
+                    if len > 1 && i + len <= b.len() && crate::string::enc_valid(&b[i..i + len], enc) {
+                        let cp = b[i..i + len].iter().fold(0u32, |a, &x| (a << 8) | x as u32);
+                        out.push_str(&format!("\\x{{{:X}}}", cp));
+                        i += len;
+                        continue;
+                    }
                 }
                 out.push_str(&format!("\\x{:02X}", c));
             }

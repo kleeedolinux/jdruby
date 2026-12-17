@@ -371,7 +371,13 @@ pub fn sprintf(th: &mut Thread, f: &[u8], args: &[Value]) -> R<Vec<u8>> {
                 while i < f.len() && f[i].is_ascii_digit() {
                     i += 1;
                 }
-                prec = Some(std::str::from_utf8(&f[st..i]).unwrap().parse().unwrap_or(0));
+                // CRuby GETNUM: a precision beyond int is "prec too big"
+                let ds = std::str::from_utf8(&f[st..i]).unwrap();
+                let p: u64 = if ds.is_empty() { 0 } else { ds.parse().unwrap_or(u64::MAX) };
+                if p > i32::MAX as u64 {
+                    return Err(th.arg_error("precision too big"));
+                }
+                prec = Some(p as usize);
             }
         }
         // `%*1$.*2$3$d`: the value's position after the star arguments
@@ -421,6 +427,41 @@ pub fn sprintf(th: &mut Thread, f: &[u8], args: &[Value]) -> R<Vec<u8>> {
             b'c' => {
                 let v = next_arg(th, named)?;
                 let v = if !is_string(v) && v.is_heap() && respond_to(v, intern("to_str"), true) { call(th, v, intern("to_str"), &[])? } else { v };
+                // an Integer code point in a non-UTF-8 format string: the character in that
+                // encoding (US-ASCII > 127: RangeError; multibyte: big-endian bytes, CRuby
+                // rb_enc_mbcput), not a UTF-8 character
+                let fe = FMT_ENC.with(|c| c.get()).filter(|&e| e != ENC_UTF8 && e != ENC_BINARY);
+                if let (Some(e), false) = (fe, is_string(v)) {
+                    let cp = expect_int(th, v)?;
+                    let info = crate::string::enc_info(e);
+                    let bytes: Vec<u8> = if info.name == "US-ASCII" {
+                        if !(0..0x80).contains(&cp) {
+                            return Err(th.raise(vm().c.range_error, format!("{} out of char range", cp)));
+                        }
+                        vec![cp as u8]
+                    } else if info.ascii && crate::string::mb_kind(e) != crate::string::MbKind::Utf8 {
+                        let single = crate::string::mb_kind(e) == crate::string::MbKind::Single;
+                        if cp < 0 || cp > 0xFFFF_FFFF || (single && cp > 0xFF) {
+                            return Err(th.raise(vm().c.range_error, format!("{} out of char range", cp)));
+                        }
+                        let be = (cp as u32).to_be_bytes();
+                        let k = be.iter().position(|&x| x != 0).unwrap_or(3);
+                        be[k..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    if !bytes.is_empty() {
+                        let fill = w.saturating_sub(1);
+                        if !left {
+                            out.extend(std::iter::repeat_n(b' ', fill));
+                        }
+                        out.extend_from_slice(&bytes);
+                        if left {
+                            out.extend(std::iter::repeat_n(b' ', fill));
+                        }
+                        continue;
+                    }
+                }
                 let s = if is_string(v) { str_lossy(v).chars().next().map(|c| c.to_string()).unwrap_or_default() } else { char::from_u32(expect_int(th, v)? as u32).map(|c| c.to_string()).unwrap_or_default() };
                 pad(s, w, left, false, 0)
             }

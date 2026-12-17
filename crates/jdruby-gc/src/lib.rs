@@ -1332,7 +1332,19 @@ pub fn census() -> String {
             heap::DENSE_ACQ.load(Ordering::Relaxed),
             collect::YSWEEP_FAST.load(Ordering::Relaxed),
             collect::YSWEEP_FULL.load(Ordering::Relaxed),
-            collect::YSWEEP_REDO.load(Ordering::Relaxed)
+            collect::YSWEEP_REDO.load(Ordering::Relaxed),
+        ));
+        cpu_line.push_str(&format!(
+            "JDGC gcx5 weak_us(slots,cb1..)={:?} memlimit_mb={} memlimit_hits={} weak_skips={} range_prescans={} unaged_lazy={} unaged_remembered={} rem_young={} unaged_forced(sweep_end,pause)={:?}\n",
+            collect::WEAK_NS.iter().map(|n| n.load(Ordering::Relaxed) / 1000).collect::<Vec<u64>>(),
+            collect::memlimit().unwrap_or(0) >> 20,
+            collect::MEMLIMIT_HITS.load(Ordering::Relaxed),
+            WEAK_SKIPS.load(Ordering::Relaxed),
+            collect::RANGE_PRESCANS.load(Ordering::Relaxed),
+            collect::UNAGED_LAZY.load(Ordering::Relaxed),
+            collect::UNAGED_PROMOTED.load(Ordering::Relaxed),
+            collect::REM_YOUNG.load(Ordering::Relaxed),
+            collect::UNAGED_FORCED.iter().map(|n| n.load(Ordering::Relaxed)).collect::<Vec<u64>>()
         ));
     }
     let lim = collect::PAUSE_LIMIT_NS.load(Ordering::Relaxed);
@@ -1428,12 +1440,90 @@ pub fn add_weak_callback(f: WeakFn) {
 }
 
 pub struct WeakCtx {
-    pub(crate) _p: (),
+    /// The collection is a young one (old objects neither die nor move).
+    pub(crate) young: bool,
+    /// `is_alive` saw a survivor that is not old.
+    pub(crate) saw_young: core::cell::Cell<bool>,
 }
+
+/// gcx5: "may refer to a young object" state of one weak table, so that its
+/// weak callback can skip young collections that cannot change it (the
+/// seven runtime tables were walked in full in the terminating pause of
+/// every young collection: 0.25-0.3 ms on Rails). Protocol:
+/// * every insertion calls `touch` (or `touch_if_young(v)` for each object
+///   the new entry refers to);
+/// * the callback starts with `if cx.skip(&T) { return; }`, tests every
+///   entry it keeps with `cx.is_alive`, and ends with `cx.done(&T)`.
+/// `JDRUBY_GC_WEAK_YOUNG=0`: never skip.
+pub struct WeakTable(core::sync::atomic::AtomicBool);
+impl WeakTable {
+    pub const fn new() -> WeakTable {
+        WeakTable(core::sync::atomic::AtomicBool::new(true))
+    }
+    #[inline]
+    pub fn touch(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    /// `touch` unless `v` is an immediate or an old object.
+    #[inline]
+    pub fn touch_if_young(&self, v: Value) {
+        if v.is_heap() && unsafe { (*v.as_ptr()).flags } & (GC_MARK | GC_AGING | FL_STACK) != GC_MARK {
+            self.touch();
+        }
+    }
+}
+fn weak_young_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JDRUBY_GC_WEAK_YOUNG").map_or(true, |v| v != "0"))
+}
+/// Is `v` a heap object that a young collection may free (not old)? For
+/// tables that keep a list of their young entries (`WeakCtx::young_gc`).
+#[inline]
+pub fn value_is_young(v: Value) -> bool {
+    v.is_heap() && unsafe { (*v.as_ptr()).flags } & (GC_MARK | GC_AGING | FL_STACK) != GC_MARK
+}
+/// Weak-table walks skipped by `WeakCtx::skip`.
+pub static WEAK_SKIPS: AtomicU64 = AtomicU64::new(0);
 impl WeakCtx {
+    /// True if table `t` cannot change in this collection (a young one, and
+    /// no entry of `t` refers to a young object): the callback returns.
+    pub fn skip(&self, t: &WeakTable) -> bool {
+        let s = self.young && !t.0.load(Ordering::Relaxed) && weak_young_on();
+        if s {
+            WEAK_SKIPS.fetch_add(1, Ordering::Relaxed);
+        }
+        s
+    }
+    /// The collection is a young one and partial walks are allowed
+    /// (`JDRUBY_GC_WEAK_YOUNG`): entries that refer to old objects only can
+    /// neither die nor move, so a table that lists its young entries may
+    /// examine just those.
+    pub fn young_gc(&self) -> bool {
+        self.young && weak_young_on()
+    }
+    /// After `is_alive(v)`: will `v` still be young after this collection
+    /// (`value_is_young`)? Entries for which this holds stay listed.
+    pub fn stays_young(&self, v: Value) -> bool {
+        value_is_young(v)
+    }
+    /// End of a full walk of `t` (every kept entry went through `is_alive`).
+    pub fn done(&self, t: &WeakTable) {
+        t.0.store(!self.young || self.saw_young.get(), Ordering::Relaxed);
+    }
     /// Valid only inside a weak callback.
     pub fn is_alive(&self, v: Value) -> bool {
-        !v.is_heap() || unsafe { (*v.as_ptr()).flags & (GC_MARK | FL_STACK) != 0 || collect::is_fwd(v.as_ptr()) }
+        if !v.is_heap() {
+            return true;
+        }
+        let f = unsafe { (*v.as_ptr()).flags };
+        if f & (GC_MARK | GC_AGING | FL_STACK) == GC_MARK {
+            return true;
+        }
+        let alive = f & (GC_MARK | FL_STACK) != 0 || unsafe { collect::is_fwd(v.as_ptr()) };
+        if alive {
+            self.saw_young.set(true);
+        }
+        alive
     }
     /// The current address of `v` (objects may have been evacuated by this
     /// collection): tables holding `v` must store this instead.

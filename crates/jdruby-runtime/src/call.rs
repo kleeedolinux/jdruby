@@ -403,10 +403,45 @@ fn invoke_install() -> bool {
 /// al1: may `me` receive flat keywords (args.rs kwflat_names)?
 fn kwflat_callee(me: Value) -> bool {
     let m = rme(me);
+    // al2: define_method bodies and Proc#call/()/yield/[]/=== run through
+    // call_proc_full, which keeps or converts flat keywords per body
+    match m.kind {
+        MeKind::Bmethod => return is_proc(m.extra) && kwflat_proc_on(),
+        MeKind::Builtin => {
+            let Some(r) = m.rfn else { return false };
+            return kwflat_proc_on() && KWFLAT_RFNS.iter().any(|f| f.load(std::sync::atomic::Ordering::Relaxed) == r as usize);
+        }
+        _ => {}
+    }
     if !matches!(m.kind, MeKind::Compiled) || m.meta.is_null() {
         return false;
     }
     let ps = unsafe { &(*m.meta).params };
+    (ps.kw_count > 0 || ps.kwrest_slot >= 0) && ps.flags & PARAM_NO_KWARGS == 0
+}
+/// al2: builtins that pass their args and th.kw unchanged to call_proc_kw /
+/// call_kw / call_public (Proc#call, Kernel#send, #__send__, #public_send),
+/// registered by core with kwflat_builtin; 0 = free slot.
+static KWFLAT_RFNS: [std::sync::atomic::AtomicUsize; 8] = [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
+pub fn kwflat_builtin(f: RFn) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for s in &KWFLAT_RFNS {
+        if s.load(Relaxed) == f as usize || s.compare_exchange(0, f as usize, Relaxed, Relaxed).is_ok() {
+            return;
+        }
+    }
+}
+/// al2: JDRUBY_KWFLAT_PROC=0: define_method bodies / Proc#call get the Hash.
+fn kwflat_proc_on() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("JDRUBY_KWFLAT_PROC").as_deref() != Ok("0"))
+}
+/// al2: may proc `pr` receive flat keywords (compiled body with keyword params)?
+fn proc_kwflat_ok(pr: &RProc) -> bool {
+    if pr.native.is_some() || pr.code.is_none() || pr.meta.is_null() {
+        return false;
+    }
+    let ps = unsafe { &(*pr.meta).params };
     (ps.kw_count > 0 || ps.kwrest_slot >= 0) && ps.flags & PARAM_NO_KWARGS == 0
 }
 pub fn invoke(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Value, kw: bool) -> R {
@@ -504,9 +539,16 @@ pub fn invoke(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Valu
             // the body is a dedicated copy (define_method): give it the
             // method entry so explicit `super` inside it resolves
             let p = m.extra;
+            // al2: flat keywords into a body without keyword params: the Hash
+            if kw && is_proc(p) && crate::args::is_kwflat(args) && !proc_kwflat_ok(rproc(p)) {
+                let _g = root_scope();
+                let (v, k) = crate::args::kwflat_to_args(th, args)?;
+                return invoke(th, recv, me, &v, blk, k);
+            }
             // define_method bodies check arity like lambdas (the block code
-            // itself is lenient)
-            if !kw && m.arity >= 0 && args.len() != m.arity as usize && is_proc(p) && rproc(p).native.is_none() {
+            // itself is lenient); a keyword Hash counts as positional for a
+            // body without keyword params (CRuby)
+            if (!kw || !(is_proc(p) && proc_kwflat_ok(rproc(p)))) && m.arity >= 0 && args.len() != m.arity as usize && is_proc(p) && rproc(p).native.is_none() {
                 return Err(builtin_arity_error(th, m.arity, args.len()));
             }
             if is_proc(p) && rproc(p).home_me != me {
@@ -647,15 +689,24 @@ pub fn method_missing(th: &mut Thread, recv: Value, name: Value, args: &[Value],
 
 /// Expands `CALL_SPLAT` and `CALL_BLOCK_PASS`, then dispatches.
 pub fn send_flags(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: Value, flags: u64, cache: *mut CallCache) -> R {
+    if flags & CALL_SPLAT_LEAD != 0 {
+        return send_splat_lead(th, recv, name, args, blk, flags, cache);
+    }
     if flags & CALL_BLOCK_PASS != 0 && crate::cpx::stats_on() {
         use crate::cpx::{bump, C};
         bump(if blk.is_nil() { C::bp_nil } else if is_proc(blk) { C::bp_proc } else if blk.is_static_sym() { C::bp_symbol } else { C::bp_other });
     }
-    if flags & CALL_SPLAT != 0 && args.len() == 1 && !is_array(args[0]) {
+    if flags & CALL_SPLAT != 0 && !args.is_empty() && !is_array(args[0]) {
         // al1: `f(*x)` passes x itself (lower.rs args): convert like Inst::Splat
+        // (al3: also `f(*x, **h)`: [x, h, marker])
         let _g = root_scope();
         let a0 = root(crate::entry::splat(th, args[0])?);
-        return send_flags(th, recv, name, &[a0], blk, flags, cache);
+        if args.len() == 1 {
+            return send_flags(th, recv, name, &[a0], blk, flags, cache);
+        }
+        let mut v = args.to_vec();
+        v[0] = a0;
+        return send_flags(th, recv, name, &v, blk, flags, cache);
     }
     let blk = if flags & CALL_BLOCK_PASS != 0 { to_block(th, blk)? } else { blk };
     if flags & CALL_SPLAT != 0 && !args.is_empty() && is_array(args[0]) {
@@ -682,6 +733,35 @@ pub fn send_flags(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk
     }
     let flags = fix_kw_flag(args, flags);
     let (a, flags) = strip_empty_kw(args, flags);
+    dispatch(th, recv, name, a, blk, flags & !(CALL_SPLAT | CALL_BLOCK_PASS), cache)
+}
+/// al3: `f(a, b, *x)` / `f(a, ...)` lowered without the combined Array
+/// (lower.rs args, CallFlags::lead): `args` = [lead.., splat operand, rest
+/// (keywords)..], the lead count in the flags (CALL_SPLAT_LEAD). The operand
+/// is converted like `Inst::Splat` (nothing was evaluated after it), then
+/// the arguments go through the splat path as one Vec.
+#[cold]
+#[inline(never)]
+fn send_splat_lead(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: Value, flags: u64, cache: *mut CallCache) -> R {
+    let lead = ((flags >> CALL_LEAD_SHIFT) & 0xff) as usize;
+    let flags = flags & !(CALL_SPLAT_LEAD | (0xff << CALL_LEAD_SHIFT));
+    let _g = root_scope();
+    let sp = args[lead];
+    let sp = if is_array(sp) { sp } else { root(crate::entry::splat(th, sp)?) };
+    let blk = if flags & CALL_BLOCK_PASS != 0 { to_block(th, blk)? } else { blk };
+    let el = ary_ref(sp);
+    let mut v: Vec<Value> = Vec::with_capacity(args.len() - 1 + el.len());
+    v.extend_from_slice(&args[..lead]);
+    v.extend_from_slice(el);
+    v.extend_from_slice(&args[lead + 1..]);
+    root_all(&v);
+    let f0 = flags;
+    let flags = r2k_splat(&mut v, flags);
+    if flags != f0 {
+        root_all(&v);
+    }
+    let flags = fix_kw_flag(&v, flags);
+    let (a, flags) = strip_empty_kw(&v, flags);
     dispatch(th, recv, name, a, blk, flags & !(CALL_SPLAT | CALL_BLOCK_PASS), cache)
 }
 /// A `**h` that turned out empty passes no keywords at all.
@@ -1913,6 +1993,13 @@ pub fn call_proc_full(th: &mut Thread, p: Value, self_: Value, args: &[Value], b
     if !stack_ok(th) {
         return Err(stack_overflow(th));
     }
+    if kw && crate::args::is_kwflat(args) && !proc_kwflat_ok(rproc(p)) {
+        // al2: flat keywords (`yield k: v`) reach only a compiled block body
+        // with keyword params (bind_args); others get the Hash
+        let _g = root_scope();
+        let (v, k) = crate::args::kwflat_to_args(th, args)?;
+        return call_proc_full(th, p, self_, &v, blk, k, _me);
+    }
     if let Some(v) = if kw { r2k_mark(args, kw, p) } else { None } {
         let _g = root_scope();
         root_all(&v);
@@ -1961,8 +2048,52 @@ pub fn yield_(th: &mut Thread, blk: Value, args: &[Value]) -> R {
         return Err(th.raise(vm().c.local_jump_error, "no block given (yield)"));
     }
     sched_tick(th)?;
+    // cpx2: a builtin yielding to a compiled block (9.5k per Rails request;
+    // Array#each spent 75 instructions per element in yield1 + call_proc_full):
+    // the plain case of call_proc_full (a Proc with code, no keywords, no
+    // block argument) inline, one call. `JDRUBY_YIELD_LEAN=0`: off.
+    if blk.is_heap() && is_proc(blk) && yield_lean() {
+        let pr = rproc(blk);
+        if let (None, Some(code)) = (pr.native, pr.code) {
+            if !STACK_CHECK.load(std::sync::atomic::Ordering::Relaxed) && stack_ok(th) {
+                crate::cpx::bump(crate::cpx::C::call_proc);
+                th.kw = false;
+                let self_ = pr.self_;
+                let r = in_compiled(th, |th| unsafe { code(th.head_ptr(), self_, args.len(), args.as_ptr(), Value::NIL, blk) });
+                if !r.is_undef() {
+                    return Ok(r);
+                }
+                return yield_undef(th, blk);
+            }
+        }
+    }
     call_proc(th, blk, args, Value::NIL)
 }
+/// A block body returned UNDEF: the tail of [`call_proc_full`].
+#[cold]
+fn yield_undef(th: &mut Thread, p: Value) -> R {
+    if let Some(t) = pending_throw(th) {
+        if (t.target_proc == p && (t.kind == THROW_RETURN || t.kind == THROW_BREAK)) || (t.kind == THROW_NEXT && t.target_proc.is_nil()) {
+            let v = t.val;
+            th.head.pending = Value::NIL;
+            return Ok(v);
+        }
+    }
+    Err(Exc)
+}
+fn yield_lean() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static V: AtomicU8 = AtomicU8::new(0);
+    match V.load(Relaxed) {
+        0 => {
+            let on = std::env::var("JDRUBY_YIELD_LEAN").map_or(true, |v| v != "0");
+            V.store(1 + on as u8, Relaxed);
+            on
+        }
+        v => v == 2,
+    }
+}
+#[inline]
 pub fn yield1(th: &mut Thread, blk: Value, v: Value) -> R {
     yield_(th, blk, &[v])
 }

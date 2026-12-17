@@ -14,5 +14,5 @@ echo "stdlib: $(bash tools/stdlib_test.sh "$B" 2>&1 | tail -3 | tr '\n' ' ')" >>
 echo "native: $(bash tests/native/run.sh "$B" 2>&1 | tail -1)" >> "$P"
 echo "capi: $(bash tests/capi/run.sh "$B" 2>&1 | tail -1)" >> "$P"
 for i in 1 2 3 4 5; do echo "rails_app $i: $(JD="$B" bash tools/gem_rails_app.sh 2>&1 | grep -E "^fails" | tail -1)" >> "$P"; done
-echo "campaign: $(JD="$B" OUT="$OUT/app_flow" PORT0=28600 bash tools/crash_campaign.sh app_flow "${CAMP:-80}" 12 2>&1 | tail -2 | tr '\n' ' ')" >> "$P"
+echo "campaign: $(JD="$B" OUT="$OUT/app_flow" PORT0=28600 bash tools/crash_campaign.sh app_flow "${CAMP:-80}" 4 2>&1 | tail -2 | tr '\n' ' ')" >> "$P"
 echo done >> "$P"

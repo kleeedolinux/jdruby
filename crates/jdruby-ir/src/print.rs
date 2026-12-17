@@ -55,6 +55,10 @@ fn flags(f: &CallFlags) -> String {
     if f.assign {
         v.push("assign");
     }
+    let lead = format!("lead={}", f.lead);
+    if f.lead != 0 {
+        v.push(&lead);
+    }
     if v.is_empty() {
         String::new()
     } else {

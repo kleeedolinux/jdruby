@@ -21,7 +21,10 @@ const NONE: u32 = u32::MAX;
 const ENTRY_WORDS: usize = std::mem::size_of::<Entry>() / 8;
 const _: () = assert!(std::mem::size_of::<Entry>() == 24);
 /// Entries stored inside the Hash object itself (see `hash_with_capacity`).
-pub const HASH_INLINE_MAX: usize = SMALL;
+#[inline(always)]
+pub fn hash_inline_max() -> usize {
+    small()
+}
 
 /// Storage of a Hash, all inside the GC heap (no malloc, no finalizer):
 ///
@@ -298,7 +301,7 @@ impl HashData {
                 }
             }
         }
-        if self.len() > SMALL {
+        if self.len() > small() {
             self.build_index((self.cap as usize * 2).next_power_of_two());
         }
     }
@@ -312,7 +315,7 @@ impl HashData {
         }
         let i = self.len();
         let mut next = NONE;
-        if !self.idx.is_null() || i >= SMALL {
+        if !self.idx.is_null() || i >= small() {
             // load factor <= 1/2 (obj1 tried <= 1: hash_ops peak -15 MB
             // but lookups +10% time from longer chains; not used)
             if self.idx.is_null() || (i + 1) * 2 > self.mask as usize + 1 {
@@ -360,7 +363,22 @@ impl HashData {
         }
     }
 }
-const SMALL: usize = 8;
+/// al3: tables up to `small()` entries have no index (linear scan of the u32
+/// hashes) and `dup`/`merge`/`with_capacity` copies up to it keep their
+/// entries inside the object: Rails URL option hashes (9-16 entries) were 3
+/// objects per copy (Hash + INT_HBUF + INT_HIDX: ~1.1k of 20.6k objects per
+/// request). JDRUBY_HASH_SMALL=8: the old limit (any value 4..=32).
+#[inline(always)]
+pub(crate) fn small() -> usize {
+    static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let v = V.load(std::sync::atomic::Ordering::Relaxed);
+    if v != 0 {
+        return v;
+    }
+    let v = std::env::var("JDRUBY_HASH_SMALL").ok().and_then(|s| s.parse::<usize>().ok()).map_or(16, |n| n.clamp(4, 32));
+    V.store(v, std::sync::atomic::Ordering::Relaxed);
+    v
+}
 impl Default for HashData {
     fn default() -> Self {
         Self::new()
@@ -563,6 +581,30 @@ pub fn hash_default(th: &mut Thread, h: Value, k: Value) -> R {
         }
     }
     Ok(d.default)
+}
+/// al3: `hash_set` for an internal table never seen by Ruby code (Array#uniq,
+/// #|, #& ...): String keys are stored as is (CRuby ary_add_hash /
+/// rb_hash_add_new_element: no copy+freeze per String element).
+pub fn hash_set_nodup(th: &mut Thread, h: Value, k: Value, v: Value) -> R<()> {
+    if !is_string(k) || is_frozen(k) {
+        return hash_set(th, h, k, v);
+    }
+    let (hc, at) = find(th, h, k)?;
+    let d = &mut rhash(h).h;
+    match at {
+        Some(i) => {
+            d.entries_mut()[i].val = v;
+            d.entry_barrier(i, 1, v);
+        }
+        None => {
+            d.push_raw(k, v, hc);
+            d.live += 1;
+            let i = d.len() - 1;
+            d.entry_barrier(i, 0, k);
+            d.entry_barrier(i, 1, v);
+        }
+    }
+    Ok(())
 }
 pub fn hash_set(th: &mut Thread, h: Value, k: Value, v: Value) -> R<()> {
     if is_frozen(h) {

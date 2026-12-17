@@ -80,3 +80,22 @@ cnt("sub str") { x.sub("b", "c") }
 cnt("gsub re") { x.gsub(/b/, "c") }
 cnt("start_with?") { x.start_with?("a") }
 cnt("delete_prefix miss") { x.delete_prefix("z") }
+# al2: keyword cases (yield / procs / define_method)
+cnt("yield kw to |a, h|") { o.blk { |a, h| a } }
+la2 = lambda { |a, k:| a }
+cnt("lambda.() kw") { la2.(1, k: 2) }
+cnt("proc[] kw **o") { proc { |a, **o| a }[1, k: 2] }
+# al3: Hash copies of 9-16 entries (Rails URL options), dispatch forwarding
+h12 = (1..12).to_h { |i| [:"k#{i}", i] }
+h16 = (1..16).to_h { |i| [:"k#{i}", i] }
+h20 = (1..20).to_h { |i| [:"k#{i}", i] }
+cnt("Hash#dup 12") { h12.dup }
+cnt("Hash#merge 12+2") { h12.merge(a: 1, b: 2) }
+cnt("Hash#dup 16") { h16.dup }
+cnt("Hash#dup 20") { h20.dup }
+cnt("Hash 10 inserts") { g = {}; 10.times { |i| g[i] = i } }
+cnt("Hash#merge! 12 into {}") { {}.merge!(h12) }
+cnt("nil.to_s") { nil.to_s }
+cnt("true.to_s") { true.to_s }
+cnt("Symbol#end_with?") { sym.end_with?("lo") }
+cnt("Symbol#start_with? 2") { sym.start_with?("x", "he") }

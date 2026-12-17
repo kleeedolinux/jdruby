@@ -103,6 +103,42 @@ Run on the box with `tools/gemtest.sh <gem> [version]` (one gem) or
 | debug | 1.11.2 | ok (mkmf, after ruby/debug.h debug inspector in jdruby-capi debug.rs) | (loaded by Rails apps' Gemfile, require "debug/prelude") | not smoked | - | - |
 | pg | 1.7.1 | **fails**: extconf.rb finds no libpq (no headers/packages on the box, not installable here) | - | - | blocker: libpq | - |
 
+## Gem suites + Rails (compat8, 2026-12-17, final binary ~/compat8w/bin6, logs ~/compat8w/logs/final-6)
+
+One frozen binary for every row (`tools/compat8_final.sh 6`; gem home ~/compat8w/gems).
+Gate on it: conform 273/273 x3 tiers, stdlib 182/182, native 26/26, capi 12/12, openssl
+13, rails app fails 0. Crash campaign app_flow 300 at P6: 0 bad, 0 crashes (load 25-48).
+
+| gem / suite | CRuby | compat7 bin4 | **compat8 bin6** | cause of the difference |
+|---|---|---|---|---|
+| nokogiri | 1 F 4 E | 2 F 0 E | 2 F 0 E | (unchanged) |
+| bcrypt / rake / dry-types / minitest | 0 | 0 | 0 | - |
+| msgpack | 475 ex 13 F | 473 ex 13 F | 473 ex **16 F** | NEW, not compat8: al3's `"lit".freeze` lowering does not share the fstring table (unpacker_spec 746/765/790, chat 26366/26394) |
+| oj (SEED=7) | 30 F 18 E | 31 F 19 E | 31 F 19 E | engine checks / Data via RSTRUCT_SET (see compat5) |
+| sqlite3 | 0 F | 1 F | 1 F | TracePoint :c_call from a C-called initialize (runtime) |
+| rspec-support / -expectations / -mocks | 0 / 0 / 2 F | 1 / 0 / 2 | 1 / 0 / 2 | EncodedString split (open) |
+| rspec-core | 38 F | 34 F | **timeout** | forked child of snippet_extractor_spec "end-less method definition" (in_sub_process) never exits: it polls with the result pipes open while the parent waitpids. compat7 bin4 hangs the same way when that file runs alone (`tools/compat8_rspec_one.sh`), its full run happened to pass: open, not a compat8 regression |
+| nio4r x3 | 112 ex 0 F | = | = | - |
+| puma test_puma_server | 0 | 1 F | **0** | IO.pipe(binmode:) fixed; request_body_wait timing passed this run |
+| puma test_integration_cluster | no summary | no summary | 3 F 1 E | runs to the end now |
+| puma test_integration_ssl_session | 0 | 8 E | 8 E | open (timeouts) |
+| Rails 12 components (sqlite3) | see compat7 | AS 1F, AV 12E, AP 3F/3E, AC 1E, AR 1F/2E, RT 1F, AST 1E, ATX 12E | same except **AR 0F/2E** | JDRuby-only: RubyVM (AV render_test 12E, AP exception_wrapper + render_template, AS test_case_test 1F; fail the same way on JRuby), secure_password timing (passed this run) |
+| activerecord PostgreSQL | 0 | 0F 1E | 0F 1E | range_test uses RubyVM::AbstractSyntaxTree directly |
+
+Fixed this round (each with a tests/stdlib/compat8_* or tests/lang/compat8_* case, == CRuby):
+IO.write/binwrite options + open_args, crlf/cr write decorators, write("") on a read-only
+file, Errno::EPIPE with signo on STDOUT (process ends by SIGPIPE when uncaught), IO#pwrite,
+#advise, #pread, #set_encoding_by_bom, #each_codepoint, IO.pipe encodings/binmode,
+set_encoding checks, getc/readchar for multibyte external + internal encodings, IO#reopen
+(to_io, closed, position, close-on-exec, append), IO.read open_args, lineno checks; File
+path functions keep the path's encoding, ASCII-incompatible path -> CompatibilityError;
+Dir#fileno/Dir.fchdir/Dir#seek; IO.popen subclass/encodings/option checks, spawn checks;
+sprintf %s with binary arguments, %c in non-UTF-8 formats, precision too big; IBM437
+transcoder, EUC-JP JIS X 0212 encoding; String#inspect `\x{A4A2}`; String#scan's `$~` for a
+String pattern; Time sub-ns in `-` and round/floor/ceil; String selector ranges, to_f
+`1.e-2`, chomp on UTF-16/32, scrub! on frozen; unpack X*/@/B/H; Ractor `move: true` ->
+Ractor::MovedObject. bootstraptest/test_ractor.rb: CRuby 115/154, JDRuby 72/154 (was 70).
+
 ## Gem suites + fixes (compat6, 2026-12-16, final binary ~/compat6w/bin9)
 
 Private gem home `~/compat6w/gems` (copy of the shared home, extensions rebuilt with the

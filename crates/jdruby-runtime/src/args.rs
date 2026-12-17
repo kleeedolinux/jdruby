@@ -18,6 +18,33 @@ pub fn kwflat_names(v: Value) -> Option<&'static [Value]> {
     if !v.is_static_sym() {
         return None;
     }
+    // cpx3: direct-mapped cache in front of the SipHash map (the map lookup ran
+    // up to four times per keyword call: 1.4% of a Rails request).
+    // JDRUBY_KWFLAT_CACHE=0: map only.
+    let slot = (v.0 ^ (v.0 >> 7) ^ (v.0 >> 15)) as usize & (KWFLAT_FAST_N - 1);
+    let fast = kwflat_fast_on();
+    if fast {
+        let (k, r) = KWFLAT_FAST.with(|c| c[slot].get());
+        if k == v.0 {
+            return r;
+        }
+    }
+    let r = kwflat_names_slow(v);
+    if fast {
+        KWFLAT_FAST.with(|c| c[slot].set((v.0, r)));
+    }
+    r
+}
+const KWFLAT_FAST_N: usize = 64;
+thread_local! {
+    static KWFLAT_FAST: [std::cell::Cell<(u64, Option<&'static [Value]>)>; KWFLAT_FAST_N] = const { [const { std::cell::Cell::new((0, None)) }; KWFLAT_FAST_N] };
+}
+fn kwflat_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JDRUBY_KWFLAT_CACHE").as_deref() != Ok("0"))
+}
+#[inline(never)]
+fn kwflat_names_slow(v: Value) -> Option<&'static [Value]> {
     KWFLAT.with(|c| {
         if let Some(r) = c.borrow().get(&v.0) {
             return *r;
@@ -41,9 +68,14 @@ pub fn kwflat_names(v: Value) -> Option<&'static [Value]> {
 #[inline]
 pub fn is_kwflat(args: &[Value]) -> bool {
     match args.last() {
-        Some(&v) => v.is_static_sym() && kwflat_names(v).is_some() && (args.len() >= 2 || !kwflat_names(v).unwrap().is_empty()),
+        Some(&v) => v.is_static_sym() && kwflat_names(v).is_some_and(|n| args.len() >= 2 || !n.is_empty()),
         None => false,
     }
+}
+/// al2: number of positional args before the flat keywords of `args` (is_kwflat).
+pub fn kwflat_npos(args: &[Value]) -> usize {
+    let n = kwflat_names(args[args.len() - 1]).unwrap().len();
+    args.len() - if n == 0 { 2 } else { 1 + n }
 }
 /// The borrowed `**h` operand as a Hash (nil = none), CRuby's to_hash rules.
 pub fn kw_borrowed(th: &mut Thread, h: Value) -> R<Option<Value>> {
@@ -221,7 +253,9 @@ pub fn bind_args(th: &mut Thread, fr: *mut Frame, meta: &FuncMeta, args: &[Value
     if strict {
         if n < min || !has_rest && n > min + opt {
             let mut msg = arity_msg(n, min, if has_rest { -1 } else { (min + opt) as isize });
-            if ps.kw_required > 0 && kwh.is_none() && kwf.is_none() {
+            // al2: CRuby (vm_args.c argument_arity_error) lists the required
+            // keywords whether or not keywords were passed
+            if ps.kw_required > 0 {
                 let names: Vec<Value> = (0..ps.kw_required as usize).map(|i| Value(unsafe { *ps.kw_names.add(i) })).collect();
                 msg.pop();
                 msg.push_str(&format!("; required keyword{}: {})", if names.len() > 1 { "s" } else { "" }, kw_list_plain(&names)));
@@ -271,7 +305,8 @@ pub fn bind_args(th: &mut Thread, fr: *mut Frame, meta: &FuncMeta, args: &[Value
     // keywords
     let kw_slot = post_slot + post;
     if accepts_kw {
-        let names: Vec<Value> = (0..ps.kw_count as usize).map(|i| Value(unsafe { *ps.kw_names.add(i) })).collect();
+        // cpx3: the callee's keyword names read in place (Value is a transparent u64)
+        let names: &[Value] = if ps.kw_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ps.kw_names as *const Value, ps.kw_count as usize) } };
         let mut missing = Vec::new();
         let empty_kw = kwh.map_or(kwf.is_none(), |h| hash_len(h) == 0);
         let rest_h = if ps.kwrest_slot >= 0 { Some(if fwd && empty_kw { fwd_empty(1) } else { hash_new() }) } else { None };

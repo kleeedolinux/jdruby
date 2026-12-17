@@ -51,15 +51,18 @@ pub const PARAM_SIMPLE: u32 = 8;
 #[repr(C)]
 pub struct FuncMeta {
     pub name: StrRef,
-    pub file: StrRef,
+    /// cg31: the source file, one `StrRef` shared by every function of a
+    /// file (null: unknown). 8 B instead of 16 per function.
+    pub file: *const StrRef,
     pub line: u32,
     pub kind: FuncKind,
     pub params: ParamSpec,
     /// Number of heap-environment slots this function allocates (0 = no env).
+    /// (cg31: next to `flags`, so the struct has no padding: 112 B.)
     pub env_slots: u32,
+    pub flags: u32,
     /// Names of env slots (symbol values), for `binding`/`local_variables`.
     pub env_names: *const u64,
-    pub flags: u32,
     /// Parameter names as symbol values, one per parameter slot in
     /// `ParamSpec` order (req, opt, rest, post, kw, kwrest, block); anonymous
     /// parameters use `*`, `**`, `&`. Null when the compiler did not record
@@ -73,6 +76,8 @@ pub struct FuncMeta {
 }
 /// Function calls `binding`/`eval`-like methods: all locals live in the env.
 pub const FUNC_FULL_ENV: u32 = 1;
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<FuncMeta>() == 112, "FuncMeta layout (cg31): emit.rs %FuncMeta must match");
 /// yj5: the method's `&blk` parameter does not escape (jdruby-ir blkesc.rs):
 /// a frame-allocated block may be bound to it (runtime call.rs `blk_ok`).
 pub const FUNC_BLK_NOESCAPE: u32 = 2;
@@ -195,6 +200,10 @@ pub const CALL_BLOCK_PASS: u64 = 16;
 pub const CALL_ZSUPER: u64 = 32;
 /// Attribute/index assignment (`a.b = v`, `a[i] = v`): result is discarded.
 pub const CALL_ASSIGN: u64 = 64;
+/// al3: with `CALL_SPLAT`: `argv` = [lead args.., splat operand, keywords..];
+/// the lead count is `(flags >> CALL_LEAD_SHIFT) & 0xff` (IR `CallFlags::lead`).
+pub const CALL_SPLAT_LEAD: u64 = 128;
+pub const CALL_LEAD_SHIFT: u64 = 8;
 
 // ---- non-local exits (`jd_rt_throw`) --------------------------------------
 pub const THROW_BREAK: u64 = 1;

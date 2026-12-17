@@ -173,6 +173,11 @@ pub(crate) struct Lower<'pr> {
     attr_args: bool,
     /// al1: the next `args()` may pass literal keywords flat (call(): plain sends only)
     kwflat_next: bool,
+    /// al2: `yield(*x)`: no raw splat operand (yield_frame does not convert non-Arrays)
+    kwflat_nosplat: bool,
+    /// al3: the next `args()` belongs to a plain `Send` (call()): it may use
+    /// the lead + splat operand form (CallFlags::lead)
+    lead_next: bool,
 }
 
 struct Pm {
@@ -215,6 +220,12 @@ fn kwflat_keys(h: &prism::KeywordHashNode<'_>) -> Option<Vec<Vec<u8>>> {
     }
     (!keys.is_empty() && keys.len() <= 16).then_some(keys)
 }
+/// al3: `**local` alone (the keyword part args() passes as is, al1's lone form).
+fn lone_kw_local(n: &Node<'_>) -> bool {
+    n.as_keyword_hash_node().is_some_and(|h| {
+        h.elements().len() == 1 && h.elements().iter().next().and_then(|e| e.as_assoc_splat_node()).and_then(|a| a.value()).is_some_and(|v| v.as_local_variable_read_node().is_some())
+    })
+}
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -246,7 +257,7 @@ fn big_decimal(neg: bool, digits: &[u32]) -> String {
 
 impl<'pr> Lower<'pr> {
     pub fn new(file: &str, caps: Captures, outer: Vec<Vec<String>>) -> Self {
-        Lower { prog: Program { file: file.to_string(), ..Default::default() }, file: file.to_string(), caps, fs: vec![], errs: vec![], outer, void_ctx: false, pm: vec![], warnings: vec![], src_enc: None, sigs: HashMap::new(), pending_hints: 0, fsl_force: false, partial: None, lazy: false, record_defs: false, src: &[], off_base: 0, attr_args: false, kwflat_next: false }
+        Lower { prog: Program { file: file.to_string(), ..Default::default() }, file: file.to_string(), caps, fs: vec![], errs: vec![], outer, void_ctx: false, pm: vec![], warnings: vec![], src_enc: None, sigs: HashMap::new(), pending_hints: 0, fsl_force: false, partial: None, lazy: false, record_defs: false, src: &[], off_base: 0, attr_args: false, kwflat_next: false, kwflat_nosplat: false, lead_next: false }
     }
 
     /// Sets the annotation hints of the next `def` (a lazily lowered def slice).
@@ -456,7 +467,7 @@ impl<'pr> Lower<'pr> {
             kind,
             line,
             parent,
-            params: Params::default(),
+            params: Default::default(),
             nregs: 0,
             env_slots: vec![],
             full_env: false,
@@ -786,7 +797,7 @@ impl<'pr> Lower<'pr> {
         let n = slots.len() as u32;
         pr.names = slots.iter().map(|(nm, _, _)| nm.as_ref().map(|x| lossy(x)).unwrap_or_default()).collect();
         self.t().f.nregs = self.t().f.nregs.max(n);
-        self.t().f.params = pr;
+        self.t().f.params = pr.into();
         let mut vars = vec![];
         // repeated `_`-names (`def m(_, _)`): the first is the local, later ones live in
         // hidden locals that a bare `super` passes on (dup_param_name)
@@ -936,7 +947,7 @@ impl<'pr> Lower<'pr> {
                 let pr = Params { req: 1, ..Default::default() };
                 self.bind_slots(pr, vec![(Some(b"%it".to_vec()), true, None)]);
                 // `it` is an anonymous parameter: proc { it }.parameters == [[:opt]]
-                self.t().f.params.names[0] = String::new();
+                std::sync::Arc::make_mut(&mut self.t().f.params).names[0] = String::new();
             }
             _ => {}
         }
@@ -1512,6 +1523,10 @@ impl<'pr> Lower<'pr> {
                     self.errs.push(Diagnostic::new(&self.file, line, loc.start_column(), "Invalid yield".to_string()));
                     return self.nil();
                 }
+                // al2: flat literal keywords for yield too (call.rs call_proc_full
+                // converts for blocks without keyword params)
+                self.kwflat_next = crate::kwflat_on() && crate::kwflat_yield_on();
+                self.kwflat_nosplat = true;
                 let a = self.args(y.arguments(), None);
                 let d = self.reg();
                 self.emit(Inst::Yield { dst: d, args: a.regs, flags: a.flags });
@@ -1706,7 +1721,17 @@ impl<'pr> Lower<'pr> {
         if parts.iter().count() == 1 {
             // CRuby/prism: a lone interpolation is appended to an empty literal in the
             // source encoding ("#{x}" has the source encoding when x is ASCII-only)
-            regs.push(self.empty_src_str());
+            // al3: StrConcat only reads it: an interned frozen "" (no String
+            // per evaluation) unless the source has another encoding
+            if crate::interp_frozen_on() && self.src_enc_other().is_none() {
+                let id = self.prog.str(b"");
+                let dst = self.reg();
+                let binary = self.src_binary();
+                self.emit(Inst::Str { dst, s: id, binary, frozen: true });
+                regs.push(dst);
+            } else {
+                regs.push(self.empty_src_str());
+            }
         }
         for p in parts.iter() {
             let r = if let Some(e) = p.as_embedded_statements_node() {
@@ -2302,6 +2327,9 @@ impl<'pr> Lower<'pr> {
     fn args(&mut self, a: Option<prism::ArgumentsNode<'pr>>, blk: Option<Node<'pr>>) -> Args {
         let attr_args = std::mem::take(&mut self.attr_args);
         let kwflat = std::mem::take(&mut self.kwflat_next);
+        let kwflat_nosplat = std::mem::take(&mut self.kwflat_nosplat);
+        let lead_next = std::mem::take(&mut self.lead_next);
+        let mut lead_op: Option<Reg> = None;
         let blk_lit = blk.as_ref().map_or(true, |b| b.as_block_node().is_some());
         // al1: the block argument is evaluated without side effects (absent,
         // a literal block, `&local`, anonymous `&`)
@@ -2325,12 +2353,58 @@ impl<'pr> Lower<'pr> {
             // yj8: `f(*a, ...)`: the Splat's fresh copy is the argument array
             // (was an empty Array + Splat copy + concat: two arrays)
             let splat_first = fwd_direct && list.first().is_some_and(|x| x.as_splat_node().is_some());
-            if splat && !splat_first {
+            // al3: `f(a, b, *x)`, `f(a, *x, **h)`, `f(a, ...)` of a plain send:
+            // args [a, b, operand, kw..] + CallFlags::lead (no combined Array;
+            // runtime call.rs send_splat_lead). The operand stays raw when
+            // nothing is evaluated after it (no keyword values, `&local` or no
+            // block), else it is copied by a Splat at its position.
+            let is_sp = |x: &Node<'pr>| x.as_splat_node().is_some() || x.as_forwarding_arguments_node().is_some();
+            let lead_ix = if lead_next && fwd_direct && !attr_args && splat {
+                list.iter().position(|x| is_sp(x)).filter(|&i| {
+                    i > 0 && i < 256
+                        && list[..i].iter().all(|x| x.as_keyword_hash_node().is_none() && !is_sp(x))
+                        && match list.len() - i {
+                            1 => true,
+                            2 => list[i].as_splat_node().is_some() && list[i + 1].as_keyword_hash_node().is_some(),
+                            _ => false,
+                        }
+                })
+            } else {
+                None
+            };
+            if splat && !splat_first && lead_ix.is_none() {
                 let d = self.reg();
                 self.emit(Inst::Array { dst: d, elems: vec![] });
                 ary = Some(d);
             }
-            for x in &list {
+            for (xi, x) in list.iter().enumerate() {
+                if Some(xi) == lead_ix {
+                    if let Some(s) = x.as_splat_node() {
+                        let src = match s.expression() {
+                            Some(e) => self.expr(&e),
+                            None => self.hidden(x, b"*"),
+                        };
+                        // pure tail: nothing, or a lone `**local` passed as is (below)
+                        let pure_tail = list.len() == xi + 1 || kwflat && lone_kw_local(&list[xi + 1]);
+                        let op = if pure_tail && blk_local {
+                            src
+                        } else {
+                            let sp = self.reg();
+                            self.emit(Inst::Splat { dst: sp, src });
+                            sp
+                        };
+                        lead_op = Some(op);
+                        last = Some(op);
+                    } else {
+                        // `...`: the hidden `*` (always an Array) + `**` + `&`
+                        let src = self.hidden(x, b"*");
+                        lead_op = Some(src);
+                        kw = Some(self.hidden(x, b"**"));
+                        let b = self.hidden(x, b"&");
+                        bk = Some(BlockArg::Pass(b));
+                    }
+                    continue;
+                }
                 if let Some(h) = x.as_keyword_hash_node() {
                     if let Some(keys) = kwflat.then(|| kwflat_keys(&h)).flatten().filter(|_| !splat) {
                         // al1: values in source order, then the marker Symbol
@@ -2374,7 +2448,15 @@ impl<'pr> Lower<'pr> {
                     // al1: `f(*x)` / `f(*x) { }` (plain send, nothing evaluated
                     // after x): x itself is the splat operand; send_flags
                     // converts a non-Array and copies the elements (no Splat copy)
-                    if kwflat && list.len() == 1 && ary.is_none() && blk_lit && crate::kwflat_on() {
+                    if kwflat && !kwflat_nosplat && list.len() == 1 && ary.is_none() && blk_lit && crate::kwflat_on() {
+                        ary = Some(src);
+                        last = Some(src);
+                        continue;
+                    }
+                    // al3: `f(*x, **h)` with h a local (passed as is) and no
+                    // evaluated block: x is the raw operand too (send_flags
+                    // converts a non-Array args[0] followed by keywords)
+                    if lead_next && kwflat && !kwflat_nosplat && xi == 0 && list.len() == 2 && ary.is_none() && blk_local && lone_kw_local(&list[1]) {
                         ary = Some(src);
                         last = Some(src);
                         continue;
@@ -2423,6 +2505,10 @@ impl<'pr> Lower<'pr> {
         }
         if let Some(a) = ary {
             regs = vec![a];
+            flags.splat = true;
+        } else if let Some(op) = lead_op {
+            flags.lead = regs.len() as u8;
+            regs.push(op);
             flags.splat = true;
         }
         if let Some(k) = kw {
@@ -2506,6 +2592,18 @@ impl<'pr> Lower<'pr> {
                 return d;
             }
         }
+        // al3: `'lit'.freeze` / `-'lit'` (ERB templates: every static chunk):
+        // the interned frozen literal (CRuby opt_str_freeze/opt_str_uminus:
+        // no allocation), then the send itself, so a redefined
+        // String#freeze/-@ still runs (the builtins return the receiver)
+        if (name == b"freeze" || name == b"-@") && n.arguments().is_none() && n.block().is_none() && !n.is_safe_navigation() && crate::lit_freeze_on() && self.src_enc_other().is_none() {
+            if let Some(s) = n.receiver().and_then(|r| r.as_string_node()) {
+                let id = self.prog.str(s.unescaped());
+                let dst = self.reg();
+                self.emit(Inst::Str { dst, s: id, binary: s.is_forced_binary_encoding() || (self.src_binary() && !s.is_forced_utf8_encoding()), frozen: true });
+                return self.send(dst, name, vec![]);
+            }
+        }
         let recv_node = n.receiver();
         let recv = match &recv_node {
             Some(r) => self.expr(r),
@@ -2552,7 +2650,8 @@ impl<'pr> Lower<'pr> {
             s.attr_args = attr;
             // al1: flat literal keywords for plain sends (not `new`: Class#new
             // is a builtin, it would rebuild the Hash at once)
-            s.kwflat_next = !attr && name != b"new" && crate::kwflat_on();
+            s.kwflat_next = !attr && (name != b"new" || crate::kwflat_new_on()) && crate::kwflat_on();
+            s.lead_next = !attr && crate::splat_lead_on();
             let a = s.args(n.arguments(), n.block());
             let flags = CallFlags { fcall, vcall, assign: attr, ..a.flags };
             let last = a.last;
@@ -3229,7 +3328,7 @@ impl<'pr> Lower<'pr> {
                 let (func, _) = self.end_fn();
                 self.prog.funcs[func.0 as usize].blocks = vec![];
                 for _ in 1..nf {
-                    let e = Function { name: String::new(), kind: FuncKind::Block, line: 0, parent: None, params: Params::default(), nregs: 0, env_slots: vec![], full_env: false, catches_return: false, blocks: vec![] };
+                    let e = Function { name: String::new(), kind: FuncKind::Block, line: 0, parent: None, params: Default::default(), nregs: 0, env_slots: vec![], full_env: false, catches_return: false, blocks: vec![] };
                     self.prog.funcs.push(e);
                 }
                 for _ in 0..ns {
@@ -3313,7 +3412,7 @@ impl<'pr> Lower<'pr> {
         }
         let loc = n.location();
         let end = d.end_keyword_loc().map_or(loc.end() as u32, |e| e.end() as u32);
-        self.prog.lazy.push(jdruby_ir::LazyDef { func, start: loc.start() as u32, end, line: loc.start_line(), col: loc.start_column() as u32, hints, sig: sigtxt });
+        self.prog.lazy.push(jdruby_ir::LazyDef { func, start: loc.start() as u32, end, line: loc.start_line(), col: loc.start_column() as u32, hints, sig: sigtxt.map(Box::new) });
         let dst = self.reg();
         match recv {
             Some(r) => self.emit(Inst::DefSingletonMethod { dst, recv: r, name, func }),
