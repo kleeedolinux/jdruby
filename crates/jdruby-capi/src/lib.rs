@@ -146,6 +146,8 @@ pub fn init() {
         }
         INITED = true;
     }
+    // Install the optional native I/O wakeup before loading any extensions.
+    misc::init_io_interrupt();
     init_globals();
     unsafe {
         rb_eEncCompatError = path_lookup("Encoding::CompatibilityError").unwrap_or(vm().c.encoding_error);
@@ -157,9 +159,21 @@ pub fn init() {
         rb_mWaitWritable = path_lookup("IO::WaitWritable").unwrap_or(Value::NIL);
         rb_eIOTimeoutError = path_lookup("IO::TimeoutError").unwrap_or(vm().c.io_error);
         rb_cData = vm().c.object;
-        rb_stdin = gvar_raw("$stdin");
-        rb_stdout = gvar_raw("$stdout");
-        rb_stderr = gvar_raw("$stderr");
+        // The C globals belong to the main Ractor even when a different
+        // Ractor is the first to load a native extension.
+        let stdio = |name: &str| vm().globals.get(&intern(name).0).map_or(Value::NIL, |g| g.val);
+        rb_stdin = stdio("$stdin");
+        rb_stdout = stdio("$stdout");
+        rb_stderr = stdio("$stderr");
+        data::rb_gc_register_address(&raw mut rb_stdin);
+        data::rb_gc_register_address(&raw mut rb_stdout);
+        data::rb_gc_register_address(&raw mut rb_stderr);
+        vm().hooks.set_stdio = Some(|index, v| match index {
+            0 => rb_stdin = v,
+            1 => rb_stdout = v,
+            2 => rb_stderr = v,
+            _ => unreachable!(),
+        });
         rb_default_rs = str_from("\n");
         freeze(rb_default_rs);
         rb_rs = rb_default_rs;

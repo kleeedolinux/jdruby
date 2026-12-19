@@ -9,3 +9,4 @@ license.workspace = true
 jdruby-abi.workspace = true
 jdruby-gc.workspace = true
 jdruby-runtime.workspace = true
+libc = "0.2"

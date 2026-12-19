@@ -1,5 +1,9 @@
 # GC latency benchmarks
 
+See [JDGC timing, memory and safety](../../docs/jdgc.md) for the current
+defaults, the comparison with Go and the Rails measurements. The numbered
+rounds below preserve the configuration and results of each earlier build.
+
 * `latency.rb` — builds `LIVE_MB` of long-lived data (linked nodes, arrays of
   arrays, small hashes, ~60-byte strings; one unit is ~640 bytes live in JDGC),
   then runs `ITERS` iterations that allocate short-lived garbage, replace
@@ -8,6 +12,9 @@
   chunk is timed, so a pause shows up as a long iteration in any
   implementation. Prints p50/p99/p999/max iteration time, the longest build
   chunk, and a checksum (must match CRuby).
+* `latency.go` runs the same logical graph and mutations in Go. Compare
+  both checksums before comparing iteration times. The Go pause numbers
+  are upper bounds from `/sched/pauses/total/gc:seconds` histogram buckets.
 * `run.sh <binary> [MB...]` — runs `latency.rb` at 500/2000/4000 MB with
   `JDRUBY_GC_STATS=1` and reports peak RSS.
 * `roots.rb` — loads rubygems and defines `CLASSES` classes (methods, ivars,
@@ -24,11 +31,12 @@ the safepoint, `remset`, `roots` = root providers, `stacks` = conservative
 stack scan, `mark`, `weak`, `sweep` = in-pause sweep work, `clear` = mark
 clearing, `lazy_sweep` = sweeping on allocation slow paths, outside pauses),
 mutator utilisation (1 - pause/wall) and allocation rate.
-Knobs: `JDRUBY_GC_SLICE_US` (slice budget, default 300), `JDRUBY_GC_SLICE_KB`
-(allocation between slices, default 256), `JDRUBY_GC_VERIFY=1`,
-`JDRUBY_GC_OLD_GROWTH`, `JDRUBY_GC_HEAP_MB`, `JDRUBY_GC_YOUNG_MB`.
-
-No Go toolchain is installed on the box, so there is no Go comparison.
+The default incremental work budget is 40 µs (`JDRUBY_GC_SLICE_US`).
+`JDRUBY_GC_SLICE_KB=0` schedules the next slice on an allocation slow
+path. Positive values request a gap in KiB. The `all` distribution
+includes explicit heap walks, labelled `walk` in the breakdown. With
+statistics enabled the histogram covers up to the latest 131,072 pauses.
+Use `JDRUBY_GC_PAUSE_LIMIT_US` to log individual long pauses.
 
 ## Results (box, 32 vCPU shared, load 30-90; release builds)
 

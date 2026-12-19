@@ -4,24 +4,7 @@
 # invalid / incomplete / undefined input is reported exactly like CRuby
 # (error bytes + read-again bytes, step encodings of the conversion path).
 class Encoding
-  class InvalidByteSequenceError
-    def source_encoding_name = @source_encoding_name
-    def destination_encoding_name = @destination_encoding_name
-    def source_encoding = @source_encoding_name && (Encoding.find(@source_encoding_name) rescue nil)
-    def destination_encoding = @destination_encoding_name && (Encoding.find(@destination_encoding_name) rescue nil)
-    def error_bytes = @error_bytes
-    def readagain_bytes = @readagain_bytes
-    def incomplete_input? = @incomplete_input ? true : false
-  end
-
-  class UndefinedConversionError
-    def source_encoding_name = @source_encoding_name
-    def destination_encoding_name = @destination_encoding_name
-    def source_encoding = @source_encoding_name && (Encoding.find(@source_encoding_name) rescue nil)
-    def destination_encoding = @destination_encoding_name && (Encoding.find(@destination_encoding_name) rescue nil)
-    def error_char = @error_char
-  end
-
+  # Error accessors are installed with the Encoding subclasses at startup.
   class Converter
     INVALID_MASK = 0x0f
     INVALID_REPLACE = 0x02
@@ -41,6 +24,21 @@ class Encoding
     DIRECT = [%w[EUC-JP Shift_JIS], %w[Shift_JIS EUC-JP], %w[EUC-JP Windows-31J], %w[Windows-31J EUC-JP],
               %w[US-ASCII UTF-8], %w[UTF-8 US-ASCII]].freeze
     private_constant :DIRECT
+    # Next conversion step on the route to UTF-8. The reverse route uses
+    # the same intermediate encodings in the opposite order.
+    VIA = {
+      "IBM037" => "ISO-8859-1",
+      "ISO-2022-JP" => "stateless-ISO-2022-JP",
+      "stateless-ISO-2022-JP" => "EUC-JP",
+      "CP50220" => "CP51932",
+      "CP50221" => "CP51932",
+      "SJIS-DoCoMo" => "UTF8-DoCoMo",
+      "SJIS-KDDI" => "UTF8-KDDI",
+      "SJIS-SoftBank" => "UTF8-SoftBank",
+      "ISO-2022-JP-KDDI" => "stateless-ISO-2022-JP-KDDI",
+      "stateless-ISO-2022-JP-KDDI" => "UTF8-KDDI"
+    }.transform_values(&:freeze).freeze
+    private_constant :VIA
 
     def self.__enc(e, raw = false)
       return e if e.is_a?(Encoding)
@@ -59,10 +57,7 @@ class Encoding
       return nil if e.nil? || e.ascii_compatible?
       n = e.name
       return Encoding::UTF_8 if n.start_with?("UTF-16", "UTF-32")
-      if n == "ISO-2022-JP"
-        return (Encoding.find("stateless-ISO-2022-JP") rescue Encoding::EUC_JP)
-      end
-      nil
+      Encoding.find(VIA[n]) if VIA.key?(n)
     end
 
     def self.__flags(opts)
@@ -94,16 +89,27 @@ class Encoding
 
     def self.__steps(se, de, sname, dname)
       return [] if se.nil? && de.nil?
-      if se.nil? || de.nil? || se == de || se == Encoding::BINARY || de.dummy? && de.name != "ISO-2022-JP" || se.dummy?
+      if se.nil? || de.nil? || se == de ||
+         !Encoding.send(:__converter_available?, se) || !Encoding.send(:__converter_available?, de)
         raise ConverterNotFoundError, "code converter not found (#{sname} to #{dname})"
       end
-      if de == Encoding::BINARY
-        raise ConverterNotFoundError, "code converter not found (#{sname} to #{dname})" unless se == Encoding::US_ASCII
-        return [[se, de]]
+      left, right = [se], [de]
+      [left, right].each do |route|
+        while VIA.key?(route.last.name)
+          route << Encoding.find(VIA.fetch(route.last.name))
+        end
       end
-      u = Encoding::UTF_8
-      return [[se, de]] if se == u || de == u || DIRECT.include?([se.name, de.name])
-      [[se, u], [u, de]]
+      if left.last == right.last
+        while left.size > 1 && right.size > 1 && left[-2] == right[-2]
+          left.pop
+          right.pop
+        end
+        right.pop
+      elsif left.last != Encoding::UTF_8 && right.last != Encoding::UTF_8 &&
+            !DIRECT.include?([left.last.name, right.last.name])
+        left << Encoding::UTF_8
+      end
+      (left + right.reverse).each_cons(2).to_a
     end
 
     def self.__path(steps, flags)
@@ -133,8 +139,8 @@ class Encoding
     def self.search_convpath(src, dst, **opts)
       sn = src.is_a?(Encoding) ? src.name : src.to_str
       dn = dst.is_a?(Encoding) ? dst.name : dst.to_str
-      se = (__enc(src) rescue nil)
-      de = (__enc(dst) rescue nil)
+      se = (__enc(sn) rescue nil)
+      de = (__enc(dn) rescue nil)
       raise ConverterNotFoundError, "code converter not found (#{sn} to #{dn})" if (se.nil? && !sn.empty?) || (de.nil? && !dn.empty?)
       __path(__steps(se, de, se ? se.name : sn, de ? de.name : dn), __flags(opts))
     end
@@ -165,6 +171,9 @@ class Encoding
       @errinfo = [:source_buffer_empty, nil, nil, nil, nil]
       @stash = nil
       @iso_kanji = false
+      @iso_input_kanji = false
+      @source_unit = @se
+      @destination_unit = @de
       @quote_open = false
       @cr = false
       @finished = false
@@ -302,7 +311,7 @@ class Encoding
     private
 
     def __default_replacement
-      if @de.nil? || @de.name.start_with?("UTF-")
+      if @de.nil? || @de.name.start_with?("UTF-") || @de.name == "CESU-8"
         @de.nil? ? "?".encode("US-ASCII") : "�"
       else
         "?".encode("US-ASCII")
@@ -333,12 +342,19 @@ class Encoding
           end
           break
         end
-        kind, a, b = __decode(buf, pos, @steps.empty? ? nil : @steps[0][0])
-        if kind == :incomplete
+        kind, a, b = __decode(buf, pos, @source_unit)
+        if kind == :skip
+          pos += a
+          next
+        elsif kind == :incomplete
           if partial
             @partial = buf.byteslice(pos, n - pos)
             pos = n
             result = :source_buffer_empty
+          elsif @flags & INVALID_MASK == INVALID_REPLACE
+            __emit(__repl)
+            pos = n
+            next
           else
             @errinfo = [:incomplete_input, @steps[0][0].name, @steps[0][1].name, buf.byteslice(pos, n - pos), "".b]
             pos = n
@@ -361,6 +377,10 @@ class Encoding
         pos += a
         r = __char(ch)
         if r.is_a?(Array)
+          if @flags & UNDEF_MASK == UNDEF_REPLACE
+            __emit(__repl)
+            next
+          end
           @errinfo = r
           result = :undefined_conversion
           break
@@ -394,7 +414,11 @@ class Encoding
 
     def __repl
       return @replacement.b if @de.nil? || @de == Encoding::BINARY
-      @replacement.encode(@de).b
+      if @de.name == "ISO-2022-JP" || @de == Encoding::UTF_16 || @de == Encoding::UTF_32
+        @replacement.encode(Encoding::UTF_8).each_char.map { |c| __enc_char(c, @de) || "?".b }.join.b
+      else
+        @replacement.encode(@de).b
+      end
     rescue EncodingError
       "?".b
     end
@@ -403,20 +427,18 @@ class Encoding
     def __char(ch)
       return __decorate_out(__decorate_in(ch)) if @steps.empty?
       s0, d0 = @steps[0]
-      # to UTF-8 (or straight to the destination for a direct/single step)
-      if @steps.size == 1
-        u = __to_utf8(ch, s0)
-        return [:undefined_conversion, s0.name, d0.name, ch, "".b] if u.nil?
-        u = __decorate_in(u)
-        return __from_utf8(u, d0, s0)
-      end
-      u = __to_utf8(ch, s0)
-      return [:undefined_conversion, s0.name, d0.name, ch, "".b] if u.nil?
+      u = __to_utf8(ch, @source_unit)
+      return [:undefined_conversion, __label(s0), __label(d0), ch, "".b] if u.nil?
       u = __decorate_in(u)
-      __from_utf8(u, @steps[1][1], Encoding::UTF_8)
+      __from_utf8(u, @de, @steps.last.first)
     end
 
     def __to_utf8(ch, enc)
+      if enc.name == "ISO-2022-JP"
+        return ch.dup.force_encoding(Encoding::UTF_8) unless @iso_input_kanji
+        ch = [ch.getbyte(0) | 0x80, ch.getbyte(1) | 0x80].pack("CC")
+        enc = Encoding::EUC_JP
+      end
       return ch.dup.force_encoding(Encoding::UTF_8) if enc == Encoding::UTF_8 || enc.name == "UTF8-MAC"
       return ch.dup.force_encoding(Encoding::UTF_8) if ch.bytesize == 1 && ch.getbyte(0) < 0x80 && enc.ascii_compatible?
       ch.dup.force_encoding(enc).encode(Encoding::UTF_8)
@@ -438,7 +460,16 @@ class Encoding
               piece = __repl
             else
               @pending << out
-              return [:undefined_conversion, @steps.size == 1 ? step_src.name : "UTF-8", de.name, cc.b, "".b]
+              if de.name == "ISO-2022-JP" || de.name == "stateless-ISO-2022-JP"
+                begin
+                  failed = cc.encode(Encoding::EUC_JP).b
+                  return [:undefined_conversion, "EUC-JP", "stateless-ISO-2022-JP", failed, "".b]
+                rescue Encoding::UndefinedConversionError
+                  return [:undefined_conversion, "UTF-8", "EUC-JP", cc.b, "".b]
+                end
+              end
+              target = de.name == "IBM037" ? "ISO-8859-1" : __label(de)
+              return [:undefined_conversion, @steps.size == 1 ? __label(step_src) : "UTF-8", target, cc.b, "".b]
             end
           end
           out << __decorate_out(piece)
@@ -453,7 +484,12 @@ class Encoding
       if de.name == "ISO-2022-JP"
         return __iso2022(c)
       end
-      c.encode(de).b
+      if @destination_unit == Encoding::UTF_16 || @destination_unit == Encoding::UTF_32
+        first = c.encode(@destination_unit).b
+        @destination_unit = @destination_unit == Encoding::UTF_16 ? Encoding::UTF_16BE : Encoding::UTF_32BE
+        return first
+      end
+      c.encode(@destination_unit).b
     rescue EncodingError
       nil
     end
@@ -526,12 +562,17 @@ class Encoding
               "#{eb.b.inspect} on #{sn}"
             end
       e = InvalidByteSequenceError.new(msg)
-      e.instance_variable_set(:@source_encoding_name, sn)
-      e.instance_variable_set(:@destination_encoding_name, dn)
+      e.instance_variable_set(:@source_encoding_name, sn.b)
+      e.instance_variable_set(:@destination_encoding_name, dn.b)
       e.instance_variable_set(:@error_bytes, eb.b)
-      e.instance_variable_set(:@readagain_bytes, (ra || "").b)
+      e.instance_variable_set(:@readagain_bytes, ra.b) if ra && !ra.empty?
       e.instance_variable_set(:@incomplete_input, st == :incomplete_input)
       e
+    end
+
+    def __label(enc)
+      n = enc.name
+      n.start_with?("Windows-125", "mac") ? n.upcase : n
     end
 
     def __undef_error(sn, dn, eb)
@@ -541,11 +582,12 @@ class Encoding
       msg = if @steps.size == 1
               "#{what} from #{sn} to #{dn}"
             else
-              "#{what} to #{dn} in conversion from #{([@steps[0][0]] + @steps.map(&:last)).map(&:name).join(' to ')}"
+              path = [@steps[0][0]] + @steps.map(&:last)
+              "#{what} to #{dn} in conversion from #{path.map { |enc| __label(enc) }.join(' to ')}"
             end
       e = UndefinedConversionError.new(msg)
-      e.instance_variable_set(:@source_encoding_name, sn)
-      e.instance_variable_set(:@destination_encoding_name, dn)
+      e.instance_variable_set(:@source_encoding_name, sn.b)
+      e.instance_variable_set(:@destination_encoding_name, dn.b)
       e.instance_variable_set(:@error_char, ch)
       e
     end
@@ -557,14 +599,60 @@ class Encoding
       n = buf.bytesize - pos
       name = enc.name
       case name
-      when "UTF-8", "UTF8-MAC", "CESU-8"
+      when "ISO-2022-JP"
+        if b0 == 0x1b
+          return [:incomplete] if n == 1
+          shift = buf.getbyte(pos + 1)
+          return [:invalid, 1, 1] unless shift == 0x24 || shift == 0x28
+          return [:incomplete] if n == 2
+          suffix = buf.getbyte(pos + 2)
+          return [:invalid, 2, 1] unless suffix == 0x42 || suffix == (shift == 0x24 ? 0x40 : 0x4a)
+          @iso_input_kanji = shift == 0x24
+          return [:skip, 3]
+        end
+        if @iso_input_kanji
+          return [:invalid, 1, 0] unless b0.between?(0x21, 0x7e)
+          __trail(buf, pos, n, 1, 0x21..0x7e)
+        else
+          b0 < 0x80 && b0 != 0x0e && b0 != 0x0f ? [:ok, 1] : [:invalid, 1, 0]
+        end
+      when "stateless-ISO-2022-JP"
+        return [:ok, 1] if b0 < 0x80
+        return [:invalid, 1, 0] unless b0 == 0x90 || b0 == 0x92
+        __trail(buf, pos, n, 2, 0xa1..0xfe)
+      when "UTF-8", "UTF8-MAC"
         __utf8(buf, pos, n, b0)
+      when "CESU-8"
+        return [:invalid, 1, 0] if b0 >= 0xf0
+        if b0 == 0xed && n >= 2 && buf.getbyte(pos + 1).between?(0xa0, 0xaf)
+          [0x80..0xbf, 0xed..0xed, 0xb0..0xbf, 0x80..0xbf].each_with_index do |allowed, idx|
+            i = idx + 2
+            return [:incomplete] if n <= i
+            return [:invalid, i, 1] unless allowed.cover?(buf.getbyte(pos + i))
+          end
+          return [:ok, 6]
+        end
+        __utf8(buf, pos, n, b0)
+      when "UTF-16", "UTF-32"
+        width = name == "UTF-16" ? 2 : 4
+        return [:incomplete] if n < width
+        bom = buf.byteslice(pos, width)
+        @source_unit = case bom
+                       when "\xfe\xff".b then Encoding::UTF_16BE
+                       when "\xff\xfe".b then Encoding::UTF_16LE
+                       when "\x00\x00\xfe\xff".b then Encoding::UTF_32BE
+                       when "\xff\xfe\x00\x00".b then Encoding::UTF_32LE
+                       else return [:invalid, width, 0]
+                       end
+        [:skip, width]
       when "UTF-16LE", "UTF-16BE"
         __utf16(buf, pos, n, name == "UTF-16LE")
       when "UTF-32LE", "UTF-32BE"
         return [:incomplete] if n < 4
         v = buf.byteslice(pos, 4).unpack1(name == "UTF-32LE" ? "L<" : "L>")
         v > 0x10ffff || (0xd800..0xdfff).cover?(v) ? [:invalid, 4, 0] : [:ok, 4]
+      when "ASCII-8BIT"
+        [:ok, 1]
       when "US-ASCII"
         b0 < 0x80 ? [:ok, 1] : [:invalid, 1, 0]
       when "EUC-JP", "eucJP-ms", "CP51932", "EUC-JIS-2004"

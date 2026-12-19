@@ -10,7 +10,6 @@ class TracePoint
   }.freeze
   ALIAS_BITS = { a_call: 8 | 32 | 256, a_return: 16 | 64 | 512 }.freeze
   PROC_EVENTS = 1 | 128 | 256 | 512 | 4096 | 32 | 64
-  @active = []
 
   FILE = __FILE__
   # captured once: user code may stub or remove Thread.current while a TracePoint is on
@@ -23,16 +22,16 @@ class TracePoint
     # untargeted hooks first, each group most recently enabled first
     act = TracePoint.__active
     (act.reject(&:__targeted?) + act.select(&:__targeted?)).each do |tp|
-      tp.__fire(ev, path, line, mid, klass, slf, val, code_line, th)
+      tp.__fire(ev, path, line, mid, code_line, th)
     end
   end
 
   class << self
-    def __active = @active
+    def __active = __jd_trace_points
 
     def __sync
       mask = 0
-      @active.each { |tp| mask |= tp.__mask }
+      __active.each { |tp| mask |= tp.__mask }
       __jd_trace_set(mask, DISPATCH)
     end
 
@@ -45,7 +44,7 @@ class TracePoint
     def stat = {}
 
     def allow_reentry
-      raise RuntimeError, "No need to allow reentrance." unless @active.any?(&:__inside?)
+      raise RuntimeError, "No need to allow reentrance." unless __jd_trace_active?
       old = __jd_trace_in(false)
       begin
         yield
@@ -56,8 +55,8 @@ class TracePoint
 
     def __set_trace_func(pr, thread)
       key = thread || :global
-      @trace_funcs ||= {}
-      if (old = @trace_funcs.delete(key))
+      funcs = __jd_trace_funcs
+      if (old = funcs.delete(key))
         old.disable
       end
       return nil if pr.nil?
@@ -70,7 +69,7 @@ class TracePoint
       tp.instance_variable_set(:@thread, thread)
       tp.enable
       tp.instance_variable_set(:@thread, thread)
-      @trace_funcs[key] = tp
+      funcs[key] = tp
       pr
     end
   end
@@ -92,14 +91,12 @@ class TracePoint
     @mask = mask
     @blk = blk
     @enabled = false
-    @inside = false
     @target = nil
     @target_line = nil
     @thread = nil
   end
 
   def __mask = @mask
-  def __inside? = @inside
 
   def enable(target: nil, target_line: nil, target_thread: :default)
     if target || target_line
@@ -185,7 +182,7 @@ class TracePoint
     x.to_int
   end
 
-  def __fire(ev, path, line, mid, klass, slf, val, code_line, th)
+  def __fire(ev, path, line, mid, code_line, th)
     return if @mask & EVENT_BITS[ev] == 0
     return if @thread && @thread != th
     if @target
@@ -194,52 +191,41 @@ class TracePoint
       return unless code_line == @target[1] || (@target[2] && mid == @target[2] && code_line && code_line > @target[1] && ev != :call && ev != :return)
     end
     return if @target_line && (ev != :line || line != @target_line)
-    saved = [@event, @path, @lineno, @method_id, @defined_class, @self, @value, @inside]
-    @event, @path, @lineno, @method_id, @defined_class, @self, @value = ev, path, line, mid, klass, slf, val
-    @inside = true
-    begin
-      @blk.call(self)
-    ensure
-      @event, @path, @lineno, @method_id, @defined_class, @self, @value, @inside = saved
-    end
+    @blk.call(self)
   end
 
-  def __check
-    raise RuntimeError, "access from outside" unless @inside
-  end
-
-  def event = (__check; @event)
-  def path = (__check; @path)
-  def lineno = (__check; @lineno)
-  def method_id = (__check; @method_id)
-  def callee_id = (__check; @method_id)
-  def defined_class = (__check; @defined_class)
-  define_method(:self) { __check; @self }
+  # A hook can yield to another fiber that observes the same TracePoint.
+  # The active event belongs to the execution context of this callback.
+  def event = __jd_trace_arg(0)
+  def path = __jd_trace_arg(1)
+  def lineno = __jd_trace_arg(2)
+  def method_id = __jd_trace_arg(3)
+  def callee_id = __jd_trace_arg(3)
+  def defined_class = __jd_trace_arg(4)
+  def __receiver = __jd_trace_arg(5)
+  alias_method :self, :__receiver
+  private :__receiver
 
   def binding
-    __check
-    return nil if @event == :c_call || @event == :c_return
+    return nil if event == :c_call || event == :c_return
     __jd_trace_binding
   end
 
   def return_value
-    __check
-    raise RuntimeError, "not supported by this event" unless %i[return c_return b_return].include?(@event)
-    @value
+    raise RuntimeError, "not supported by this event" unless %i[return c_return b_return].include?(event)
+    __jd_trace_arg(6)
   end
 
   def raised_exception
-    __check
-    raise RuntimeError, "not supported by this event" unless @event == :raise || @event == :rescue
-    @value
+    raise RuntimeError, "not supported by this event" unless event == :raise || event == :rescue
+    __jd_trace_arg(6)
   end
 
   def parameters
-    __check
-    case @event
+    case event
     when :call, :return, :c_call, :c_return
-      return [] unless @method_id && @defined_class
-      @defined_class.instance_method(@method_id).parameters
+      return [] unless method_id && defined_class
+      defined_class.instance_method(method_id).parameters
     when :b_call, :b_return
       pr = __jd_trace_proc
       pr ? pr.parameters : []
@@ -249,26 +235,24 @@ class TracePoint
   end
 
   def eval_script
-    __check
-    raise RuntimeError, "not supported by this event" unless @event == :script_compiled
-    @value
+    raise RuntimeError, "not supported by this event" unless event == :script_compiled
+    __jd_trace_arg(6)
   end
 
   def instruction_sequence
-    __check
-    raise RuntimeError, "not supported by this event" unless @event == :script_compiled
+    raise RuntimeError, "not supported by this event" unless event == :script_compiled
     nil
   end
 
   def inspect
-    return(@enabled ? "#<TracePoint:enabled>" : "#<TracePoint:disabled>") unless @inside
-    case @event
+    return(@enabled ? "#<TracePoint:enabled>" : "#<TracePoint:disabled>") unless __jd_trace_active?
+    case event
     when :call, :c_call, :return, :c_return
-      "#<TracePoint:#{@event} '#{@method_id}' #{@path}:#{@lineno}>"
+      "#<TracePoint:#{event} '#{method_id}' #{path}:#{lineno}>"
     when :thread_begin, :thread_end
-      "#<TracePoint:#{@event} #{Thread.current.inspect}>"
+      "#<TracePoint:#{event} #{Thread.current.inspect}>"
     else
-      "#<TracePoint:#{@event} #{@path}:#{@lineno}>"
+      "#<TracePoint:#{event} #{path}:#{lineno}>"
     end
   end
   alias to_s inspect

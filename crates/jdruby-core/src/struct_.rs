@@ -88,7 +88,7 @@ fn has_members(cls: Value) -> bool {
     }
     false
 }
-fn members_of(cls: Value) -> Vec<Value> {
+pub(crate) fn members_of(cls: Value) -> Vec<Value> {
     let mut c = cls;
     while c.is_heap() {
         let m = ivar_get(c, intern("__members__"));

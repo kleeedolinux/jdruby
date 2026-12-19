@@ -421,12 +421,9 @@ fn r_cover(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 fn r_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let r = rr(s);
     let (b, e, x) = (r.beg, r.end, r.excl);
-    if !is_integer(b) && !(is_float(b) && false) {
-        if b.is_nil() && (is_integer(e) || is_float(e)) {
-            return Err(th.type_error("can't iterate from NilClass"));
-        }
-        if is_float(b) {
-            return Err(th.type_error("can't iterate from Float"));
+    if !is_integer(b) {
+        if is_float(b) || !respond_to(b, sym::SUCC, false) {
+            return Err(th.type_error(format!("can't iterate from {}", class_name(obj_class(b)))));
         }
         return Ok(Value::NIL);
     }

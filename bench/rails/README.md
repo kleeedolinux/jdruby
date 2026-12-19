@@ -1,39 +1,59 @@
-# Rails benchmark harness (bench/rails)
+# Rails benchmark harness
 
-Measures JDRuby against CRuby 4.0.9 (with or without YJIT) on the small real Rails app that
-`tools/gem_rails_app.sh` builds (scaffolds Author + Post, mailer, job, sqlite, propshaft).
-It runs on the AWS box only. Results so far: `findings-2026-12-15.md`.
+The [current measurements](../../docs/jdgc.md) compare JDRuby with CRuby
+4.0.9, with and without YJIT. The fixture is a generated Rails development
+application with Author and Post scaffolds, a mailer, a job, SQLite and
+Propshaft. Run the scripts from a checkout on the benchmark host.
 
-## Files
-- `setup.sh jd|cruby [W]`: builds the app once per implementation. It runs
-  `tools/gem_rails_app.sh` unchanged (rails new, bundle install, generators, db:migrate,
-  test, server smoke) with `W=~/perf1/apps/<impl>`, so you get the same app and the same
-  load client (`$W/logs/load.rb`) as the cmp1 numbers. The setup must end with
-  `fails: 0`. JDRuby sometimes crashes in `bundle install` or a generator (the open
-  SEGV); if that happens, run it again.
-- `run.sh jd|cruby boot|server|test [...]`: the measurements (see below).
-- `perf1_stop.rb`: `run.sh` copies it into `config/initializers/` for server runs. It lets
-  the harness take `GC.stat` snapshots and stop the server cleanly through a control
-  directory. Signals are not an option on JDRuby: SIGINT/SIGTERM kill the process with the
-  default action, so the `JDRUBY_*_STATS` exit reports would be lost.
-- `buckets.py jd|cruby [top]`: groups a `perf report` symbol list into cause buckets and
-  prints the top-N symbols.
+## Preparing the fixtures
 
-## Running (on the box; copy the files to ~/perf1/bench/rails first)
+`setup.sh` runs `tools/gem_rails_app.sh` once per interpreter. It creates
+the app, installs gems, runs generators, migrates the database, runs the
+app tests and exercises the server. Check the logs for `fails: 0` before
+benchmarking. The default work directories are `~/perf1/apps/jd` and
+`~/perf1/apps/cruby`.
+
+```sh
+export JD="$CARGO_TARGET_DIR/release/jdruby"
+export JDRUBY_LIB="$PWD/lib:$HOME/jdruby/stdlib-4.0"
+bash bench/rails/setup.sh jd
+bash bench/rails/setup.sh cruby
 ```
-B="bash tools/boxsh_noext.sh main"
-for f in setup.sh run.sh perf1_stop.rb buckets.py; do $B "mkdir -p ~/perf1/bench/rails; cat > ~/perf1/bench/rails/$f" < bench/rails/$f; done
-$B 'cd ~/perf1 && bash bench/rails/setup.sh jd && bash bench/rails/setup.sh cruby'      # once
-$B 'cd ~/perf1 && bash bench/rails/run.sh jd boot 3'            # rails runner 1, 3 times
-$B 'cd ~/perf1 && bash bench/rails/run.sh jd test'              # rails test
-$B 'cd ~/perf1 && bash bench/rails/run.sh jd server 20 20'      # 20 s warm-up, then 20 s measured
-$B 'cd ~/perf1 && YJIT=1 bash bench/rails/run.sh cruby server 20 20'
+
+## Measuring a single build
+
+```sh
+bash bench/rails/run.sh jd boot 3
+bash bench/rails/run.sh jd test
+bash bench/rails/run.sh jd server 20 20
+YJIT=1 bash bench/rails/run.sh cruby server 20 20
 ```
-Each run prints `result ...` lines: wall time, peak RSS (VmHWM of the process tree),
-req/s, server RSS before the load / after the warm-up / peak / at the end, and the box
-load average. A server run also prints `gcstat window ...`, the `GC.stat` delta over the
-measured window: GC count, GC time, allocated objects per request and per second, and
-`ObjectSpace.count_objects` at the end.
+
+`tools/rails_load.rb` sends four GETs per POST on six persistent connections.
+It measures completed HTTP requests with the monotonic clock and reports
+the median, p95, p99 and maximum across clients. The measured window
+excludes warm-up. For a single run, the first server argument sets the
+duration in seconds and the second sets the warm-up.
+
+`result` includes requests per second, the server process's peak RSS
+(`VmHWM`, in MiB) and the host load average. The server harness installs
+`perf1_stop.rb` to take two snapshots and shut down cleanly for exit statistics.
+The change in `GC.stat` gives collections, GC time and allocation counts
+in the measured window. Each snapshot also calls `ObjectSpace.count_objects`.
+
+## Comparing builds
+
+```sh
+JDRUBY_GC_STATS=1 bash bench/rails/compare.sh target/rails-trials \
+  before="$PREVIOUS/jdruby" after="$CURRENT/jdruby" yjit cruby
+```
+
+Each build gets a separate copy of the application and a separate JIT
+cache. The wrapper checks successful GETs and POSTs, rejects errors,
+primes caches in round zero and rotates the order for each measured round.
+`ROUNDS`, `WARM` and `SECONDS_PER_RUN` default to 3, 20 and 20 respectively.
+Use a fresh destination for each comparison. The per-run `summary`,
+`load.log` and `server.log` files keep the unaggregated measurements.
 
 Every server run starts from the same empty, migrated development DB (snapshot
 `$W/db0`). The load creates posts and `/posts` lists all of them, so without this reset

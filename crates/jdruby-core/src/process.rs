@@ -1,26 +1,111 @@
 //! Processes: Process module, Process::Status, Kernel#system/`/spawn/exec/fork,
 //! IO.popen. Children are started with fork+exec; between the two only
 //! async-signal-safe calls run (all C strings are prepared before fork).
-use crate::io::{io, new_io_fd};
+use crate::io::{io, io_int, io_uint, new_io_fd};
 use crate::sys;
 use crate::util::*;
 use jdruby_runtime::*;
 use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+mod etc;
+
+// glibc passes the initial argc and argv to .init_array constructors. Capture
+// the original argument storage and standard descriptors before Rust replaces
+// missing standard descriptors with /dev/null. No allocations before main.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod startup {
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+    static ARGS: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+    static CAPACITY: AtomicUsize = AtomicUsize::new(0);
+    static ABSENT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn remember(argc: i32, argv: *const *mut libc::c_char, envp: *const *const libc::c_char) {
+        let mut absent = 0;
+        for fd in 0..3 {
+            if libc::fcntl(fd, libc::F_GETFD) < 0 { absent |= 1 << fd; }
+        }
+        ABSENT.store(absent, Relaxed);
+        if argc <= 0 || argv.is_null() || (*argv).is_null() { return; }
+        // Linux puts the argument strings consecutively on the writable
+        // initial stack. Only claim the verified contiguous prefix. Never
+        // extend into the environment or change any argv/envp pointers.
+        let start = *argv;
+        let mut len = 0;
+        for i in 0..argc as usize {
+            let arg = *argv.add(i);
+            if arg.is_null() || arg != start.wrapping_add(len) { break; }
+            let Some(next) = len.checked_add(libc::strlen(arg)).and_then(|n| n.checked_add(1)) else { return };
+            if next > isize::MAX as usize { return; }
+            len = next;
+        }
+        let Some(end) = (start as usize).checked_add(len) else { return };
+        if !envp.is_null() && !(*envp).is_null() {
+            let env = *envp as usize;
+            if (start as usize..end).contains(&env) { return; }
+        }
+        ARGS.store(start as *mut u8, Relaxed);
+        CAPACITY.store(len, Release);
+    }
+    #[used]
+    #[link_section = ".init_array.00102"]
+    static REMEMBER: unsafe extern "C" fn(i32, *const *mut libc::c_char, *const *const libc::c_char) = remember;
+
+    pub(super) fn absent(fd: i32) -> bool {
+        ABSENT.load(Relaxed) & (1 << fd) != 0
+    }
+    pub(super) fn set_title(title: &[u8]) {
+        let capacity = CAPACITY.load(Acquire);
+        let start = ARGS.load(Relaxed);
+        if capacity == 0 || start.is_null() { return; }
+        // SAFETY: remember verified this range at startup. Ruby setters
+        // execute on the VM thread after the CLI has copied its arguments.
+        // This operation cannot yield, call Ruby or run a GC safepoint.
+        let slot = unsafe { std::slice::from_raw_parts_mut(start, capacity) };
+        super::copy_title(slot, title);
+    }
+}
+
+// CRuby's setproctitle uses a 1024 byte temporary buffer including NUL.
+// Clear the old arguments even when replacing a long title with a short one.
+fn copy_title(slot: &mut [u8], title: &[u8]) {
+    let n = title.len().min(1023).min(slot.len().saturating_sub(1));
+    slot[..n].copy_from_slice(&title[..n]);
+    slot[n..].fill(0);
+}
+
+pub(crate) fn set_title(th: &mut Thread, value: Value) -> R {
+    let title = expect_str(th, value)?;
+    if str_bytes(title).contains(&0) {
+        return Err(th.arg_error("string contains null byte"));
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    startup::set_title(str_bytes(title));
+    Ok(title)
+}
+
+pub(crate) fn absent_standard_fd(fd: i32) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    { startup::absent(fd) }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    { unsafe { libc::fcntl(fd, libc::F_GETFD) < 0 } }
+}
 
 extern "C" {
     fn execve(p: *const i8, argv: *const *const i8, envp: *const *const i8) -> i32;
-    fn execvpe(p: *const i8, argv: *const *const i8, envp: *const *const i8) -> i32;
     static environ: *const *const i8;
 }
 
 // ---- Process::Status ------------------------------------------------------------------------
+#[derive(Clone, Copy)]
 pub struct PStatus {
     pub pid: i32,
     pub st: i32,
+    error: i32,
 }
 impl Payload for PStatus {
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(PStatus { pid: self.pid, st: self.st }))
+        Some(Box::new(*self))
     }
 }
 fn ps(v: Value) -> (i32, i32) {
@@ -30,7 +115,10 @@ fn status_class() -> Value {
     const_get_own(vm().c.process, intern("Status")).unwrap()
 }
 pub fn status_new(pid: i32, st: i32) -> Value {
-    typed_new(status_class(), Kind::Struct, Box::new(PStatus { pid, st }))
+    status_result(pid, st, 0)
+}
+fn status_result(pid: i32, st: i32, error: i32) -> Value {
+    freeze(typed_new(status_class(), Kind::Struct, Box::new(PStatus { pid, st, error })))
 }
 fn exited(st: i32) -> bool {
     st & 0x7f == 0
@@ -41,59 +129,115 @@ fn signaled(st: i32) -> bool {
 fn exitcode(st: i32) -> i32 {
     (st >> 8) & 0xff
 }
-/// Sets `$?` (thread-local in CRuby; global here).
+/// The child status belongs to the Ruby thread. Fibers on the same thread
+/// share it, while a Process::Waiter reaps independently of its creator.
 pub fn set_status(v: Value) {
-    if let Some(g) = vm().globals.get_mut(&intern("$%last_status").0) {
-        g.val = v;
-    }
+    ivar_set_raw(crate::conc::current(), intern("__last_status"), v);
 }
 pub fn last_status() -> Value {
-    gvar_raw("$%last_status")
+    ivar_get(crate::conc::current(), intern("__last_status"))
 }
 fn status_desc(pid: i32, st: i32) -> String {
+    let mut desc = format!("pid {pid}");
     if exited(st) {
-        format!("pid {} exit {}", pid, exitcode(st))
-    } else if signaled(st) {
-        let sig = st & 0x7f;
-        let n = sys::signame(sig).map(|n| format!(" (SIG{})", n)).unwrap_or_default();
-        format!("pid {} SIG{} (signal {}){}", pid, sys::signame(sig).unwrap_or("?"), sig, if st & 0x80 != 0 { " (core dumped)" } else { "" }).replace(&format!(" (signal {}){}", sig, n), &format!(" (signal {})", sig))
-    } else if st & 0xff == 0x7f {
-        format!("pid {} stopped SIG{} (signal {})", pid, sys::signame((st >> 8) & 0xff).unwrap_or("?"), (st >> 8) & 0xff)
-    } else {
-        format!("pid {} status {}", pid, st)
+        desc.push_str(&format!(" exit {}", exitcode(st)));
+    } else if signaled(st) || st & 0xff == 0x7f {
+        let sig = if signaled(st) { st & 0x7f } else {
+            desc.push_str(" stopped");
+            exitcode(st)
+        };
+        if let Some(name) = sys::signame(sig) {
+            desc.push_str(&format!(" SIG{name} (signal {sig})"));
+        } else {
+            desc.push_str(&format!(" signal {sig}"));
+        }
     }
+    if st & 0x80 != 0 { desc.push_str(" (core dumped)"); }
+    desc
 }
 
-/// waitpid; Ok(None) with WNOHANG when nothing exited. Sets `$?`.
-pub fn waitpid(th: &mut Thread, pid: i32, flags: i32) -> R<Option<Value>> {
+/// Return a status without changing $?, as Process::Status.wait does.
+fn wait_status(th: &mut Thread, pid: i32, flags: i32) -> R {
+    let blocking = flags & sys::WNOHANG == 0;
+    if blocking {
+        let scheduler = crate::conc::current_scheduler();
+        if !scheduler.is_nil() && respond_to(scheduler, intern("process_wait"), true) {
+            let status = call_str(th, scheduler, "process_wait", &[fix(pid as i64), fix(flags as i64)])?;
+            if !status.is_nil() && typed::<PStatus>(status).is_none() {
+                return Err(th.type_error(format!("wrong argument type {} (expected Process::Status)", class_name(obj_class(status)))));
+            }
+            return Ok(status);
+        }
+    }
     crate::io::flush_stdout(th);
     let mut st = 0;
-    // A blocking wait polls with WNOHANG and sleeps in the scheduler between tries, so the
-    // other green threads keep running (Rails' test Parallelization: the parent waits for
-    // its workers while its DRb server thread must answer them; it hung forever).
-    let blocking = flags & sys::WNOHANG == 0;
+    // Poll and sleep cooperatively so DRb, pipe readers and other Ruby
+    // threads continue to progress while we wait for a child.
     let mut nap = std::time::Duration::from_micros(200);
-    let r = loop {
-        let r = unsafe { sys::waitpid(pid, &mut st, flags | if blocking { sys::WNOHANG } else { 0 }) };
-        if r < 0 && sys::errno() == 4 {
-            continue;
+    loop {
+        let r = unsafe { sys::waitpid(pid, &mut st, flags | sys::WNOHANG) };
+        match r {
+            -1 => match sys::errno() {
+                libc::EINTR => continue,
+                // Process::Status.wait returns the failed wait result.
+                // Only Process.wait and its aliases turn errno into an exception.
+                e => return Ok(status_result(-1, 0, e)),
+            },
+            0 if blocking => {
+                jdruby_runtime::sched_sleep(th, nap)?;
+                nap = (nap * 2).min(std::time::Duration::from_millis(20));
+            }
+            0 => return Ok(Value::NIL),
+            _ => return Ok(status_new(r, st)),
         }
-        if r == 0 && blocking {
-            jdruby_runtime::sched_sleep(th, nap)?;
-            nap = (nap * 2).min(std::time::Duration::from_millis(20));
-            continue;
-        }
-        break r;
-    };
-    if r < 0 {
-        return Err(crate::exception::raise_errno_at(th, sys::errno(), "", ""));
     }
-    if r == 0 {
+}
+pub fn waitpid(th: &mut Thread, pid: i32, flags: i32) -> R<Option<Value>> {
+    let s = wait_status(th, pid, flags)?;
+    if s.is_nil() {
         return Ok(None);
     }
-    let s = status_new(r, st);
+    if ps(s).0 == -1 {
+        let error = typed::<PStatus>(s).unwrap().error;
+        return Err(crate::exception::raise_errno_at(th, error, "", ""));
+    }
     set_status(s);
     Ok(Some(s))
+}
+fn wait_all(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
+    let _guard = root_scope();
+    let result = root(ary_new(vec![]));
+    set_status(Value::NIL);
+    loop {
+        let status = wait_status(th, -1, 0)?;
+        let pid = ps(status).0;
+        if pid == -1 {
+            let error = typed::<PStatus>(status).unwrap().error;
+            if error != libc::ECHILD { return Err(crate::exception::raise_errno_at(th, error, "", "")); }
+            break;
+        }
+        if pid == 0 { break; }
+        set_status(status);
+        ary_push(result, ary_new(vec![fix(pid as i64), status]));
+    }
+    Ok(result)
+}
+fn detach(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    let _guard = root_scope();
+    let pid = fix(io_int(th, a[0])? as i64);
+    let waiter = const_get_own(vm().c.process, intern("Waiter")).unwrap();
+    let body = root(native_proc(|th, proc, _, _| {
+        let pid = rproc(proc).extra.as_fixnum() as i32;
+        let status = wait_status(th, pid, 0)?;
+        if status.is_nil() || ps(status).0 == -1 {
+            return Ok(Value::NIL);
+        }
+        set_status(status);
+        Ok(status)
+    }, pid, 0, false));
+    let thread = root(call_blk(th, waiter, intern("start"), &[], body)?);
+    call_str(th, thread, "[]=", &[intern("pid"), pid])?;
+    Ok(thread)
 }
 pub fn wait_child(th: &mut Thread, pid: i32, flags: i32) -> R<()> {
     waitpid(th, pid, flags).map(|_| ())
@@ -102,6 +246,7 @@ pub fn wait_child(th: &mut Thread, pid: i32, flags: i32) -> R<()> {
 // ---- spawn ----------------------------------------------------------------------------------
 enum Src {
     Fd(i32),
+    Child(i32),
     Path(CString, i32, u32),
     Close,
 }
@@ -111,30 +256,62 @@ pub struct Spec {
     /// program to exec when it differs from argv[0] (`[cmd, argv0]` form)
     prog: Option<CString>,
     shell: bool,
-    env: Vec<(String, Option<String>)>,
+    env: Vec<(CString, Option<CString>)>,
     unsetenv_others: bool,
     redirs: Vec<(i32, Src)>,
     chdir: Option<CString>,
     pgroup: Option<i32>,
     umask: Option<u32>,
     close_others: bool,
+    limits: Vec<(i32, libc::rlimit)>,
+    uid: Option<u32>,
+    gid: Option<u32>,
     pub exception: bool,
     /// command name for error messages
     pub name: String,
 }
-const META: &[u8] = b"*?{}[]<>()~&|\\$;'`\"\n#=%";
-fn needs_shell(cmd: &str) -> bool {
-    let t = cmd.trim_start();
-    // reserved words / builtins also go through the shell
-    let first = t.split_whitespace().next().unwrap_or("");
-    cmd.bytes().any(|c| META.contains(&c))
-        || matches!(first, "case" | "do" | "done" | "elif" | "else" | "esac" | "fi" | "for" | "if" | "in" | "then" | "until" | "while" | "!" | "{" | "}" | "." | ":" | "break" | "continue" | "eval" | "exec" | "exit" | "export" | "readonly" | "return" | "set" | "shift" | "times" | "trap" | "unset")
+const META: &[u8] = b"*?{}[]<>()~&|\\$;'`\"\n#";
+fn command_words(cmd: &[u8]) -> impl Iterator<Item = &[u8]> {
+    cmd.split(|b| matches!(*b, b' ' | b'\t')).filter(|word| !word.is_empty())
+}
+fn needs_shell(cmd: &[u8]) -> bool {
+    if cmd.iter().any(|c| META.contains(c)) { return true }
+    let first = command_words(cmd).next().unwrap_or_default();
+    // Assignment preceding the command name, or a reserved word / special built-in.
+    first.iter().take_while(|&&c| c != b'/').any(|&c| c == b'=')
+        || matches!(first, b"case" | b"do" | b"done" | b"elif" | b"else" | b"esac" | b"fi" | b"for" | b"if" | b"in" | b"then" | b"until" | b"while" | b"!" | b"." | b":" | b"break" | b"continue" | b"eval" | b"exec" | b"exit" | b"export" | b"readonly" | b"return" | b"set" | b"shift" | b"times" | b"trap" | b"unset")
+}
+fn command_string(th: &mut Thread, v: Value) -> R<CString> {
+    let v = expect_str(th, v)?;
+    CString::new(str_bytes(v).as_slice()).map_err(|_| th.arg_error("string contains null byte"))
+}
+fn id_arg(th: &mut Thread, v: Value, user: bool) -> R<u32> {
+    // process.c accepts names via #to_str and numeric IDs via #to_int.
+    let name = if is_string(v) {
+        Some(v)
+    } else if !is_integer(v) {
+        match call_opt(th, v, sym::TO_STR, &[])? {
+            Some(s) if is_string(s) => Some(s),
+            Some(s) if !s.is_nil() => {
+                let c = class_name(obj_class(v));
+                return Err(th.type_error(format!("can't convert {} to String ({}#to_str gives {})", c, c, class_name(obj_class(s)))));
+            }
+            _ => None,
+        }
+    } else { None };
+    let Some(name) = name else {
+        return io_uint(th, v);
+    };
+    let name = CString::new(str_bytes(name).as_slice()).map_err(|_| th.arg_error("string contains null byte"))?;
+    etc::id_by_name(th, name, user)
 }
 fn fd_of(th: &mut Thread, v: Value) -> R<Option<i32>> {
     if is_integer(v) {
-        return Ok(Some(expect_int(th, v)? as i32));
+        let fd = io_int(th, v)?;
+        if fd < 0 { return Err(th.arg_error("negative file descriptor")); }
+        return Ok(Some(fd));
     }
-    if v.is_static_sym() {
+    if is_symbol(v) {
         return Ok(match sym_str(v) {
             "in" => Some(0),
             "out" => Some(1),
@@ -142,16 +319,55 @@ fn fd_of(th: &mut Thread, v: Value) -> R<Option<i32>> {
             _ => None,
         });
     }
-    if let Some(i) = io(v) {
-        return Ok(Some(i.fd));
-    }
-    if respond_to(v, intern("to_io"), true) {
-        let x = call_str(th, v, "to_io", &[])?;
-        if let Some(i) = io(x) {
-            return Ok(Some(i.fd));
+    let obj = if io(v).is_some() {
+        v
+    } else {
+        match call_opt(th, v, intern("to_io"), &[])? {
+            Some(obj) if !obj.is_nil() => obj,
+            _ => return Ok(None),
         }
+    };
+    let stream = crate::io::io_of(th, obj)?;
+    if stream.wfd >= 0 { return Err(th.arg_error("duplex IO redirection")); }
+    Ok(Some(stream.fd))
+}
+fn path_arg(th: &mut Thread, v: Value) -> R<CString> {
+    let path = crate::io::path_string(th, v)?;
+    Ok(sys::cstr_b(str_bytes(path)))
+}
+fn redirect_source(th: &mut Thread, v: Value, targets: &[i32]) -> R<Src> {
+    if v == intern("close") { return Ok(Src::Close); }
+    if is_array(v) {
+        let items = ary(v).to_vec();
+        if items.len() == 2 && items[0] == intern("child") {
+            let from = fd_of(th, items[1])?.ok_or_else(|| th.arg_error("wrong exec redirect"))?;
+            return Ok(Src::Child(from));
+        }
+        let path = path_arg(th, items.first().copied().unwrap_or(Value::NIL))?;
+        let flags = match items.get(1) {
+            Some(&m) if is_string(m) => crate::io::mode_arg(th, Some(m), None, "r")?.flags,
+            Some(&m) if !m.is_nil() => io_int(th, m)?,
+            _ => sys::O_RDONLY,
+        };
+        let perm = match items.get(2) {
+            Some(&p) if !p.is_nil() => io_uint(th, p)?,
+            _ => 0o644,
+        };
+        return Ok(Src::Path(path, flags, perm));
     }
-    Ok(None)
+    if is_string(v) {
+        let flags = if targets.iter().all(|fd| matches!(fd, 1 | 2)) {
+            sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC
+        } else {
+            sys::O_RDONLY
+        };
+        return Ok(Src::Path(path_arg(th, v)?, flags, 0o644));
+    }
+    match fd_of(th, v)? {
+        Some(fd) => Ok(Src::Fd(fd)),
+        None if is_symbol(v) => Err(th.arg_error(format!("wrong exec redirect symbol: {}", sym_str(v)))),
+        None => Err(th.arg_error("wrong exec redirect action")),
+    }
 }
 /// boolean exec option (nil = false); anything else: CRuby's ArgumentError
 fn bool_opt(th: &mut Thread, v: Value, name: &str) -> R<bool> {
@@ -163,83 +379,30 @@ fn bool_opt(th: &mut Thread, v: Value, name: &str) -> R<bool> {
 }
 fn parse_opts(th: &mut Thread, sp: &mut Spec, h: Value) -> R<()> {
     for (k, v) in hash_pairs(h) {
-        let targets: Vec<i32> = if is_array(k) {
-            let mut t = vec![];
+        let targets = if is_array(k) {
+            let mut fds = vec![];
             for x in ary(k).to_vec() {
-                if let Some(fd) = fd_of(th, x)? {
-                    t.push(fd);
-                }
+                fds.push(fd_of(th, x)?.ok_or_else(|| th.arg_error("wrong exec redirect"))?);
             }
-            t
+            if fds.is_empty() { continue; }
+            fds
         } else {
-            match fd_of(th, k)? {
-                Some(fd) if !(k.is_static_sym() && !matches!(sym_str(k), "in" | "out" | "err")) => vec![fd],
-                _ => vec![],
-            }
+            fd_of(th, k)?.into_iter().collect()
         };
-        if !targets.is_empty() {
-            let src = if v.is_static_sym() && sym_str(v) == "close" {
-                Src::Close
-            } else if is_string(v) || respond_to(v, intern("to_path"), true) && io(v).is_none() {
-                let p = crate::io::path_arg(th, v)?;
-                let fl = if targets[0] == 0 { sys::O_RDONLY } else { sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC };
-                Src::Path(sys::cstr(&p), fl, 0o644)
-            } else if is_array(v) {
-                let items = ary(v).to_vec();
-                if items.first().is_some_and(|x| x.is_static_sym() && sym_str(*x) == "child") {
-                    let fd = fd_of(th, items[1])?.unwrap_or(1);
-                    Src::Fd(-1000 - fd)
-                } else {
-                    let p = crate::io::path_arg(th, items[0])?;
-                    let fl = match items.get(1) {
-                        Some(&m) if is_integer(m) => expect_int(th, m)? as i32,
-                        Some(&m) if is_string(m) => {
-                            let s = str_lossy(m);
-                            match s.trim_end_matches('b') {
-                                "r" => sys::O_RDONLY,
-                                "w" => sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC,
-                                "a" => sys::O_WRONLY | sys::O_CREAT | sys::O_APPEND,
-                                "r+" => sys::O_RDWR,
-                                "w+" => sys::O_RDWR | sys::O_CREAT | sys::O_TRUNC,
-                                _ => sys::O_RDWR | sys::O_CREAT | sys::O_APPEND,
-                            }
-                        }
-                        _ => sys::O_RDONLY,
-                    };
-                    let perm = match items.get(2) {
-                        Some(&p) => expect_int(th, p)? as u32,
-                        None => 0o644,
-                    };
-                    Src::Path(sys::cstr(&p), fl, perm)
-                }
-            } else {
-                match fd_of(th, v)? {
-                    Some(fd) => Src::Fd(fd),
-                    None => return Err(th.arg_error(format!("wrong exec redirect action"))),
-                }
-            };
-            for (n, t) in targets.iter().enumerate() {
-                let s = if n == 0 {
-                    Some(match &src {
-                        Src::Fd(f) => Src::Fd(*f),
-                        Src::Close => Src::Close,
-                        Src::Path(p, f, m) => Src::Path(p.clone(), *f, *m),
-                    })
-                } else {
-                    Some(Src::Fd(-1000 - targets[0]))
-                };
-                sp.redirs.push((*t, s.unwrap()));
+        if let Some(&first) = targets.first() {
+            let src = redirect_source(th, v, &targets)?;
+            let close = matches!(src, Src::Close);
+            sp.redirs.push((first, src));
+            for target in targets.into_iter().skip(1) {
+                sp.redirs.push((target, if close { Src::Close } else { Src::Child(first) }));
             }
             continue;
         }
-        if !k.is_static_sym() {
-            return Err(th.arg_error(format!("wrong exec option")));
+        if !is_symbol(k) {
+            return Err(th.arg_error("wrong exec option"));
         }
         match sym_str(k) {
-            "chdir" => {
-                let p = crate::io::path_arg(th, v)?;
-                sp.chdir = Some(sys::cstr(&p));
-            }
+            "chdir" => sp.chdir = Some(path_arg(th, v)?),
             "unsetenv_others" => sp.unsetenv_others = bool_opt(th, v, "unsetenv_others")?,
             "pgroup" => {
                 sp.pgroup = if v.is_nil() || v == Value::FALSE {
@@ -247,223 +410,376 @@ fn parse_opts(th: &mut Thread, sp: &mut Spec, h: Value) -> R<()> {
                 } else if v == Value::TRUE {
                     Some(0)
                 } else {
-                    let g = expect_int(th, v)?;
+                    let g = io_int(th, v)?;
                     if g < 0 {
                         return Err(th.arg_error(format!("negative process group ID : {}", g)));
                     }
-                    Some(g as i32)
+                    Some(g)
                 };
             }
-            "new_pgroup" => {}
-            "umask" => sp.umask = Some(expect_int(th, v)? as u32),
+            "uid" => {
+                check_id_switch::<true>(th)?;
+                sp.uid = Some(id_arg(th, v, true)?);
+            }
+            "gid" => {
+                check_id_switch::<false>(th)?;
+                sp.gid = Some(id_arg(th, v, false)?);
+            }
+            "umask" => {
+                if is_float(v) && !float_val(v).is_finite() {
+                    return Err(th.range_error(format!("float {} out of range of integer", float_to_s(float_val(v)))));
+                }
+                sp.umask = Some(io_uint(th, v)?);
+            }
             "close_others" => sp.close_others = bool_opt(th, v, "close_others")?,
             "exception" => sp.exception = bool_opt(th, v, "exception")?,
-            "rlimit_core" | "rlimit_cpu" | "rlimit_nofile" | "rlimit_data" | "rlimit_as" | "rlimit_stack" => {}
+            opt if opt.starts_with("rlimit_") => {
+                let (_, resource) = RLIMITS.iter().find(|(name, _)| name.eq_ignore_ascii_case(&opt[7..]))
+                    .ok_or_else(|| th.arg_error(format!("wrong exec option symbol: {opt}")))?;
+                let values = match check_ary(th, v)? {
+                    Some(array) => ary(array).to_vec(),
+                    None => vec![v],
+                };
+                if !(1..=2).contains(&values.len()) { return Err(th.arg_error("wrong exec rlimit option")); }
+                let soft = expect_integer(th, values[0])?;
+                let cur = rlimit_value(th, soft)?;
+                let max = if values.len() == 2 {
+                    let hard = expect_integer(th, values[1])?;
+                    rlimit_value(th, hard)?
+                } else { cur };
+                sp.limits.push((*resource as i32, libc::rlimit { rlim_cur: cur as _, rlim_max: max as _ }));
+            }
             o => return Err(th.arg_error(format!("wrong exec option symbol: {}", o))),
         }
     }
     Ok(())
 }
+fn exec_hash(th: &mut Thread, v: Value) -> R<Option<Value>> {
+    if is_hash(v) { return Ok(Some(v)); }
+    if !v.is_heap() || is_string(v) || is_array(v) { return Ok(None); }
+    match call_opt(th, v, sym::TO_HASH, &[])? {
+        Some(h) if is_hash(h) => Ok(Some(h)),
+        Some(h) if !h.is_nil() => Err(th.type_error(format!("can't convert {} to Hash ({}#to_hash gives {})",
+            class_name(obj_class(v)), class_name(obj_class(v)), class_name(obj_class(h))))),
+        _ => Ok(None),
+    }
+}
+fn parse_env(th: &mut Thread, sp: &mut Spec, env: Value) -> R<()> {
+    sp.env.clear();
+    for (key, value) in hash_pairs(env) {
+        let k = command_string(th, key)?;
+        if k.as_bytes().contains(&b'=') {
+            return Err(th.arg_error(format!("environment name contains a equal : {}", k.to_string_lossy())));
+        }
+        let v = if value.is_nil() { None } else { Some(command_string(th, value)?) };
+        sp.env.push((k, v));
+    }
+    Ok(())
+}
 /// Parses `[env,] command... [,options]` as Kernel#spawn takes it.
 pub fn parse_spawn(th: &mut Thread, a: &[Value]) -> R<Spec> {
+    parse_command(th, a, true)
+}
+fn parse_command(th: &mut Thread, a: &[Value], shell: bool) -> R<Spec> {
+    let _g = root_scope();
     let mut a: Vec<Value> = a.to_vec();
     let mut sp = Spec::default();
     if let Some(&h) = a.last() {
-        if is_hash(h) {
+        if let Some(opts) = exec_hash(th, h)? {
             a.pop();
-            parse_opts(th, &mut sp, h)?;
+            parse_opts(th, &mut sp, root(opts))?;
         }
     }
     if let Some(&h) = a.first() {
-        if is_hash(h) || (!is_string(h) && !is_array(h) && respond_to(h, intern("to_hash"), true)) {
+        if let Some(env) = exec_hash(th, h)? {
             a.remove(0);
-            let h = if is_hash(h) { h } else { call_str(th, h, "to_hash", &[])? };
-            for (k, v) in hash_pairs(h) {
-                let k = expect_string(th, k)?;
-                if k.contains('=') {
-                    return Err(th.arg_error(format!("environment name contains a equal : {}", k)));
-                }
-                if k.contains('\0') {
-                    return Err(th.arg_error("string contains null byte"));
-                }
-                let v = if v.is_nil() { None } else { Some(expect_string(th, v)?) };
-                if v.as_deref().is_some_and(|v| v.contains('\0')) {
-                    return Err(th.arg_error("string contains null byte"));
-                }
-                sp.env.push((k, v));
-            }
+            parse_env(th, &mut sp, root(env))?;
         }
     }
     if a.is_empty() {
         return Err(raise_argc(th, 0, 1, -1));
     }
-    // [cmd, argv0]: an Array or anything with #to_ary
-    if !is_array(a[0]) && !is_string(a[0]) && a[0].is_heap() && respond_to(a[0], intern("to_ary"), true) {
-        a[0] = call(th, a[0], intern("to_ary"), &[])?;
-    }
+    if let Some(array) = check_ary(th, a[0])? { a[0] = root(array); }
     let (prog, argv0) = if is_array(a[0]) {
         let pair = ary(a[0]).to_vec();
         if pair.len() != 2 {
             return Err(th.arg_error("wrong first argument"));
         }
-        let (p, z) = (expect_string(th, pair[0])?, expect_string(th, pair[1])?);
-        if p.contains('\0') || z.contains('\0') {
-            return Err(th.arg_error("string contains null byte"));
-        }
-        (p, Some(z))
+        (command_string(th, pair[0])?, Some(command_string(th, pair[1])?))
     } else {
-        let s = expect_str(th, a[0])?;
-        if str_bytes(s).contains(&0) {
-            return Err(th.arg_error("string contains null byte"));
-        }
-        (str_lossy(s), None)
+        (command_string(th, a[0])?, None)
     };
-    sp.name = prog.clone();
-    if a.len() == 1 && argv0.is_none() {
-        if needs_shell(&prog) {
+    sp.name = prog.to_string_lossy().into_owned();
+    if shell && a.len() == 1 && argv0.is_none() {
+        if needs_shell(prog.as_bytes()) || prog.as_bytes().iter().all(|c| matches!(c, b' ' | b'\t')) {
             sp.shell = true;
-            sp.argv = vec![sys::cstr(&prog)];
+            sp.argv = vec![prog];
         } else {
-            let words: Vec<&str> = prog.split_whitespace().collect();
-            if words.is_empty() {
-                return Err(crate::exception::raise_errno_at(th, 2, "", &prog));
-            }
-            sp.name = words[0].to_string();
-            sp.argv = words.iter().map(|w| sys::cstr(w)).collect();
+            sp.argv = command_words(prog.as_bytes()).map(sys::cstr_b).collect();
+            sp.name = sp.argv[0].to_string_lossy().into_owned();
         }
         return Ok(sp);
     }
-    sp.prog = Some(sys::cstr(&prog));
-    sp.argv.push(sys::cstr(argv0.as_deref().unwrap_or(&prog)));
+    sp.argv.push(argv0.unwrap_or_else(|| prog.clone()));
+    sp.prog = Some(prog);
     for &x in &a[1..] {
-        let s = expect_str(th, x)?;
-        if str_bytes(s).contains(&0) {
-            return Err(th.arg_error("string contains null byte"));
-        }
-        sp.argv.push(sys::cstr_b(str_bytes(s)));
+        sp.argv.push(command_string(th, x)?);
     }
     Ok(sp)
 }
 fn build_env(sp: &Spec) -> Option<Vec<CString>> {
+    use std::os::unix::ffi::OsStrExt;
     if sp.env.is_empty() && !sp.unsetenv_others {
         return None;
     }
-    let mut vars: Vec<(String, String)> = if sp.unsetenv_others { vec![] } else { std::env::vars().collect() };
-    for (k, v) in &sp.env {
-        vars.retain(|(x, _)| x != k);
-        if let Some(v) = v {
-            vars.push((k.clone(), v.clone()));
+    let mut vars = vec![];
+    if !sp.unsetenv_others {
+        for (key, value) in std::env::vars_os() {
+            if sp.env.iter().any(|(k, _)| k.as_bytes() == key.as_bytes()) { continue; }
+            let mut bytes = key.as_bytes().to_vec();
+            bytes.push(b'=');
+            bytes.extend_from_slice(value.as_bytes());
+            vars.push(sys::cstr_b(&bytes));
         }
     }
-    Some(vars.into_iter().map(|(k, v)| sys::cstr(&format!("{}={}", k, v))).collect())
+    for (k, v) in &sp.env {
+        if let Some(v) = v {
+            vars.push(sys::cstr_b(&[k.as_bytes(), b"=", v.as_bytes()].concat()));
+        }
+    }
+    Some(vars)
+}
+/// Like dln_find_exe_r, skip non-executable PATH entries. A path specified
+/// directly (with a slash) goes to exec unchanged, preserving its errno.
+fn find_program(sp: &Spec) -> Option<CString> {
+    use std::os::unix::ffi::OsStrExt;
+    if sp.shell { return None }
+    let prog = sp.prog.as_ref().unwrap_or(&sp.argv[0]);
+    if prog.as_bytes().contains(&b'/') { return Some(prog.clone()) }
+    let inherited = std::env::var_os("PATH");
+    let path = sp.env.iter().find(|(k, _)| k.as_bytes() == b"PATH").and_then(|(_, v)| v.as_ref()).map(|s| s.as_bytes())
+        .or_else(|| inherited.as_ref().map(|s| s.as_bytes())).unwrap_or(b"/bin:/usr/bin");
+    for dir in path.split(|&b| b == b':') {
+        let dir = if dir.is_empty() { b".".as_slice() } else { dir };
+        let name = [dir, b"/", prog.as_bytes()].concat();
+        let candidate = sys::cstr_b(&name);
+        if unsafe { sys::access(candidate.as_ptr(), libc::X_OK) } == 0 &&
+            sys::stat_path_bytes(&name, true).is_ok_and(|s| s.mode & libc::S_IFMT == libc::S_IFREG) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Internal descriptors must never occupy a file number the caller mentions.
+/// This includes both sides of a redirect and the pipe reporting exec errors.
+fn private_fd(sp: &Spec, fd: i32) -> bool {
+    fd >= 3 && !sp.redirs.iter().any(|(target, src)| {
+        *target == fd || matches!(src, Src::Fd(n) | Src::Child(n) if *n == fd)
+    })
+}
+fn duplicate_fd(th: &mut Thread, sp: &Spec, fd: i32) -> R<OwnedFd> {
+    let mut min = 3;
+    loop {
+        let result = unsafe { sys::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) };
+        if result < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "dup")); }
+        let dup = unsafe { OwnedFd::from_raw_fd(result) };
+        if private_fd(sp, result) { return Ok(dup); }
+        min = result + 1;
+    }
+}
+fn move_fd(th: &mut Thread, sp: &Spec, fd: OwnedFd) -> R<OwnedFd> {
+    if private_fd(sp, fd.as_raw_fd()) { Ok(fd) } else { duplicate_fd(th, sp, fd.as_raw_fd()) }
+}
+fn make_pipe(th: &mut Thread, sp: &Spec) -> R<(OwnedFd, OwnedFd)> {
+    crate::io::ownership::drain();
+    let mut fds = [-1; 2];
+    if unsafe { sys::pipe2(fds.as_mut_ptr(), sys::O_CLOEXEC) } < 0 {
+        return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "pipe(2)"));
+    }
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    Ok((move_fd(th, sp, r)?, move_fd(th, sp, w)?))
+}
+/// Resolve :child links before fork. All aliases of one path must refer to
+/// the same open file description, regardless of Hash insertion order.
+fn redirects(th: &mut Thread, sp: &Spec) -> R<(Vec<OwnedFd>, Vec<(i32, i32)>)> {
+    let mut index = std::collections::HashMap::new();
+    for (i, (target, _)) in sp.redirs.iter().enumerate() {
+        if index.insert(*target, i).is_some() {
+            return Err(th.arg_error(format!("fd {target} specified twice")));
+        }
+    }
+    let mut roots = Vec::with_capacity(sp.redirs.len());
+    for (i, (_, src)) in sp.redirs.iter().enumerate() {
+        let mut slot = i;
+        if let Src::Child(first) = src {
+            let mut steps = 0;
+            while let Src::Child(from) = &sp.redirs[slot].1 {
+                if steps >= sp.redirs.len() {
+                    return Err(th.arg_error(format!("cyclic child fd redirection from {first}")));
+                }
+                let Some(&next) = index.get(from) else {
+                    return Err(th.arg_error(format!("child fd {first} is not redirected")));
+                };
+                slot = next;
+                steps += 1;
+            }
+            if matches!(sp.redirs[slot].1, Src::Close) {
+                return Err(th.arg_error(format!("child fd {first} is not redirected")));
+            }
+        }
+        roots.push(slot);
+    }
+    let mut files = Vec::new();
+    let mut sources = Vec::with_capacity(sp.redirs.len());
+    for (target, src) in &sp.redirs {
+        let file = match src {
+            // A self mapping keeps the original open file description.
+            // Child links can safely use it directly: targets are unique.
+            Src::Fd(fd) if fd == target => {
+                sources.push(*fd);
+                continue;
+            }
+            Src::Fd(fd) => duplicate_fd(th, sp, *fd)?,
+            Src::Path(path, flags, mode) => {
+                let fd = crate::io::redirect_fd(th, path.as_bytes(), *flags, *mode)?;
+                move_fd(th, sp, unsafe { OwnedFd::from_raw_fd(fd) })?
+            }
+            Src::Child(_) | Src::Close => {
+                sources.push(-1);
+                continue;
+            }
+        };
+        sources.push(file.as_raw_fd());
+        files.push(file);
+    }
+    let ops = sp.redirs.iter().zip(roots).map(|((target, _), slot)| {
+        let source = match &sp.redirs[slot].1 {
+            Src::Fd(fd) if fd == target => *target,
+            _ => sources[slot],
+        };
+        (*target, source)
+    }).collect();
+    Ok((files, ops))
+}
+/// Prepare pointers and open redirect files before fork. The owned file
+/// descriptors are closed automatically on every error and in the parent.
+struct ExecArgs {
+    _env: Option<Vec<CString>>,
+    envp: Option<Vec<*const i8>>,
+    argv: Vec<*const i8>,
+    program: Option<CString>,
+    _files: Vec<OwnedFd>,
+    ops: Vec<(i32, i32)>,
+    fd_limit: i32,
+}
+impl ExecArgs {
+    fn new(th: &mut Thread, sp: &Spec) -> R<Self> {
+        let (files, ops) = redirects(th, sp)?;
+        let env = build_env(sp);
+        let pointers = |args: &[CString]| args.iter().map(|s| s.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
+        let envp = env.as_ref().map(|e| pointers(e));
+        let mut argv: Vec<*const i8> = pointers(&sp.argv);
+        argv.insert(0, c"sh".as_ptr()); // reserved for ENOEXEC fallback
+        let fd_limit = if sp.close_others { unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(4096, i32::MAX as _) as i32 } else { 0 };
+        Ok(Self { _env: env, envp, argv, program: find_program(sp), _files: files, ops, fd_limit })
+    }
 }
 /// Applies redirections etc. in the child (or in-process for exec). Only raw syscalls.
-unsafe fn child_setup(sp: &Spec) -> i32 {
+unsafe fn child_setup(sp: &Spec, args: &ExecArgs, redirected: &mut usize) -> i32 {
     if let Some(pg) = sp.pgroup {
-        sys::setpgid(0, pg);
-    }
-    // move fd sources out of the way of targets first
-    let mut srcs: Vec<i32> = vec![];
-    for (_, s) in &sp.redirs {
-        srcs.push(match s {
-            Src::Fd(f) if *f >= 0 => {
-                let d = sys::fcntl(*f, 1030 /* F_DUPFD_CLOEXEC */, 100);
-                if d < 0 {
-                    return sys::errno();
-                }
-                d
-            }
-            Src::Path(p, fl, m) => {
-                let d = sys::open(p.as_ptr(), *fl | sys::O_CLOEXEC, *m);
-                if d < 0 {
-                    return sys::errno();
-                }
-                d
-            }
-            _ => -1,
-        });
-    }
-    for (k, (t, s)) in sp.redirs.iter().enumerate() {
-        match s {
-            Src::Close => {
-                sys::close(*t);
-            }
-            Src::Fd(f) if *f <= -1000 => {
-                let from = -1000 - f;
-                sys::dup2(from, *t);
-            }
-            _ => {
-                if sys::dup2(srcs[k], *t) < 0 {
-                    return sys::errno();
-                }
-                sys::set_cloexec(*t, false);
-            }
-        }
+        if sys::setpgid(0, pg) < 0 { return sys::errno(); }
     }
     if sp.close_others {
-        // close_others: true: every fd >= 3 that is not a redirect target closes at
-        // exec (set close-on-exec so the exec-error pipe still works until then)
-        for fd in 3..4096 {
-            if !sp.redirs.iter().any(|(t, _)| *t == fd) {
-                sys::set_cloexec(fd, true);
-            }
+        // Set CLOEXEC before dup2, which clears the bit for all destinations.
+        // The error pipe must stay usable until execve succeeds.
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) < 0 {
+            for fd in 3..args.fd_limit { sys::set_cloexec(fd, true); }
         }
+    }
+    for &(target, from) in &args.ops {
+        if from < 0 {
+            if sys::close(target) < 0 { return sys::errno(); }
+        } else if target == from {
+            // dup2(fd, fd) would leave CLOEXEC set. Failed exec must
+            // leave the IO accessible with that bit cleared.
+            let flags = sys::fcntl(target, sys::F_GETFD);
+            if flags < 0 || sys::fcntl(target, sys::F_SETFD, flags & !sys::FD_CLOEXEC) < 0 {
+                return sys::errno();
+            }
+        } else if sys::dup2(from, target) < 0 {
+            return sys::errno();
+        }
+        *redirected += 1;
     }
     if let Some(d) = &sp.chdir {
         if sys::chdir(d.as_ptr()) < 0 {
-            return sys::errno();
+            // A negative error is specific to chdir. Send it through
+            // the same pipe as exec errors so the parent can name the path.
+            return -sys::errno();
         }
     }
-    if let Some(m) = sp.umask {
-        sys::umask(m);
+    if let Some(m) = sp.umask { sys::umask(m); }
+    for (resource, limit) in &sp.limits {
+        if libc::setrlimit(*resource as _, limit) < 0 { return sys::errno(); }
     }
+    if let Some(gid) = sp.gid {
+        if libc::setgid(gid) < 0 { return sys::errno(); }
+    }
+    if let Some(uid) = sp.uid {
+        if libc::setuid(uid) < 0 { return sys::errno(); }
+    }
+    for fd in 0..=2 { sys::set_nonblock(fd, false); }
     0
 }
-unsafe fn do_exec(sp: &Spec, envp: &Option<Vec<CString>>) -> i32 {
-    let env_ptrs: Option<Vec<*const i8>> = envp.as_ref().map(|e| e.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect());
-    let envp_p = env_ptrs.as_ref().map(|v| v.as_ptr()).unwrap_or(environ);
+unsafe fn do_exec(sp: &Spec, args: &mut ExecArgs) -> i32 {
+    let envp = args.envp.as_ref().map(|v| v.as_ptr()).unwrap_or(environ);
     if sp.shell {
-        let sh = c"/bin/sh";
-        let dash_c = c"-c";
-        let argv = [c"sh".as_ptr(), dash_c.as_ptr(), sp.argv[0].as_ptr(), std::ptr::null()];
-        execve(sh.as_ptr(), argv.as_ptr(), envp_p);
+        // Like proc_exec_sh, report an empty command through the child error
+        // pipe so system returns nil and the parent records status 127.
+        if sp.argv[0].as_bytes().iter().all(|c| matches!(c, b' ' | b'\t' | b'\n')) {
+            return libc::ENOENT;
+        }
+        let argv = [c"sh".as_ptr(), c"-c".as_ptr(), sp.argv[0].as_ptr(), std::ptr::null()];
+        execve(c"/bin/sh".as_ptr(), argv.as_ptr(), envp);
         return sys::errno();
     }
-    let prog = sp.prog.as_ref().unwrap_or(&sp.argv[0]);
-    let rest: Vec<*const i8> = sp.argv.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
-    execvpe(prog.as_ptr(), rest.as_ptr(), envp_p);
-    sys::errno()
-}
-/// [cmdname, argv0] form: argv[0] passed to the program differs from the path.
-fn fix_argv0(sp: &mut Spec, had_pair: bool) {
-    let _ = (sp, had_pair);
+    let Some(prog) = &args.program else { return libc::ENOENT };
+    execve(prog.as_ptr(), args.argv.as_ptr().add(1), envp);
+    let e = sys::errno();
+    if e == libc::ENOEXEC {
+        args.argv[1] = prog.as_ptr();
+        execve(c"/bin/sh".as_ptr(), args.argv.as_ptr(), envp);
+    }
+    e
 }
 /// fork + exec; returns the pid or raises (exec failure is reported through a pipe).
 pub fn spawn_spec(th: &mut Thread, sp: &Spec) -> R<Result<i32, i32>> {
     crate::io::flush_stdout(th);
-    let envp = build_env(sp);
-    let mut ep = [0i32; 2];
-    unsafe { sys::pipe2(ep.as_mut_ptr(), sys::O_CLOEXEC) };
+    let mut args = ExecArgs::new(th, sp)?;
+    let (ep_read, ep_write) = make_pipe(th, sp)?;
     let pid = unsafe { sys::fork() };
     if pid < 0 {
-        return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "fork(2)"));
+        let error = sys::errno();
+        return Err(crate::exception::raise_errno_at(th, error, "", "fork(2)"));
     }
     if pid == 0 {
         unsafe {
-            sys::close(ep[0]);
-            let mut e = child_setup(sp);
+            sys::close(ep_read.as_raw_fd());
+            let mut redirected = 0;
+            let mut e = child_setup(sp, &args, &mut redirected);
             if e == 0 {
-                e = do_exec(sp, &envp);
+                e = do_exec(sp, &mut args);
             }
             let b = e.to_ne_bytes();
-            sys::write(ep[1], b.as_ptr(), 4);
+            while sys::write(ep_write.as_raw_fd(), b.as_ptr(), 4) < 0 && sys::errno() == libc::EINTR {}
             sys::_exit(127);
         }
     }
-    unsafe { sys::close(ep[1]) };
+    drop(ep_write);
+    drop(args);
     let mut b = [0u8; 4];
-    let n = sys::read_fd(ep[0], &mut b);
-    unsafe { sys::close(ep[0]) };
+    let n = sys::read_fd(ep_read.as_raw_fd(), &mut b);
     if n == 4 {
         let e = i32::from_ne_bytes(b);
         let mut st = 0;
@@ -474,6 +790,11 @@ pub fn spawn_spec(th: &mut Thread, sp: &Spec) -> R<Result<i32, i32>> {
     Ok(Ok(pid))
 }
 fn exec_error(th: &mut Thread, e: i32, sp: &Spec) -> Exc {
+    if e < 0 {
+        if let Some(dir) = &sp.chdir {
+            return crate::io::path_error(th, -e, "", dir.as_bytes(), ENC_BINARY);
+        }
+    }
     crate::exception::raise_errno_at(th, e, "", &sp.name)
 }
 pub fn spawn(th: &mut Thread, a: &[Value]) -> R<i32> {
@@ -526,28 +847,24 @@ fn k_system(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 fn k_backtick(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let cmd = expect_str(th, a[0])?;
     let mut sp = parse_spawn(th, &[cmd])?;
-    let mut fds = [0i32; 2];
-    unsafe { sys::pipe2(fds.as_mut_ptr(), sys::O_CLOEXEC) };
-    sp.redirs.push((1, Src::Fd(fds[1])));
+    let (reader, writer) = make_pipe(th, &sp)?;
+    sp.redirs.push((1, Src::Fd(writer.as_raw_fd())));
     let r = spawn_spec(th, &sp)?;
-    unsafe { sys::close(fds[1]) };
+    drop(writer);
     let pid = match r {
         Ok(p) => p,
-        Err(e) => {
-            unsafe { sys::close(fds[0]) };
-            return Err(exec_error(th, e, &sp));
-        }
+        Err(e) => return Err(exec_error(th, e, &sp)),
     };
     let mut out = vec![];
     let mut buf = [0u8; 65536];
     loop {
-        let n = sys::read_fd(fds[0], &mut buf);
+        let n = sys::read_fd(reader.as_raw_fd(), &mut buf);
         if n <= 0 {
             break;
         }
         out.extend_from_slice(&buf[..n as usize]);
     }
-    unsafe { sys::close(fds[0]) };
+    drop(reader);
     waitpid(th, pid, 0)?;
     // compat12: the output is in Encoding.default_external (rb_f_backquote)
     let de = call(th, vm().c.encoding, intern("default_external"), &[])?;
@@ -565,22 +882,46 @@ fn k_syscall(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     }
     let num = expect_int(th, a[0])? as libc::c_long;
     let mut v = [0 as libc::c_long; 6];
+    // Coercion can execute Ruby, resize a prior string, or trigger GC.
+    // Complete it and detach any copy-on-write buffers before taking raw
+    // pointers. No callbacks or allocations may occur from then to syscall.
     for (i, &x) in a[1..].iter().enumerate() {
-        v[i] = if is_string(x) {
-            if is_frozen(x) {
-                return Err(raise_frozen(th, x));
-            }
-            rstr(x).s.as_mut_ptr() as libc::c_long
+        if is_string(x) {
+            crate::string::modify(th, x)?;
         } else {
-            expect_int(th, x)? as libc::c_long
-        };
+            v[i] = expect_int(th, x)? as libc::c_long;
+        }
+    }
+    for &x in &a[1..] {
+        if is_string(x) {
+            crate::string::modify(th, x)?;
+            str_bytes(x).as_mut_slice();
+        }
+    }
+    for (i, &x) in a[1..].iter().enumerate() {
+        if is_string(x) { v[i] = str_bytes(x).as_mut_ptr_raw() as libc::c_long; }
     }
     let r = unsafe { libc::syscall(num, v[0], v[1], v[2], v[3], v[4], v[5]) };
     if r == -1 {
         let e = std::io::Error::last_os_error();
         return Err(crate::exception::raise_errno(th, &e, ""));
     }
-    Ok(Value::fixnum(r as i64))
+    // These syscalls may act on an fd with a live Ruby wrapper. Protect
+    // its replacement even if it denotes the very same regular file.
+    #[cfg(target_arch = "x86_64")]
+    let dup2 = num == libc::SYS_dup2 && v[0] as i32 != v[1] as i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    let dup2 = false;
+    if num == libc::SYS_close {
+        descriptor_replaced(v[0] as i32);
+    } else if num == libc::SYS_dup3 || dup2 {
+        descriptor_replaced(r as i32);
+    }
+    Ok(fix(r as i64))
+}
+fn descriptor_replaced(fd: i32) {
+    crate::io::ownership::forget(fd);
+    jdruby_runtime::sched_fd_closed(fd);
 }
 fn k_exec(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
@@ -590,23 +931,46 @@ fn k_exec(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     }
     let sp = parse_spawn(th, &a)?;
     crate::io::flush_stdout(th);
-    let envp = build_env(&sp);
-    let e = unsafe {
-        let e = child_setup(&sp);
-        if e != 0 { e } else { do_exec(&sp, &envp) }
+    let mut args = ExecArgs::new(th, &sp)?;
+    let saved_dir = if sp.chdir.is_some() {
+        let dir = std::fs::File::open(".").map_err(|e| crate::exception::raise_errno(th, &e, "."))?;
+        Some(move_fd(th, &sp, dir.into())?)
+    } else {
+        None
     };
+    let mut redirected = 0;
+    let e = unsafe {
+        let saved_mask = sp.umask.map(|_| {
+            let mask = sys::umask(0);
+            sys::umask(mask);
+            mask
+        });
+        let setup = child_setup(&sp, &args, &mut redirected);
+        let e = if setup != 0 { setup } else { do_exec(&sp, &mut args) };
+        if let Some(dir) = saved_dir { sys::fchdir(dir.as_raw_fd()); }
+        if let Some(mask) = saved_mask { sys::umask(mask); }
+        e
+    };
+    // A failed Kernel.exec leaves successful redirections in place. Only
+    // touch the registry here, never in the child between fork and exec.
+    for &(target, from) in &args.ops[..redirected] {
+        if target != from { descriptor_replaced(target); }
+    }
     Err(exec_error(th, e, &sp))
 }
 /// Process._fork (3.1+): the raw fork every fork path goes through, so a prepended
 /// override (ActiveSupport::ForkTracker, connection pools) sees each fork.
 fn p_raw_fork(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
+    crate::conc::ractor_before_fork(th)?;
     crate::io::flush_stdout(th);
+    crate::io::ownership::drain();
     let pid = unsafe { sys::fork() };
     if pid < 0 {
         return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "fork(2)"));
     }
     if pid == 0 {
         jdruby_runtime::sched_after_fork();
+        crate::conc::ractor_after_fork();
         crate::misc::signals_after_fork(th)?;
     }
     Ok(fix(pid as i64))
@@ -639,264 +1003,144 @@ fn k_fork(th: &mut Thread, _s: Value, _a: &[Value], b: Value) -> R {
 }
 
 // ---- popen ----------------------------------------------------------------------------------
-fn popen_spec(th: &mut Thread, mut sp: Spec, mode: &str) -> R {
-    let r = mode.starts_with('r') || mode.contains('+');
-    let w = mode.starts_with('w') || mode.contains('+');
-    let mut rp = [-1i32; 2];
-    let mut wp = [-1i32; 2];
-    if r {
-        unsafe { sys::pipe2(rp.as_mut_ptr(), sys::O_CLOEXEC) };
-        sp.redirs.insert(0, (1, Src::Fd(rp[1])));
-    }
-    if w {
-        unsafe { sys::pipe2(wp.as_mut_ptr(), sys::O_CLOEXEC) };
-        sp.redirs.insert(0, (0, Src::Fd(wp[0])));
-    }
-    let res = spawn_spec(th, &sp)?;
-    unsafe {
-        if r {
-            sys::close(rp[1]);
-        }
-        if w {
-            sys::close(wp[0]);
-        }
-    }
-    let pid = match res {
-        Ok(p) => p,
-        Err(e) => {
-            unsafe {
-                if r {
-                    sys::close(rp[0]);
-                }
-                if w {
-                    sys::close(wp[1]);
+/// Own both ends until a fork succeeds. Every failed conversion, pipe or
+/// spawn drops all descriptors, including half of a duplex pair.
+fn popen_spec(th: &mut Thread, class: Value, mut sp: Spec, mode: &crate::io::Mode, fork: bool, b: Value) -> R {
+    if !mode.r && !mode.w { return Err(th.arg_error("invalid access mode")); }
+    let read_pipe = if mode.r { Some(make_pipe(th, &sp)?) } else { None };
+    let write_pipe = if mode.w { Some(make_pipe(th, &sp)?) } else { None };
+    let pid = if fork {
+        // IO.popen("-") goes through Process._fork. In the child, the
+        // caller receives nil and communicates through standard streams.
+        let pid = call(th, vm().c.process, intern("_fork"), &[])?;
+        let pid = io_int(th, pid)?;
+        if pid == 0 {
+            if let Some((_, w)) = read_pipe.as_ref() {
+                if unsafe { sys::dup2(w.as_raw_fd(), 1) } < 0 {
+                    return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "dup2"));
                 }
             }
-            return Err(exec_error(th, e, &sp));
+            if let Some((r, _)) = write_pipe.as_ref() {
+                if unsafe { sys::dup2(r.as_raw_fd(), 0) } < 0 {
+                    return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "dup2"));
+                }
+            }
+            drop(read_pipe);
+            drop(write_pipe);
+            if b.is_nil() { return Ok(Value::NIL); }
+            let code = match yield1(th, b, Value::NIL) {
+                Ok(_) => 0,
+                Err(_) => {
+                    let e = th.pending();
+                    if is_a(e, vm().c.system_exit) {
+                        let s = ivar_get(e, sym::IV_STATUS);
+                        if s.is_fixnum() { s.as_fixnum() as i32 } else { 0 }
+                    } else {
+                        let msg = format!("{}\n", inspect_str(th, e).unwrap_or_default());
+                        let _ = crate::io::write_err(th, msg.as_bytes());
+                        1
+                    }
+                }
+            };
+            crate::io::flush_stdout(th);
+            unsafe { sys::_exit(code) };
         }
+        pid
+    } else {
+        if let Some((_, w)) = read_pipe.as_ref() {
+            sp.redirs.push((1, Src::Fd(w.as_raw_fd())));
+        }
+        if let Some((r, _)) = write_pipe.as_ref() {
+            sp.redirs.push((0, Src::Fd(r.as_raw_fd())));
+        }
+        spawn_spec(th, &sp)?.map_err(|e| exec_error(th, e, &sp))?
     };
-    let (fd, wfd) = match (r, w) {
-        (true, true) => (rp[0], wp[1]),
-        (true, false) => (rp[0], -1),
-        _ => (wp[1], -1),
+    let (fd, wfd) = match (read_pipe, write_pipe) {
+        (Some((r, _)), Some((_, w))) => (r.into_raw_fd(), w.into_raw_fd()),
+        (Some((r, _)), None) => (r.into_raw_fd(), -1),
+        (None, Some((_, w))) => (w.into_raw_fd(), -1),
+        (None, None) => unreachable!(),
     };
-    let v = new_io_fd(vm().c.io, fd, r, w, None);
+    let _g = root_scope();
+    let v = root(new_io_fd(class, fd, mode.r, mode.w, None));
     let i = io(v).unwrap();
     i.wfd = wfd;
+    i.own_descriptors();
+    i.duplex = wfd >= 0;
     i.pid = pid;
     i.sync = true;
-    if mode.contains('b') {
-        i.binmode = true;
-        i.ext_enc = Some(ENC_BINARY);
-    }
-    Ok(v)
-}
-/// IO.popen("-", mode): fork (through Process._fork); the child's stdin/stdout are the
-/// pipe and it gets nil (with a block: runs it with nil, then exits like Kernel#fork).
-fn popen_fork(th: &mut Thread, mode: &str, b: Value) -> R {
-    let r = mode.starts_with('r') || mode.contains('+');
-    let w = mode.starts_with('w') || mode.contains('+');
-    let mut rp = [-1i32; 2];
-    let mut wp = [-1i32; 2];
-    unsafe {
-        if r && sys::pipe2(rp.as_mut_ptr(), sys::O_CLOEXEC) < 0 {
-            return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "pipe(2)"));
-        }
-        if w && sys::pipe2(wp.as_mut_ptr(), sys::O_CLOEXEC) < 0 {
-            return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "pipe(2)"));
-        }
-    }
-    let pid = call(th, vm().c.process, intern("_fork"), &[])?;
-    let pid = expect_int(th, pid)?;
-    if pid == 0 {
-        unsafe {
-            if r {
-                sys::dup2(rp[1], 1);
-                sys::close(rp[0]);
-                sys::close(rp[1]);
-            }
-            if w {
-                sys::dup2(wp[0], 0);
-                sys::close(wp[0]);
-                sys::close(wp[1]);
-            }
-        }
-        if b.is_nil() {
-            return Ok(Value::NIL);
-        }
-        let res = yield1(th, b, Value::NIL);
-        let code = match res {
-            Ok(_) => 0,
-            Err(_) => {
-                let e = th.pending();
-                if is_a(e, vm().c.system_exit) {
-                    let s = ivar_get(e, sym::IV_STATUS);
-                    if s.is_fixnum() { s.as_fixnum() as i32 } else { 0 }
-                } else {
-                    let msg = format!("{}\n", inspect_str(th, e).unwrap_or_default());
-                    let _ = crate::io::write_err(th, msg.as_bytes());
-                    1
-                }
-            }
-        };
-        crate::io::flush_stdout(th);
-        unsafe { sys::_exit(code) };
-    }
-    unsafe {
-        if r {
-            sys::close(rp[1]);
-        }
-        if w {
-            sys::close(wp[0]);
-        }
-    }
-    let (fd, wfd) = match (r, w) {
-        (true, true) => (rp[0], wp[1]),
-        (true, false) => (rp[0], -1),
-        _ => (wp[1], -1),
-    };
-    let v = new_io_fd(vm().c.io, fd, r, w, None);
-    let i = io(v).unwrap();
-    i.wfd = wfd;
-    i.pid = pid as i32;
-    i.sync = true;
-    if mode.contains('b') {
-        i.binmode = true;
-        i.ext_enc = Some(ENC_BINARY);
-    }
-    if b.is_nil() {
-        return Ok(v);
-    }
-    let _g = root_scope();
-    root(v);
-    let res = yield1(th, b, v);
+    i.binmode = mode.bin;
+    i.wnl = mode.wnl;
+    (i.ext_enc, i.int_enc) = crate::io::ext_int_to_encs(mode.ext, mode.int_);
+    if b.is_nil() { return Ok(v); }
+    let result = yield1(th, b, v);
     if io(v).is_some_and(|i| !i.closed) {
         call_str(th, v, "close", &[])?;
     }
-    res
+    result
 }
 pub fn popen_str(th: &mut Thread, cmd: &str, mode: &str) -> R {
-    let sp = parse_spawn(th, &[str_from(cmd)])?;
-    popen_spec(th, sp, mode)
+    let _g = root_scope();
+    let sp = parse_spawn(th, &[root(str_from(cmd))])?;
+    let md = crate::io::mode_arg(th, Some(root(str_from(mode))), None, "r")?;
+    popen_spec(th, vm().c.io, sp, &md, false, Value::NIL)
 }
 pub fn popen(th: &mut Thread, c: Value, a: &[Value], b: Value) -> R {
-    let (a, kw) = kwargs(th, a);
-    check_args(th, &a, 1, 3)?;
-    let mut a = a;
-    let mut env: Option<Value> = None;
-    if is_hash(a[0]) {
-        env = Some(a.remove(0));
+    let _g = root_scope();
+    th.take_kw();
+    let mut argv = a;
+    let mut opts = None;
+    let mut env = None;
+    if argv.len() > 1 {
+        if let Some(h) = exec_hash(th, argv[argv.len() - 1])? {
+            opts = Some(root(h));
+            argv = &argv[..argv.len() - 1];
+        }
     }
-    // a trailing positional Hash is the options Hash: popen(cmd, {err: [:child, :out]})
-    let mut kw = kw;
-    if a.len() >= 2 && kw.is_none() && is_hash(a[a.len() - 1]) {
-        kw = a.pop();
+    if argv.len() > 1 {
+        if let Some(h) = exec_hash(th, argv[0])? {
+            env = Some(root(h));
+            argv = &argv[1..];
+        }
     }
-    let mode = match a.get(1) {
-        Some(&m) if !m.is_nil() => expect_string(th, m)?,
-        _ => match kw_get(th, kw, "mode")? {
-            Some(m) => expect_string(th, m)?,
-            None => "r".into(),
-        },
-    };
-    let mut args: Vec<Value> = vec![];
-    if let Some(e) = env {
-        args.push(e);
-    }
-    if is_array(a[0]) {
-        let items = ary(a[0]).to_vec();
-        let mut items = items;
-        let mut opt = None;
-        if let Some(&h) = items.last() {
-            if is_hash(h) {
-                opt = Some(h);
-                items.pop();
-            }
-        }
-        if let Some(&h) = items.first() {
-            if is_hash(h) {
-                args.push(h);
-                items.remove(0);
-            }
-        }
-        if items.len() == 1 && !is_array(items[0]) {
-            // ["ls"] is an argv, not a shell string
-            let s = expect_string(th, items[0])?;
-            args.push(ary_new(vec![str_from(&s), str_from(&s)]));
-        } else {
-            args.extend(items);
-        }
-        if let Some(h) = opt {
-            args.push(h);
-        }
+    check_args(th, argv, 1, 2)?;
+    // A one-element Array is always argv, even when its name contains spaces.
+    let (mut sp, fork) = if let Some(items) = check_ary(th, argv[0])? {
+        (parse_command(th, &ary(root(items)).to_vec(), false)?, false)
     } else {
-        let s = expect_string(th, a[0])?;
-        if s == "-" {
-            return popen_fork(th, &mode, b);
-        }
-        args.push(a[0]);
-    }
-    if let Some(k) = kw {
-        let h = hash_new();
-        for (k2, v) in hash_pairs(k) {
-            if k2.is_static_sym() && matches!(sym_str(k2), "mode" | "external_encoding" | "internal_encoding" | "encoding" | "binmode" | "textmode" | "autoclose") {
-                continue;
+        let cmd = root(expect_str(th, argv[0])?);
+        if str_bytes(cmd).as_slice() == b"-" { (Spec::default(), true) }
+        else { (parse_spawn(th, &[cmd])?, false) }
+    };
+    if !fork {
+        if let Some(opt) = opts {
+            let exec = root(hash_new());
+            for (k, v) in hash_pairs(opt) {
+                if is_symbol(k) && matches!(sym_str(k), "mode" | "flags" | "external_encoding" | "internal_encoding" | "encoding" |
+                    "binmode" | "textmode" | "autoclose" | "newline" | "universal_newline" | "crlf_newline" | "cr_newline" |
+                    "invalid" | "undef" | "replace" | "fallback") { continue; }
+                hash_set(th, exec, k, v)?;
             }
-            hash_set(th, h, k2, v)?;
+            parse_opts(th, &mut sp, exec)?;
         }
-        if hash_len(h) > 0 {
-            args.push(h);
-        }
+        if let Some(env) = env { parse_env(th, &mut sp, env)?; }
     }
-    let sp = parse_spawn(th, &args)?;
-    let v = popen_spec(th, sp, mode.split(':').next().unwrap_or("r"))?;
-    let _g = root_scope();
-    root(v);
-    // IO subclass receiver: an instance of it (SubIO.popen)
-    if c != vm().c.io && is_a(c, vm().c.class) && hdr(v).class != c {
-        hdr(v).class = c;
-    }
-    // encodings from the mode ("r:EUC-JP:UTF-8") or the IO options, as File.open
-    let mut ext = mode.split_once(':').map(|(_, e)| str_from(e));
-    let mut int = None;
-    if let Some(k) = kw {
-        if let Some(e) = kw_get(th, Some(k), "encoding")?.filter(|e| !e.is_nil()) {
-            ext = Some(e);
-        }
-        if let Some(e) = kw_get(th, Some(k), "external_encoding")?.filter(|e| !e.is_nil()) {
-            ext = Some(e);
-        }
-        if let Some(e) = kw_get(th, Some(k), "internal_encoding")?.filter(|e| !e.is_nil()) {
-            int = Some(e);
-        }
-    }
-    if ext.is_some() || int.is_some() {
-        let e = match ext {
-            Some(e) => e,
-            None => call(th, vm().c.encoding, intern("default_external"), &[])?,
-        };
-        let mut sa = vec![e];
-        sa.extend(int);
-        call(th, v, intern("set_encoding"), &sa)?;
-    }
-    if b.is_nil() {
-        return Ok(v);
-    }
-    let _g = root_scope();
-    root(v);
-    let r = yield1(th, b, v);
-    if io(v).is_some_and(|i| !i.closed) {
-        call_str(th, v, "close", &[])?;
-    }
-    r
+    let mode = crate::io::mode_arg(th, argv.get(1).copied(), opts, "r")?;
+    popen_spec(th, c, sp, &mode, fork, b)
 }
 
 // ---- Process module -------------------------------------------------------------------------
 fn sig_arg(th: &mut Thread, v: Value) -> R<i32> {
     if is_integer(v) {
-        return Ok(expect_int(th, v)? as i32);
+        return io_int(th, v);
     }
-    let s = if v.is_static_sym() { sym_str(v).to_string() } else { expect_string(th, v)? };
+    let s = if is_symbol(v) {
+        sym_str(v).to_string()
+    } else if is_string(v) {
+        str_lossy(v)
+    } else {
+        return Err(th.arg_error("bad signal type"));
+    };
     let (neg, s) = match s.strip_prefix('-') {
         Some(r) => (true, r.to_string()),
         None => (false, s),
@@ -906,29 +1150,274 @@ fn sig_arg(th: &mut Thread, v: Value) -> R<i32> {
         None => Err(th.arg_error(format!("unsupported signal 'SIG{}'", s.trim_start_matches("SIG")))),
     }
 }
+fn p_kill(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    if a.len() < 2 { return Err(raise_argc(th, a.len(), 2, -1)); }
+    let sig = sig_arg(th, a[0])?;
+    for &x in &a[1..] {
+        let pid = io_int(th, x)?;
+        let result = if sig < 0 {
+            let sig = sig.checked_abs().ok_or_else(|| crate::exception::raise_errno_at(th, libc::EINVAL, "", ""))?;
+            unsafe { libc::killpg(pid, sig) }
+        } else {
+            // pid zero targets the caller's process group. The synchronous
+            // Ruby trap shortcut applies only to the caller's actual pid.
+            if pid == std::process::id() as i32 && self_signal(th, sig)? { continue; }
+            unsafe { sys::kill(pid, sig) }
+        };
+        if result < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); }
+    }
+    Ok(usz(a.len() - 1))
+}
 fn p_wait(th: &mut Thread, a: &[Value], two: bool) -> R {
+    check_args(th, a, 0, 2)?;
     let pid = match a.first() {
-        Some(&v) if !v.is_nil() => expect_int(th, v)? as i32,
+        Some(&v) => io_int(th, v)?,
         _ => -1,
     };
     let fl = match a.get(1) {
-        Some(&v) if !v.is_nil() => expect_int(th, v)? as i32,
+        Some(&v) if !v.is_nil() => io_uint(th, v)? as i32,
         _ => 0,
     };
     match waitpid(th, pid, fl)? {
-        None => Ok(Value::NIL),
+        None => { set_status(Value::NIL); Ok(Value::NIL) },
         Some(s) => {
             let p = fix(ps(s).0 as i64);
             Ok(if two { ary_new(vec![p, s]) } else { p })
         }
     }
 }
+/// clock_gettime and clock_getres share clock identifiers and output units.
+/// Keep nanoseconds integral until the final conversion to a float unit.
+pub(crate) fn clock(th: &mut Thread, a: &[Value], resolution: bool) -> R {
+    check_args(th, a, 1, 2)?;
+    let syscall = if resolution { "clock_getres" } else { "clock_gettime" };
+    let err = |th: &mut Thread, e: i32| crate::exception::raise_errno_at(th, e, "", syscall);
+    let posix = |th: &mut Thread, id: i32| -> R<i128> {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let rc = unsafe { if resolution { libc::clock_getres(id, &mut ts) } else { libc::clock_gettime(id, &mut ts) } };
+        if rc < 0 { return Err(err(th, sys::errno())); }
+        Ok(ts.tv_sec as i128 * 1_000_000_000 + ts.tv_nsec as i128)
+    };
+    let ns = if is_symbol(a[0]) {
+        match sym_str(a[0]) {
+            "CLOCK_REALTIME" => posix(th, libc::CLOCK_REALTIME)?,
+            "CLOCK_MONOTONIC" => posix(th, libc::CLOCK_MONOTONIC)?,
+            "CLOCK_PROCESS_CPUTIME_ID" => posix(th, libc::CLOCK_PROCESS_CPUTIME_ID)?,
+            "CLOCK_THREAD_CPUTIME_ID" => posix(th, libc::CLOCK_THREAD_CPUTIME_ID)?,
+            "GETTIMEOFDAY_BASED_CLOCK_REALTIME" => {
+                if resolution { 1000 } else { posix(th, libc::CLOCK_REALTIME)? / 1000 * 1000 }
+            }
+            "TIME_BASED_CLOCK_REALTIME" => {
+                if resolution { 1_000_000_000 } else { unsafe { libc::time(std::ptr::null_mut()) as i128 * 1_000_000_000 } }
+            }
+            "GETRUSAGE_BASED_CLOCK_PROCESS_CPUTIME_ID" => {
+                if resolution {
+                    1000
+                } else {
+                    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } < 0 { return Err(err(th, sys::errno())); }
+                    let (u, s) = (usage.ru_utime, usage.ru_stime);
+                    (u.tv_sec + s.tv_sec) as i128 * 1_000_000_000 + (u.tv_usec + s.tv_usec) as i128 * 1000
+                }
+            }
+            "CLOCK_BASED_CLOCK_PROCESS_CPUTIME_ID" => {
+                if resolution { 1000 } else { posix(th, libc::CLOCK_PROCESS_CPUTIME_ID)? / 1000 * 1000 }
+            }
+            name @ ("TIMES_BASED_CLOCK_MONOTONIC" | "TIMES_BASED_CLOCK_PROCESS_CPUTIME_ID") => {
+                let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as i128;
+                let ticks = if resolution { 1 } else {
+                    let mut t: libc::tms = unsafe { std::mem::zeroed() };
+                    let x = unsafe { libc::times(&mut t) };
+                    if x == -1 { return Err(err(th, sys::errno())); }
+                    if name == "TIMES_BASED_CLOCK_MONOTONIC" { x } else { t.tms_utime + t.tms_stime }
+                };
+                ticks as i128 * 1_000_000_000 / hz
+            }
+            _ => return Err(err(th, libc::EINVAL)),
+        }
+    } else {
+        let id = io_int(th, a[0])?;
+        posix(th, id)?
+    };
+    let unit = arg(a, 1);
+    let name = if unit.is_nil() { "float_second" } else if is_symbol(unit) { sym_str(unit) } else { "" };
+    Ok(match name {
+        "nanosecond" => int_from_i128(ns),
+        "microsecond" => int_from_i128(ns.div_euclid(1000)),
+        "millisecond" => int_from_i128(ns.div_euclid(1_000_000)),
+        "second" => int_from_i128(ns.div_euclid(1_000_000_000)),
+        "float_microsecond" => float_new(ns as f64 / 1e3),
+        "float_millisecond" => float_new(ns as f64 / 1e6),
+        "float_second" => float_new(ns as f64 / 1e9),
+        "hertz" if resolution => float_new(1e9 / ns as f64),
+        _ => {
+            let s = inspect_str(th, unit)?;
+            return Err(th.arg_error(format!("unexpected unit: {}", s)));
+        }
+    })
+}
+fn supplementary_groups() -> Result<Vec<libc::gid_t>, i32> {
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 { return Err(sys::errno()); }
+    let mut gids = vec![0; count as usize];
+    let found = unsafe { libc::getgroups(count, gids.as_mut_ptr()) };
+    if found < 0 { return Err(sys::errno()); }
+    gids.truncate(found as usize);
+    Ok(gids)
+}
+pub(crate) fn group_member(gid: libc::gid_t) -> bool {
+    gid == unsafe { sys::getgid() } || gid == unsafe { sys::getegid() }
+        || supplementary_groups().is_ok_and(|gids| gids.contains(&gid))
+}
+fn groups(th: &mut Thread) -> R {
+    let gids = supplementary_groups().map_err(|e| crate::exception::raise_errno_at(th, e, "", ""))?;
+    Ok(ary_new(gids.into_iter().map(|g| fix(g as i64)).collect()))
+}
+fn group_limit() -> i64 {
+    let n = unsafe { libc::sysconf(libc::_SC_NGROUPS_MAX) };
+    if n > 0 { n as i64 } else { 65536 }
+}
+fn max_groups() -> i64 {
+    let configured = ivar_get(vm().c.process, intern("__maxgroups"));
+    if configured.is_fixnum() { configured.as_fixnum() } else { group_limit() }
+}
+
+// Process::UID and Process::GID have parallel interfaces. On Linux, query
+// the kernel for the saved ID too, including after a direct Sys operation.
+static SWITCHING_UID: AtomicBool = AtomicBool::new(false);
+static SWITCHING_GID: AtomicBool = AtomicBool::new(false);
+const KEEP_ID: u32 = u32::MAX;
+fn check_id_switch<const USER: bool>(th: &mut Thread) -> R<&'static AtomicBool> {
+    let flag = if USER { &SWITCHING_UID } else { &SWITCHING_GID };
+    if flag.load(Ordering::Relaxed) {
+        let what = if USER { "UID" } else { "GID" };
+        return Err(th.runtime_error(format!("can't handle {what} while evaluating block given to Process::UID.switch method")));
+    }
+    Ok(flag)
+}
+fn id_result(th: &mut Thread, rc: i32) -> R<()> {
+    if rc == 0 { Ok(()) } else { Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")) }
+}
+fn ids<const USER: bool>(th: &mut Thread) -> R<(u32, u32, u32)> {
+    let (mut r, mut e, mut s) = (0, 0, 0);
+    let rc = unsafe {
+        if USER { libc::getresuid(&mut r, &mut e, &mut s) }
+        else { libc::getresgid(&mut r, &mut e, &mut s) }
+    };
+    id_result(th, rc)?;
+    Ok((r, e, s))
+}
+fn set_ids<const USER: bool>(th: &mut Thread, r: u32, e: u32, s: u32) -> R<()> {
+    let rc = unsafe {
+        if USER { libc::setresuid(r, e, s) } else { libc::setresgid(r, e, s) }
+    };
+    id_result(th, rc)
+}
+fn switch_ids<const USER: bool>(th: &mut Thread, _: Value, _: &[Value], b: Value) -> R {
+    let active = check_id_switch::<USER>(th)?;
+    let (real, effective, saved) = ids::<USER>(th)?;
+    let next = if real != effective { real } else if effective != saved { saved } else {
+        return Err(crate::exception::raise_errno_at(th, libc::EPERM, "", ""));
+    };
+    set_ids::<USER>(th, KEEP_ID, next, KEEP_ID)?;
+    if b.is_nil() { return Ok(fix(effective as i64)); }
+    active.store(true, Ordering::Relaxed);
+    let result = yield1(th, b, Value::NIL);
+    active.store(false, Ordering::Relaxed);
+    // Restore even across exceptions and non-local block exits.
+    set_ids::<USER>(th, KEEP_ID, effective, KEEP_ID)?;
+    result
+}
+fn init_ids<const USER: bool>(process: Value, sys: Value) {
+    let module = define_module_under(process, if USER { "UID" } else { "GID" });
+    let name = if USER { "uid" } else { "gid" };
+    let rid: RFn = |_, _, _, _| Ok(fix(unsafe { if USER { libc::getuid() } else { libc::getgid() } } as i64));
+    let eid: RFn = |_, _, _, _| Ok(fix(unsafe { if USER { libc::geteuid() } else { libc::getegid() } } as i64));
+    def_mf(module, "rid", 0, rid);
+    def_mf(module, "eid", 0, eid);
+    def_mf(sys, &format!("get{name}"), 0, rid);
+    def_mf(sys, &format!("gete{name}"), 0, eid);
+    def_mf(module, "from_name", 1, |th, _, a, _| Ok(fix(id_arg(th, a[0], USER)? as i64)));
+    def_mf(module, "re_exchangeable?", 0, |_, _, _, _| Ok(Value::TRUE));
+    def_mf(module, "sid_available?", 0, |_, _, _, _| Ok(Value::TRUE));
+    def_mf(module, "switch", 0, switch_ids::<USER>);
+    def_mf(module, "re_exchange", 0, |th, _, _, _| {
+        check_id_switch::<USER>(th)?;
+        let (r, e, _) = ids::<USER>(th)?;
+        set_ids::<USER>(th, e, r, r)?;
+        Ok(fix(r as i64))
+    });
+    def_mf(module, "change_privilege", 1, |th, _, a, _| {
+        check_id_switch::<USER>(th)?;
+        let id = id_arg(th, a[0], USER)?;
+        set_ids::<USER>(th, id, id, id)?;
+        Ok(a[0])
+    });
+    def_mf(module, "grant_privilege", 1, |th, _, a, _| {
+        check_id_switch::<USER>(th)?;
+        let id = id_arg(th, a[0], USER)?;
+        let real = ids::<USER>(th)?.0;
+        set_ids::<USER>(th, KEEP_ID, id, if real == id { KEEP_ID } else { id })?;
+        Ok(a[0])
+    });
+    def_alias(singleton_class_of(module).unwrap(), "eid=", "grant_privilege");
+
+    // Unlike Sys.setuid/setgid the Process setters only change the named
+    // field, preserving both other credentials.
+    def_mf(process, &format!("{name}="), 1, |th, _, a, _| {
+        check_id_switch::<USER>(th)?;
+        let id = id_arg(th, a[0], USER)?;
+        set_ids::<USER>(th, id, KEEP_ID, KEEP_ID)?;
+        Ok(a[0])
+    });
+    def_mf(process, &format!("e{name}="), 1, |th, _, a, _| {
+        check_id_switch::<USER>(th)?;
+        let id = id_arg(th, a[0], USER)?;
+        set_ids::<USER>(th, KEEP_ID, id, KEEP_ID)?;
+        Ok(a[0])
+    });
+    def_mf(sys, &format!("set{name}"), 1, |th, _, a, _| {
+        check_id_switch::<USER>(th)?;
+        let id = id_arg(th, a[0], USER)?;
+        let rc = unsafe { if USER { libc::setuid(id) } else { libc::setgid(id) } };
+        id_result(th, rc)?;
+        Ok(Value::NIL)
+    });
+    def_mf(sys, &format!("sete{name}"), 1, |th, _, a, _| {
+        check_id_switch::<USER>(th)?;
+        let id = id_arg(th, a[0], USER)?;
+        let rc = unsafe { if USER { libc::seteuid(id) } else { libc::setegid(id) } };
+        id_result(th, rc)?;
+        Ok(Value::NIL)
+    });
+    def_mf(sys, &format!("setre{name}"), 2, |th, _, a, _| {
+        check_id_switch::<USER>(th)?;
+        let r = id_arg(th, a[0], USER)?;
+        let e = id_arg(th, a[1], USER)?;
+        let rc = unsafe { if USER { libc::setreuid(r, e) } else { libc::setregid(r, e) } };
+        id_result(th, rc)?;
+        Ok(Value::NIL)
+    });
+    def_mf(sys, &format!("setres{name}"), 3, |th, _, a, _| {
+        check_id_switch::<USER>(th)?;
+        let r = id_arg(th, a[0], USER)?;
+        let e = id_arg(th, a[1], USER)?;
+        let s = id_arg(th, a[2], USER)?;
+        set_ids::<USER>(th, r, e, s)?;
+        Ok(Value::NIL)
+    });
+}
 pub fn init() {
+    vm().builtin_features.insert("jdruby/etc_native.so".into(), etc::define);
+    // A standalone binary or static bundle can lack the platform extension.
+    if resolve_feature("etc.so").is_none() {
+        vm().builtin_features.insert("etc".into(), |th| require(th, "jdruby/etc").map(|_| ()));
+    }
     let c = &vm().c;
     let p = c.process;
-    gvar_define("$%last_status", Value::NIL, None, None);
     gvar_readonly("$?", |_| Ok(last_status()));
     let stc = define_class_under(p, "Status", c.object);
+    cdata(stc).alloc = Some(|_, c| Ok(typed_new(c, Kind::Struct, Box::new(PStatus { pid: 0, st: 0, error: 0 }))));
     undef_method(singleton_class_of(stc).unwrap(), sym::NEW);
     for (n, ar, f) in [
         ("pid", 0, (|_, s, _, _| Ok(fix(ps(s).0 as i64))) as RFn),
@@ -941,45 +1430,23 @@ pub fn init() {
         ("stopped?", 0, |_, s, _, _| Ok(bool_v(ps(s).1 & 0xff == 0x7f))),
         ("stopsig", 0, |_, s, _, _| { let st = ps(s).1; Ok(if st & 0xff == 0x7f { fix(((st >> 8) & 0xff) as i64) } else { Value::NIL }) }),
         ("coredump?", 0, |_, s, _, _| Ok(bool_v(ps(s).1 & 0x80 != 0))),
-        ("==", 1, |th, s, a, _| { let o = if typed::<PStatus>(a[0]).is_some() { ps(a[0]).1 as i64 } else if is_integer(a[0]) { expect_int(th, a[0])? } else { return Ok(Value::FALSE) }; Ok(bool_v(ps(s).1 as i64 == o)) }),
-        ("&", 1, |th, s, a, _| { let m = expect_int(th, a[0])?; Ok(fix(ps(s).1 as i64 & m)) }),
-        (">>", 1, |th, s, a, _| { let m = expect_int(th, a[0])?; Ok(fix((ps(s).1 as i64) >> m)) }),
-        ("to_s", 0, |_, s, _, _| { let (pid, st) = ps(s); Ok(str_from(status_desc(pid, st))) }),
-        ("inspect", 0, |_, s, _, _| { let (pid, st) = ps(s); Ok(str_from(format!("#<Process::Status: {}>", status_desc(pid, st)))) }),
+        ("==", 1, |th, s, a, _| Ok(bool_v(s == a[0] || rb_eq(th, fix(ps(s).1 as i64), a[0])?))),
+        ("to_s", 0, |_, s, _, _| { let (pid, st) = ps(s); Ok(str_from_vec(status_desc(pid, st).into_bytes(), ENC_BINARY)) }),
+        ("inspect", 0, |_, s, _, _| {
+            let (pid, st) = ps(s);
+            let desc = if pid == 0 { "uninitialized".to_owned() } else { status_desc(pid, st) };
+            Ok(str_from_vec(format!("#<{}: {}>", class_name(obj_class(s)), desc).into_bytes(), ENC_BINARY))
+        }),
     ] {
         def(stc, n, ar, f);
     }
     // Process::Status.wait(pid = -1, flags = 0): the Status (pid -1 when there is no child,
     // ECHILD); $? is left alone (rb_process_status_waitv)
     def_s(stc, "wait", -1, |th, _, a, _| {
-        let pid = match a.first() { Some(&v) if !v.is_nil() => expect_int(th, v)? as i32, _ => -1 };
-        let fl = match a.get(1) { Some(&v) if !v.is_nil() => expect_int(th, v)? as i32, _ => 0 };
-        crate::io::flush_stdout(th);
-        let blocking = fl & sys::WNOHANG == 0;
-        let mut nap = std::time::Duration::from_micros(200);
-        let mut st = 0;
-        let r = loop {
-            let r = unsafe { sys::waitpid(pid, &mut st, fl | if blocking { sys::WNOHANG } else { 0 }) };
-            if r < 0 && sys::errno() == 4 {
-                continue;
-            }
-            if r == 0 && blocking {
-                jdruby_runtime::sched_sleep(th, nap)?;
-                nap = (nap * 2).min(std::time::Duration::from_millis(20));
-                continue;
-            }
-            break r;
-        };
-        if r < 0 {
-            if sys::errno() == libc::ECHILD {
-                return Ok(status_new(-1, -1));
-            }
-            return Err(crate::exception::raise_errno_at(th, sys::errno(), "", ""));
-        }
-        if r == 0 {
-            return Ok(Value::NIL);
-        }
-        Ok(status_new(r, st))
+        check_args(th, a, 0, 2)?;
+        let pid = match a.first() { Some(&v) => io_int(th, v)?, None => -1 };
+        let flags = match a.get(1) { Some(&v) => io_int(th, v)?, None => 0 };
+        wait_status(th, pid, flags)
     });
     for (n, v) in [("WNOHANG", 1), ("WUNTRACED", 2), ("PRIO_PROCESS", 0), ("PRIO_PGRP", 1), ("PRIO_USER", 2)] {
         const_set(p, intern(n), fix(v));
@@ -990,7 +1457,7 @@ pub fn init() {
     const_set(p, intern("RLIM_INFINITY"), int_from_i128(u64::MAX as i128));
     const_set(p, intern("RLIM_SAVED_MAX"), int_from_i128(u64::MAX as i128));
     const_set(p, intern("RLIM_SAVED_CUR"), int_from_i128(u64::MAX as i128));
-    for (n, v) in [("CLOCK_MONOTONIC_RAW", 4), ("CLOCK_REALTIME_COARSE", 5), ("CLOCK_MONOTONIC_COARSE", 6), ("CLOCK_BOOTTIME", 7)] {
+    for (n, v) in [("CLOCK_MONOTONIC_RAW", 4), ("CLOCK_REALTIME_COARSE", 5), ("CLOCK_MONOTONIC_COARSE", 6), ("CLOCK_BOOTTIME", 7), ("CLOCK_REALTIME_ALARM", 8), ("CLOCK_BOOTTIME_ALARM", 9), ("CLOCK_TAI", 11)] {
         const_set(p, intern(n), fix(v));
     }
     // Process::Tms = Struct.new(:utime, :stime, :cutime, :cstime)
@@ -1007,16 +1474,20 @@ pub fn init() {
         ("gid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getgid() } as i64))),
         ("egid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getegid() } as i64))),
         ("getpgrp", 0, |_, _, _, _| Ok(fix(unsafe { sys::getpgrp() } as i64))),
-        ("getpgid", 1, |th, _, a, _| { let p = expect_int(th, a[0])? as i32; let r = unsafe { sys::getpgid(p) }; if r < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(fix(r as i64)) }),
-        ("setpgid", 2, |th, _, a, _| { let p = expect_int(th, a[0])? as i32; let g = expect_int(th, a[1])? as i32; if unsafe { sys::setpgid(p, g) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(fix(0)) }),
+        ("setpgrp", 0, |th, _, _, _| {
+            if unsafe { sys::setpgid(0, 0) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); }
+            Ok(fix(0))
+        }),
+        ("getpgid", 1, |th, _, a, _| { let p = io_int(th, a[0])?; let r = unsafe { sys::getpgid(p) }; if r < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(fix(r as i64)) }),
+        ("setpgid", 2, |th, _, a, _| { let p = io_int(th, a[0])?; let g = io_int(th, a[1])?; if unsafe { sys::setpgid(p, g) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(fix(0)) }),
         ("setsid", 0, |th, _, _, _| { let r = unsafe { sys::setsid() }; if r < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(fix(r as i64)) }),
         ("wait", -1, |th, _, a, _| p_wait(th, a, false)),
         ("waitpid", -1, |th, _, a, _| p_wait(th, a, false)),
         ("wait2", -1, |th, _, a, _| p_wait(th, a, true)),
         ("waitpid2", -1, |th, _, a, _| p_wait(th, a, true)),
-        ("waitall", 0, |th, _, _, _| { let out = ary_new(vec![]); let _g = root_scope(); root(out); loop { let mut st = 0; let r = unsafe { sys::waitpid(-1, &mut st, 0) }; if r <= 0 { break; } let s = status_new(r, st); set_status(s); let pair = ary_new(vec![fix(r as i64), s]); ary_push(out, pair); } Ok(out) }),
-        ("detach", 1, |th, _, a, _| { let pid = expect_int(th, a[0])?; let w = new_object(const_get_own(vm().c.process, intern("Waiter")).unwrap()); ivar_set_raw(w, intern("@pid"), fix(pid)); Ok(w) }),
-        ("kill", -1, |th, _, a, _| { if a.len() < 2 { return Err(raise_argc(th, a.len(), 2, -1)); } let sig = sig_arg(th, a[0])?; for &x in &a[1..] { let pid = expect_int(th, x)? as i32; let (pid, sig) = if sig < 0 { (-pid, -sig) } else { (pid, sig) }; if (pid == std::process::id() as i32 || pid == 0) && self_signal(th, sig)? { continue; } if unsafe { sys::kill(pid, sig) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } } Ok(usz(a.len() - 1)) }),
+        ("waitall", 0, wait_all),
+        ("detach", 1, detach),
+        ("kill", -1, p_kill),
         ("spawn", -1, k_spawn),
         ("exec", -1, k_exec),
         ("fork", 0, k_fork),
@@ -1025,12 +1496,54 @@ pub fn init() {
         ("last_status", 0, |_, _, _, _| Ok(last_status())),
         ("getrlimit", 1, p_getrlimit),
         ("setrlimit", -1, p_setrlimit),
-        ("argv0", 0, |_, _, _, _| Ok(gvar_raw("$0"))),
-        ("setproctitle", 1, |_, _, a, _| Ok(a[0])),
+        ("argv0", 0, |_, _, _, _| Ok(ivar_get(vm().c.process, intern("__argv0")))),
+        ("setproctitle", 1, |th, _, a, _| set_title(th, a[0])),
         ("warmup", 0, |_, _, _, _| Ok(Value::TRUE)),
-        ("getpriority", 2, |_, _, _, _| Ok(fix(0))),
-        ("groups", 0, |_, _, _, _| Ok(ary_new(vec![fix(unsafe { sys::getgid() } as i64)]))),
-        ("maxgroups", 0, |_, _, _, _| Ok(fix(65536))),
+        ("getpriority", 2, |th, _, a, _| {
+            let which = io_int(th, a[0])?;
+            let who = io_int(th, a[1])?;
+            sys::set_errno(0);
+            let prio = unsafe { libc::getpriority(which as _, who as _) };
+            if prio == -1 && sys::errno() != 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); }
+            Ok(fix(prio as i64))
+        }),
+        ("setpriority", 3, |th, _, a, _| {
+            let which = io_int(th, a[0])?;
+            let who = io_int(th, a[1])?;
+            let prio = io_int(th, a[2])?;
+            if unsafe { libc::setpriority(which as _, who as _, prio as _) } < 0 {
+                return Err(crate::exception::raise_errno_at(th, sys::errno(), "", ""));
+            }
+            Ok(fix(0))
+        }),
+        ("groups", 0, |th, _, _, _| groups(th)),
+        ("groups=", 1, |th, _, a, _| {
+            if !is_array(a[0]) {
+                return Err(th.type_error(format!("wrong argument type {} (expected Array)", class_name(obj_class(a[0])))));
+            }
+            let limit = max_groups();
+            if ary_ref(a[0]).len() > limit as usize { return Err(th.arg_error(format!("too many groups, {} max", limit))); }
+            let gids = ary_ref(a[0]).to_vec().into_iter().map(|v| id_arg(th, v, false)).collect::<R<Vec<_>>>()?;
+            if unsafe { libc::setgroups(gids.len(), gids.as_ptr()) } < 0 {
+                return Err(crate::exception::raise_errno_at(th, sys::errno(), "", ""));
+            }
+            groups(th)
+        }),
+        ("initgroups", 2, |th, _, a, _| {
+            let user = expect_str(th, a[0])?;
+            let name = CString::new(str_bytes(user).as_slice()).map_err(|_| th.arg_error("string contains null byte"))?;
+            let gid = id_arg(th, a[1], false)?;
+            if unsafe { libc::initgroups(name.as_ptr(), gid) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); }
+            groups(th)
+        }),
+        ("maxgroups", 0, |_, _, _, _| Ok(fix(max_groups()))),
+        ("maxgroups=", 1, |th, _, a, _| {
+            let n = expect_int(th, a[0])?;
+            if n <= 0 { return Err(th.arg_error(format!("maxgroups {} should be positive", n))); }
+            let limit = fix(n.min(group_limit()));
+            ivar_set_raw(vm().c.process, intern("__maxgroups"), limit);
+            Ok(limit)
+        }),
         // compat9: CRuby rb_daemon = daemon(3): fork (the parent exits 0), setsid, chdir "/"
         // unless nochdir, stdin/out/err to /dev/null unless noclose; returns 0
         ("daemon", -1, |th, _, a, _| {
@@ -1071,7 +1584,7 @@ pub fn init() {
             }
             Ok(fix(0))
         }),
-        ("clock_getres", -1, |th, _, a, _| { let unit = if a.len() > 1 { sym_str(a[1]).to_string() } else { "float_second".into() }; let _ = th; Ok(match unit.as_str() { "nanosecond" => fix(1), "float_second" => float_new(1e-9), "float_millisecond" => float_new(1e-6), "float_microsecond" => float_new(1e-3), _ => fix(0) }) }),
+        ("clock_getres", -1, |th, _, a, _| clock(th, a, true)),
     ] {
         def_mf(p, n, ar, f);
     }
@@ -1079,89 +1592,19 @@ pub fn init() {
     for (n, ar, f) in [("system", -1, k_system as RFn), ("`", 1, k_backtick), ("spawn", -1, k_spawn), ("exec", -1, k_exec), ("fork", 0, k_fork), ("syscall", -1, k_syscall)] {
         def_mf(k, n, ar, f);
     }
-    // Process.detach result: waits lazily (no background threads yet)
-    let wc = define_class_under(p, "Waiter", c.object);
-    fn w_value(th: &mut Thread, s: Value) -> R {
-        let v = ivar_get(s, intern("@value"));
-        if v.truthy() {
-            return Ok(v);
-        }
-        let pid = ivar_get(s, intern("@pid")).as_fixnum() as i32;
-        let st = match waitpid(th, pid, 0) {
-            Ok(Some(st)) => st,
-            Ok(None) => Value::NIL,
-            Err(e) => {
-                th.clear_pending();
-                let _ = e;
-                status_new(pid, 0)
-            }
-        };
-        ivar_set_raw(s, intern("@value"), st);
-        Ok(st)
-    }
-    def(wc, "pid", 0, |_, s, _, _| Ok(ivar_get(s, intern("@pid"))));
-    def(wc, "value", 0, |th, s, _, _| w_value(th, s));
-    def(wc, "join", -1, |th, s, _, _| { w_value(th, s)?; Ok(s) });
-    def(wc, "alive?", 0, |th, s, _, _| {
-        if ivar_get(s, intern("@value")).truthy() {
-            return Ok(Value::FALSE);
-        }
-        let pid = ivar_get(s, intern("@pid")).as_fixnum() as i32;
-        match waitpid(th, pid, sys::WNOHANG) {
-            Ok(Some(st)) => { ivar_set_raw(s, intern("@value"), st); Ok(Value::FALSE) }
-            Ok(None) => Ok(Value::TRUE),
-            Err(_) => { th.clear_pending(); Ok(Value::FALSE) }
-        }
-    });
-    def(wc, "[]", 1, |_, s, a, _| Ok(ivar_get(s, intern(&format!("@__tl_{}", if a[0].is_static_sym() { sym_str(a[0]).to_string() } else { str_lossy(a[0]) })))));
-    def(wc, "[]=", 2, |_, s, a, _| { ivar_set_raw(s, intern(&format!("@__tl_{}", if a[0].is_static_sym() { sym_str(a[0]).to_string() } else { str_lossy(a[0]) })), a[1]); Ok(a[1]) });
-    // Process::Sys / UID / GID minimal
-    let uidm = define_module_under(p, "UID");
-    def_mf(uidm, "rid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getuid() } as i64)));
-    def_mf(uidm, "eid", 0, |_, _, _, _| Ok(fix(unsafe { sys::geteuid() } as i64)));
-    let gidm = define_module_under(p, "GID");
-    def_mf(gidm, "rid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getgid() } as i64)));
-    def_mf(gidm, "eid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getegid() } as i64)));
-    // compat10: Process::Sys (the getters; the setters raise like CRuby without privilege)
-    let sysm = define_module_under(p, "Sys");
-    def_mf(sysm, "getuid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getuid() } as i64)));
-    def_mf(sysm, "geteuid", 0, |_, _, _, _| Ok(fix(unsafe { sys::geteuid() } as i64)));
-    def_mf(sysm, "getgid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getgid() } as i64)));
-    def_mf(sysm, "getegid", 0, |_, _, _, _| Ok(fix(unsafe { sys::getegid() } as i64)));
-    // Process.uid= / euid= / gid= / egid=: an Integer or a user/group name (OBJ2UID/OBJ2GID)
-    fn id_arg(th: &mut Thread, v: Value, user: bool) -> R<u32> {
-        if is_integer(v) {
-            return Ok(expect_int(th, v)? as u32);
-        }
-        if !is_string(v) {
-            return Err(th.type_error(format!("no implicit conversion of {} into Integer", class_name(obj_class(v)))));
-        }
-        let n = std::ffi::CString::new(str_bytes(v).to_vec()).map_err(|_| th.arg_error("string contains null byte"))?;
-        let id = unsafe {
-            if user { let p = libc::getpwnam(n.as_ptr()); if p.is_null() { None } else { Some((*p).pw_uid) } } else { let g = libc::getgrnam(n.as_ptr()); if g.is_null() { None } else { Some((*g).gr_gid) } }
-        };
-        match id {
-            Some(i) => Ok(i),
-            None => { let s = str_lossy(v); Err(th.arg_error(format!("can't find {} for {}", if user { "user" } else { "group" }, s))) }
-        }
-    }
-    for (n, f) in [
-        ("uid=", (|th: &mut Thread, _: Value, a: &[Value], _: Value| { let i = id_arg(th, a[0], true)?; if unsafe { libc::setuid(i) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(a[0]) }) as RFn),
-        ("euid=", |th, _, a, _| { let i = id_arg(th, a[0], true)?; if unsafe { libc::seteuid(i) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(a[0]) }),
-        ("gid=", |th, _, a, _| { let i = id_arg(th, a[0], false)?; if unsafe { libc::setgid(i) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(a[0]) }),
-        ("egid=", |th, _, a, _| { let i = id_arg(th, a[0], false)?; if unsafe { libc::setegid(i) } < 0 { return Err(crate::exception::raise_errno_at(th, sys::errno(), "", "")); } Ok(a[0]) }),
-    ] {
-        def_mf(p, n, 1, f);
-    }
+    let wc = define_class_under(p, "Waiter", c.thread);
+    def(wc, "pid", 0, |th, s, _, _| call_str(th, s, "[]", &[intern("pid")]));
+    let ids = define_module_under(p, "Sys");
+    init_ids::<true>(p, ids);
+    init_ids::<false>(p, ids);
     def_mf(p, "getsid", -1, |th, _, a, _| {
-        let pid = match a.first() { Some(&v) if !v.is_nil() => expect_int(th, v)? as i32, _ => 0 };
+        let pid = match a.first() { Some(&v) if !v.is_nil() => io_int(th, v)?, _ => 0 };
         let r = unsafe { libc::getsid(pid) };
         if r < 0 {
             return Err(crate::exception::raise_errno_at(th, sys::errno(), "", ""));
         }
         Ok(fix(r as i64))
     });
-    let _ = fix_argv0;
 }
 
 /// Process.kill(sig, Process.pid) for the signals CRuby turns into Ruby-level
@@ -1271,7 +1714,7 @@ fn rlimit_resource(th: &mut Thread, v: Value) -> R<i32> {
             Some((_, r)) => Ok(*r as i32),
             None => Err(th.arg_error(format!("invalid resource name: {}", n))),
         },
-        None => Ok(expect_int(th, v)? as i32),
+        None => io_int(th, v),
     }
 }
 /// process.c rlimit_resource_value: Integer, or INFINITY / SAVED_MAX / SAVED_CUR by name.

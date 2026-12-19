@@ -27,6 +27,8 @@ pub struct EmitOpts {
     pub prefix: String,
     /// Also emit a C `main` calling `jdruby_aot_start` (ahead-of-time build).
     pub aot_main: bool,
+    /// The eager JIT driver retains this module's HIR for TracePoint.
+    pub trace_eager: bool,
     /// JIT only: large methods (`lazy_roots`) get a stub that compiles the
     /// method and its blocks on first call (`jd_cg_lazy`, token
     /// `module << 32 | func`).
@@ -136,8 +138,8 @@ pub struct ModuleNames {
     pub init: String,
     /// The entry function (`JdFn`).
     pub entry: String,
-    /// `ptr f()` returning the address of the `i64` that holds the env
-    /// created by the last run of an Eval-kind function (0 if it has none).
+    /// `ptr f(ptr parent)` links an eval root to its binding's metadata
+    /// and returns the address of the `i64` holding its new env, if any.
     pub eval_env: String,
 }
 
@@ -178,6 +180,9 @@ fn bytes_lit(b: &[u8]) -> String {
 struct ModCx<'a> {
     p: &'a Program,
     pre: String,
+    trace_eager: bool,
+    /// Named registers of each function, for a hook enabled mid-call.
+    trace_regs: std::collections::HashMap<usize, Vec<Reg>>,
     out: String,
     /// Symbol names: program symbols followed by extra ones (env slot names).
     syms: Vec<String>,
@@ -223,6 +228,19 @@ pub fn emit_module(p: &Program, opts: &EmitOpts) -> String {
     let mut m = ModCx {
         p,
         pre: opts.prefix.clone(),
+        trace_eager: opts.trace_eager,
+        trace_regs: if opts.trace_eager {
+            p.register_locals.iter().map(|(fi, locals)| {
+                // The final register determines the spill buffer's size,
+                // including for programs loaded from a serialized cache.
+                let mut regs: Vec<_> = locals.iter().map(|(r, _)| *r).collect();
+                regs.sort_unstable();
+                regs.dedup();
+                (*fi as usize, regs)
+            }).collect()
+        } else {
+            Default::default()
+        },
         out: String::new(),
         syms: p.symbols.clone(),
         ncc: 0,
@@ -281,6 +299,15 @@ pub fn emit_module(p: &Program, opts: &EmitOpts) -> String {
         }
     }
     let only_set: Option<Vec<usize>> = opts.only.as_ref().map(|(r, _)| subtree(p, *r));
+    // Partial compiles refer to the original function metadata. Only a
+    // module that owns its metas needs to emit closure capture tables.
+    let mut captures = std::collections::HashMap::new();
+    let mut capture_init = String::new();
+    if only_set.is_none() {
+        for (fi, names) in &p.outer_names {
+            captures.insert(*fi as usize, names.as_slice());
+        }
+    }
     for (fi, f) in p.funcs.iter().enumerate() {
         if let Some(set) = &only_set {
             if set.contains(&fi) {
@@ -319,13 +346,31 @@ pub fn emit_module(p: &Program, opts: &EmitOpts) -> String {
             m.sym_arrays.push((g.clone(), kw_perm(pr).iter().map(|&i| pr.kw[i].0 .0 as usize).collect()));
             g
         };
-        let env_names = if f.env_slots.is_empty() {
+        let outer = captures.get(&fi).copied().unwrap_or_default();
+        let writes = abi::env_write_words(p.slot_writes(fi), f.env_slots.len());
+        let has_writes = writes.len() != 0;
+        let env_names = if f.env_slots.is_empty() && outer.is_empty() {
             "null".to_string()
         } else {
             let g = format!("@{pre}envn{fi}");
-            let _ = writeln!(head, "{g} = internal global [{} x i64] zeroinitializer", f.env_slots.len());
-            let idx: Vec<usize> = f.env_slots.clone().iter().map(|s| m.sym_index(s)).collect();
+            let slots = f.env_slots.len();
+            let after_captures = slots + usize::from(!outer.is_empty()) + outer.len();
+            let words = after_captures + writes.len();
+            let _ = writeln!(head, "{g} = internal global [{words} x i64] zeroinitializer");
+            let idx: Vec<usize> = f.env_slots.iter().map(|s| m.sym_index(s)).collect();
             m.sym_arrays.push((g.clone(), idx));
+            if !outer.is_empty() {
+                let _ = writeln!(capture_init, "  store i64 {}, ptr getelementptr (i64, ptr {g}, i64 {slots})", outer.len());
+                for (i, (name, write, assignments)) in outer.iter().enumerate() {
+                    let sym = m.sym_index(name);
+                    let flags = abi::outer_var_flags(*write, *assignments);
+                    let _ = writeln!(capture_init, "  %capture{fi}_{i} = or i64 %v{sym}, {flags}");
+                    let _ = writeln!(capture_init, "  store i64 %capture{fi}_{i}, ptr getelementptr (i64, ptr {g}, i64 {})", slots + 1 + i);
+                }
+            }
+            for (i, word) in writes.enumerate() {
+                let _ = writeln!(capture_init, "  store i64 {word}, ptr getelementptr (i64, ptr {g}, i64 {})", after_captures + i);
+            }
             g
         };
         let param_names = if pr.names.is_empty() || pr.names.len() != pr.slot_count() as usize {
@@ -346,19 +391,7 @@ pub fn emit_module(p: &Program, opts: &EmitOpts) -> String {
             m.sym_arrays.push((g.clone(), idx));
             g
         };
-        // nearest lexical ancestor owning an env (= whose env is env.parent)
-        let mut parent_meta = "null".to_string();
-        if matches!(f.kind, FuncKind::Block | FuncKind::Lambda | FuncKind::Eval) {
-            let mut cur = f.parent;
-            while let Some(c) = cur {
-                let pf = &p.funcs[c.0 as usize];
-                if !pf.env_slots.is_empty() {
-                    parent_meta = format!("@{pre}meta{}", c.0);
-                    break;
-                }
-                cur = pf.parent;
-            }
-        }
+        let parent_meta = p.binding_parent(f).map_or_else(|| "null".to_string(), |id| format!("@{pre}meta{}", id.0));
         let mut slot = pr.req + pr.opt;
         let rest_slot = if pr.rest { slot as i32 } else { -1 };
         slot += pr.rest as u32 + pr.post + pr.kw.len() as u32;
@@ -398,6 +431,10 @@ pub fn emit_module(p: &Program, opts: &EmitOpts) -> String {
             pr.kw.len(),
             f.env_slots.len(),
             (if f.full_env { abi::FUNC_FULL_ENV } else { 0 })
+                | (if !outer.is_empty() { abi::FUNC_OUTER_VARS } else { 0 })
+                | (if has_writes { abi::FUNC_ENV_WRITES } else { 0 })
+                | (if p.entry.is_some_and(|e| p.funcs[e.0 as usize].kind == FuncKind::Eval) { abi::FUNC_EVAL_SOURCE } else { 0 })
+                | (if f.kind == FuncKind::Method && !pr.block && !pr.forward_all && !pr.uses_block { abi::FUNC_IGNORES_BLOCK } else { 0 })
                 | (if jdruby_ir::blkesc::blk_noescape(p, fi, f) { abi::FUNC_BLK_NOESCAPE } else { 0 })
                 | (if jdruby_ir::blkesc::blk_lazy_env(p, fi, f) { abi::FUNC_BLK_LAZY_ENV } else { 0 })
         );
@@ -453,7 +490,13 @@ go:
         if lean && !m.used_syms.contains(&i) {
             continue;
         }
-        let _ = writeln!(head, "@{pre}sn{i} = private unnamed_addr constant [{} x i8] {}", s.len(), bytes_lit(s.as_bytes()));
+        let bytes = if let Some((b, enc)) = p.encoded_symbol(i) {
+            let _ = writeln!(head, "@{pre}se{i} = private unnamed_addr constant [{} x i8] {}", enc.len(), bytes_lit(enc.as_bytes()));
+            b
+        } else {
+            s.as_bytes()
+        };
+        let _ = writeln!(head, "@{pre}sn{i} = private unnamed_addr constant [{} x i8] {}", bytes.len(), bytes_lit(bytes));
     }
     for i in 0..m.ncc {
         let _ = writeln!(head, "@{pre}cc{i} = internal global [4 x i64] zeroinitializer");
@@ -474,10 +517,29 @@ go:
     for &i in &m.uniq_names {
         let _ = writeln!(head, "@{pre}uw{i} = internal global ptr null");
     }
-    let _ = writeln!(body, "define ptr @{pre}evalenvp() {{
-  ret ptr @{pre}evalenv
-}}");
+    let entry = p.entry.map(|e| e.0).unwrap_or(0);
+    let _ = writeln!(body, "define ptr @{pre}evalenvp(ptr %parent) {{");
+    if opts.only.is_none() && p.funcs.get(entry as usize).is_some_and(|f| f.kind == FuncKind::Eval) {
+        // Set the final field of the newly allocated FuncMeta before
+        // publishing it. The binding and its env remain GC-managed.
+        let _ = writeln!(body, "  store ptr %parent, ptr getelementptr inbounds (%FuncMeta, ptr @{pre}meta{entry}, i32 0, i32 9)");
+    }
+    let _ = writeln!(body, "  ret ptr @{pre}evalenv\n}}");
     let _ = writeln!(body, "define ptr @{}() {{", n.init);
+    if opts.trace_eager {
+        let _ = writeln!(head, "@{pre}tracep = internal global ptr null");
+        // Lazy children have only a subtree's metas and refer back to
+        // their parent. Publish all lexical identities once in its init.
+        let metas = if only_set.is_none() {
+            let n = p.funcs.len();
+            let members = (0..n).map(|i| format!("ptr @{pre}meta{i}")).collect::<Vec<_>>();
+            let _ = writeln!(head, "@{pre}trace_meta = internal constant [{n} x ptr] [{}]", members.join(", "));
+            format!("ptr @{pre}trace_meta, i64 {n}")
+        } else {
+            "ptr null, i64 0".to_string()
+        };
+        let _ = writeln!(body, "  %trace = call ptr @jd_interp_trace_mask({metas})\n  store ptr %trace, ptr @{pre}tracep");
+    }
     // The flags word is process-global; the runtime ignores `th` here.
     let _ = writeln!(body, "  %rf = call ptr @jd_rt_redef_flags(ptr null)
   store ptr %rf, ptr @{pre}redefp
@@ -491,7 +553,11 @@ go:
         if lean && !m.used_syms.contains(&i) {
             continue;
         }
-        let _ = writeln!(body, "  %v{i} = call i64 @jd_rt_intern(ptr @{pre}sn{i}, i64 {})", s.len());
+        if let Some((b, enc)) = p.encoded_symbol(i) {
+            let _ = writeln!(body, "  %v{i} = call i64 @jd_rt_intern_encoded(ptr @{pre}sn{i}, i64 {}, ptr @{pre}se{i}, i64 {})", b.len(), enc.len());
+        } else {
+            let _ = writeln!(body, "  %v{i} = call i64 @jd_rt_intern(ptr @{pre}sn{i}, i64 {})", s.len());
+        }
         let _ = writeln!(body, "  %p{i} = getelementptr inbounds [{nsyms} x i64], ptr @{pre}syms, i64 0, i64 {i}");
         let _ = writeln!(body, "  store i64 %v{i}, ptr %p{i}");
     }
@@ -512,7 +578,7 @@ go:
             let _ = writeln!(body, "  store i64 %v{si}, ptr %a{ai}_{j}");
         }
     }
-    let entry = p.entry.map(|e| e.0).unwrap_or(0);
+    body.push_str(&capture_init);
     if p.funcs.is_empty() || opts.only.is_some() {
         let _ = writeln!(body, "  ret ptr null\n}}");
     } else {
@@ -1087,6 +1153,139 @@ const ST_FLO: u8 = 2;
 const ST_FLOB: u8 = 3;
 
 impl<'m, 'a> FnCx<'m, 'a> {
+    /// Read the current mask, including when the TracePoint was enabled
+    /// by a previous Ruby call in this activation.
+    fn trace_mask(&mut self) -> String {
+        let mask = self.tmp();
+        self.line(&format!("{mask} = load atomic i32, ptr %tracep monotonic, align 4"));
+        mask
+    }
+
+    /// Every eager Ruby entry (including recursive register entries) can
+    /// switch to the original HIR before arguments are bound or effects run.
+    fn trace_entry(&self, o: &mut String, reg: bool) {
+        let (pre, fi) = (&self.m.pre, self.fi);
+        let _ = writeln!(o, "  %tracep = load ptr, ptr @{pre}tracep, !invariant.load !1
+  %tm = load atomic i32, ptr %tracep monotonic, align 4
+  %observed = icmp ne i32 %tm, 0
+  br i1 %observed, label %trace_enter, label %compiled, !prof !0
+trace_enter:");
+        let args = if reg {
+            let count = self.f.params.req;
+            let _ = writeln!(o, "  %ta = alloca [{} x i64]", count.max(1));
+            for i in 0..count {
+                let _ = writeln!(o, "  %tp{i} = getelementptr inbounds i64, ptr %ta, i64 {i}\n  store i64 %a{i}, ptr %tp{i}");
+            }
+            format!("i64 {count}, ptr %ta")
+        } else {
+            "i64 %argc, ptr %argv".to_string()
+        };
+        let _ = writeln!(o, "  %tr = call i64 @jd_interp_trace_enter(ptr %th, i64 %self, {args}, i64 %blk, i64 %data, ptr @{pre}meta{fi}, i64 {fi})
+  ret i64 %tr
+compiled:");
+    }
+
+    /// A newly enabled TracePoint must bypass inlined bodies. The usual
+    /// miss path performs the send with its full method or block entry.
+    fn trace_inline_guard(&mut self, value: String) -> String {
+        if !self.m.trace_eager {
+            return value;
+        }
+        let mask = self.trace_mask();
+        let active = self.tmp();
+        let guarded = self.tmp();
+        self.line(&format!("{active} = icmp ne i32 {mask}, 0"));
+        self.line(&format!("{guarded} = select i1 {active}, i64 {FALSE}, i64 {value}"));
+        guarded
+    }
+
+    /// Hooks can be enabled by a callee of an already compiled activation.
+    /// Its register locals must survive both a callback and the final
+    /// refresh of any Binding the hook kept, even after it was disabled.
+    fn trace_event(&mut self, event: u32, value: &str) {
+        let regs = self.m.trace_regs.get(&self.fi).cloned().unwrap_or_default();
+        let line = event == abi::trace_ev::LINE;
+        if !self.m.trace_eager || self.cur_fr != "%fr" || (event == 0 && regs.is_empty()) {
+            return;
+        }
+        let mut fire = if event == 0 {
+            "false".to_string()
+        } else {
+            let mask = self.trace_mask();
+            let bits = self.tmp();
+            let active = self.tmp();
+            self.line(&format!("{bits} = and i32 {mask}, {event}"));
+            self.line(&format!("{active} = icmp ne i32 {bits}, 0"));
+            active
+        };
+        if !line && !regs.is_empty() {
+            let binding = self.tmp();
+            let saved = self.tmp();
+            self.line(&format!("{binding} = load i64, ptr %trace_binding"));
+            self.line(&format!("{saved} = icmp ne i64 {binding}, {NIL}"));
+            let enabled = self.tmp();
+            self.line(&format!("{enabled} = or i1 {fire}, {saved}"));
+            fire = enabled;
+        }
+        let done = self.label();
+        let slow = self.side_block(|s| {
+            let (bi, ii) = s.cur;
+            let generic = line && s.spec && !regs.is_empty();
+            if generic {
+                // TracePoint#binding can change a local's type. Continue
+                // in the boxed version after this line, without refiring it.
+                let live = s.info.as_ref().unwrap().live_at[bi][ii].clone();
+                s.box_raw(&live);
+            }
+            let mut slots = Vec::new();
+            for &reg in &regs {
+                let v = s.get(reg);
+                let slot = s.tmp();
+                s.line(&format!("{slot} = getelementptr inbounds i64, ptr %trace_regs, i64 {reg}"));
+                s.line(&format!("store i64 {v}, ptr {slot}"));
+                slots.push((reg, slot));
+            }
+            let (buffer, count, binding) = match regs.last() {
+                Some(r) => ("%trace_regs", r + 1, "%trace_binding"),
+                None => ("null", 0, "null"),
+            };
+            let result = s.call("jd_interp_trace_event", &[
+                "%th".into(), "%fr".into(), event.to_string(), value.into(), s.fi.to_string(),
+                buffer.into(), count.to_string(), binding.into(),
+            ]);
+            if line {
+                for (reg, slot) in slots {
+                    let changed = s.tmp();
+                    s.line(&format!("{changed} = load i64, ptr {slot}"));
+                    s.line(&format!("store i64 {changed}, ptr %r{reg}"));
+                }
+                // This callback has already materialized the live values
+                // and written back any binding changes. Even on an error
+                // it must take the generic rescue/unwind path, without
+                // overwriting a changed local with its old raw double.
+                let spec = s.spec;
+                if generic {
+                    s.spec = false;
+                }
+                s.check(&result);
+                s.spec = spec;
+            } else {
+                let err = s.tmp();
+                let ok = s.label();
+                s.line(&format!("{err} = icmp eq i64 {result}, {UNDEF}"));
+                s.line(&format!("br i1 {err}, label %exit_undef, label %{ok}, !prof !0"));
+                s.start(&ok);
+            }
+            if generic {
+                s.line(&format!("br label %g{bi}_{}", ii + 1));
+            } else {
+                s.line(&format!("br label %{done}"));
+            }
+        });
+        self.line(&format!("br i1 {fire}, label %{slow}, label %{done}, !prof !0"));
+        self.start(&done);
+    }
+
     fn new(m: &'m mut ModCx<'a>, fi: usize) -> Self {
         let f = &m.p.funcs[fi];
         let mut info = jdruby_opt::types::analyze(m.p, f);
@@ -1483,6 +1682,19 @@ impl<'m, 'a> FnCx<'m, 'a> {
     /// Exception target for the current position.
     fn exc_target(&mut self) -> String {
         let e = self.exc.clone();
+        if e == "exit_undef" && self.m.trace_eager && self.osr.is_none() {
+            // Only body failures reach this label. Argument binding errors
+            // and an exception raised by a return hook unlink directly.
+            if self.spec && self.st.contains(&ST_FLO) {
+                if let Some(regs) = self.m.trace_regs.get(&self.fi).cloned() {
+                    return self.side_block(|s| {
+                        s.box_raw(&regs);
+                        s.line("br label %trace_unwind");
+                    });
+                }
+            }
+            return "trace_unwind".into();
+        }
         if self.spec && e != "exit_undef" && self.st.iter().any(|&x| x == ST_FLO) {
             let h = self.f.blocks[self.cur.0].handler.unwrap().0 as usize;
             let li = &self.info.as_ref().unwrap().live_in[h];
@@ -1921,7 +2133,16 @@ impl<'m, 'a> FnCx<'m, 'a> {
         self.line(&format!("{c} = icmp eq i32 {a}, 0"));
         c
     }
+    fn trace_exit(&mut self, v: &str) {
+        self.trace_event(match self.f.kind {
+            FuncKind::Method => abi::trace_ev::RETURN,
+            FuncKind::Block | FuncKind::Lambda => abi::trace_ev::B_RETURN,
+            FuncKind::ClassBody => abi::trace_ev::END,
+            _ => 0,
+        }, v);
+    }
     fn leave(&mut self, v: &str) {
+        self.trace_exit(v);
         if self.lazy_fr {
             // raw: not a call that needs the frame
             self.o.push_str("  call void @jd_unlnk(ptr %th, ptr %fr, ptr %lkd)\n");
@@ -3075,9 +3296,9 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 let v = self.sym(*s);
                 self.set(*d, &v);
             }
-            Inst::Str { dst, s, binary, frozen } => {
+            Inst::Str { dst, s, binary, frozen, mutable } => {
                 let len = self.m.p.strings[s.0 as usize].len();
-                let fl = (*binary as u32) | ((*frozen as u32) << 1);
+                let fl = (*binary as u32) | ((*frozen as u32) << 1) | ((*mutable as u32) << 3);
                 self.m.used_strs.insert(s.0 as usize);
                 let g = format!("@{}str{}", self.m.pre, s.0);
                 if *frozen && fstr_cache() {
@@ -3567,6 +3788,16 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 self.check(&v);
                 self.set(*dst, &v);
             }
+            Inst::RegexpOnceEnter { dst, site } => {
+                let v = self.call("jd_rt_regexp_once_enter", &[th(), site.to_string()]);
+                self.check(&v);
+                self.set(*dst, &v);
+            }
+            Inst::RegexpOnceFinish { state, site, src } => {
+                let token = self.get(*state);
+                let v = src.map_or_else(|| NIL.to_string(), |r| self.get(r));
+                self.call("jd_rt_regexp_once_finish", &[th(), site.to_string(), token, v]);
+            }
             Inst::Regexp { dst, src, opts, site } if *opts & jdruby_ir::RE_STATIC != 0 && re_cache() => {
                 // constant literal (cg23): the shared, pinned and rooted
                 // Regexp (runtime assume.rs `jd_rt_regexp_lit`), resolved
@@ -3595,10 +3826,11 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 self.line(&format!("{p} = load i64, ptr {slot}"));
                 self.set(*dst, &p);
             }
-            Inst::Regexp { dst, src, opts, .. } => {
+            Inst::Regexp { dst, src, opts, site } => {
                 let s = self.get(*src);
-                // (jd_rt_regexp_lit without RE_STATIC: a new, frozen Regexp)
-                let v = self.call("jd_rt_regexp_lit", &[th(), s, (*opts & !jdruby_ir::RE_STATIC).to_string()]);
+                // Interpolated literals are fresh. Static literals still
+                // resolve to their site's object with the fast path off.
+                let v = self.call("jd_rt_regexp_lit", &[th(), s, (((*site as u64) << 32) | *opts as u64).to_string()]);
                 self.check(&v);
                 self.set(*dst, &v);
             }
@@ -3839,21 +4071,27 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 self.line(&format!("{r} = select i1 {res}, i64 {TRUE}, i64 {FALSE}"));
                 self.set(*dst, &r);
             }
-            Inst::Line(n) if self.cur_fr != "%fr" => {
+            Inst::Line(n) | Inst::Position(n) if self.cur_fr != "%fr" => {
                 let g = self.tmp();
                 let f = self.cur_fr.clone();
                 self.line(&format!("{g} = getelementptr inbounds %Frame, ptr {f}, i32 0, i32 6"));
                 self.line(&format!("store i32 {n}, ptr {g}"));
             }
-            Inst::Line(n) if self.lazy_fr => {
+            Inst::Line(n) | Inst::Position(n) if self.lazy_fr => {
                 // lazy frame: the line lives in a local (promoted to SSA) and
                 // is written to the frame right before each call that could
                 // observe it (`line`), so leaf paths touch no stack memory
                 // and LLVM can shrink-wrap the callee-saved register saves
                 self.line(&format!("store i32 {n}, ptr %lineloc"));
+                if matches!(i, Inst::Line(_)) {
+                    self.trace_event(abi::trace_ev::LINE, &NIL.to_string());
+                }
             }
-            Inst::Line(n) => {
+            Inst::Line(n) | Inst::Position(n) => {
                 self.line(&format!("store i32 {n}, ptr %frline"));
+                if matches!(i, Inst::Line(_)) {
+                    self.trace_event(abi::trace_ev::LINE, &NIL.to_string());
+                }
             }
             Inst::IvarGetOf { dst, obj, name } => {
                 let o = self.get(*obj);
@@ -3959,6 +4197,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     }
                     None => v,
                 };
+                let v = self.trace_inline_guard(v);
                 self.set(*dst, &v);
             }
             Inst::NewCheck { dst, cls, init } => {
@@ -3968,6 +4207,7 @@ impl<'m, 'a> FnCx<'m, 'a> {
                     return;
                 };
                 let v = self.resolve_cached(&c, |s, cc| s.call("jd_rt_new_check", &[th(), c.clone(), m.clone(), cc]));
+                let v = self.trace_inline_guard(v);
                 self.set(*dst, &v);
             }
             Inst::NewObj { dst, cls } => {
@@ -4680,6 +4920,10 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 }
             }
             self.cur = (bi, b.insts.len());
+            if self.m.trace_eager && self.info.is_some() && matches!(b.insts.last(), Some(Inst::Line(_))) {
+                self.line(&format!("br label %g{bi}_{}", b.insts.len()));
+                self.start(&format!("g{bi}_{}", b.insts.len()));
+            }
             if self.forced {
                 self.forced_point(bi, b.insts.len());
             }
@@ -4748,6 +4992,18 @@ impl<'m, 'a> FnCx<'m, 'a> {
                 self.term(&b.term);
             }
             self.spec = false;
+        }
+        if self.m.trace_eager && self.osr.is_none() {
+            self.start("trace_unwind");
+            // A callback can enable tracing after this invocation began.
+            // When an exception unwinds the body it still gets a return
+            // event with nil. trace_fire saves/restores the pending throw.
+            self.cur_fr = "%fr".into();
+            if !self.lazy_fr {
+                self.line("store ptr %fr, ptr %th");
+            }
+            self.trace_exit(&NIL.to_string());
+            self.line("br label %exit_undef");
         }
         let side = std::mem::take(&mut self.side);
         self.o.push_str(&side);
@@ -4838,6 +5094,12 @@ impl<'m, 'a> FnCx<'m, 'a> {
         };
         if self.osr.is_none() {
             o.push_str("  %fr = alloca %Frame, align 8\n");
+            if self.m.trace_eager {
+                if let Some(last) = self.m.trace_regs.get(&fi).and_then(|regs| regs.last()) {
+                    let _ = writeln!(o, "  %trace_regs = alloca [{} x i64]\n  %trace_binding = alloca i64\n  store i64 {NIL}, ptr %trace_binding", last + 1);
+                }
+                self.trace_entry(&mut o, reg);
+            }
         }
         // virtual frames of inlined callees, contiguous (jd_deopt takes them)
         if self.nslots > 0 {

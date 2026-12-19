@@ -60,6 +60,8 @@ fn link_type_override() -> Option<LinkType> {
 }
 
 fn compile() {
+    // Track local patches and included headers in incremental builds.
+    println!("cargo:rerun-if-changed=oniguruma/src");
     bindgen_headers("oniguruma/src/oniguruma.h");
 
     let mut cc = cc::Build::new();

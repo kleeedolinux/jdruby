@@ -1,5 +1,35 @@
 # Gem ladder status (jdruby vs CRuby 4.0.9 reference)
 
+## Threads in native extensions
+
+Ruby runs on the VM thread. `rb_thread_create` schedules the C entry point on a
+Ruby Thread. A blocking `rb_thread_call_without_gvl` runs on a native worker while
+other Ruby threads continue. Call `rb_thread_call_with_gvl` to run Ruby code from
+that worker. The VM services the callback in the originating Ruby thread and
+fiber, including its local variables and exception handlers.
+
+On cancellation the VM requests unblocking and waits for the worker before
+unwinding the caller's C stack. `RUBY_UBF_IO` can interrupt a blocking syscall on
+Linux when the VM owns its reserved signal. A callback that ignores interruption
+or has no unblock function can delay shutdown. Provide an unblock function
+when the extension must wake a wait that retries interrupted syscalls.
+`rb_thread_call_without_gvl2` lets the extension record progress before calling
+`rb_thread_check_ints`.
+
+Ractor-local C keys keep Ruby values and native pointers separate for each
+Ractor. Pointer mark callbacks must visit every retained Ruby reference.
+The last pointer for each key is released by its free callback when the
+storage is collected. See [Ractor isolation limits](../docs/ractors.md#native-extensions)
+before exposing an extension to several Ractors.
+
+Run `tests/capi/run.sh path/to/jdruby compat7_threads compat13_interrupt compat13_native compat13_protected compat13_ractors`
+to compare these calls against CRuby. The tests include an interrupted
+`epoll_wait`, concurrent callbacks, GC between `rb_protect` and `rb_jump_tag`,
+shared access to native storage by threads in the same Ractor, standard
+stream reassignment and the type reported by C after a move.
+
+## Running the gem ladder
+
 Run on the box with `tools/gemtest.sh <gem> [version]` (one gem) or
 `tools/gem_ladder.sh <name> <gem>...` (a list, from a private snapshot, detached; summary in
 `~/jdruby/gems-test/<name>.log`). One-off reproducers: `tests/gems/repro/<name>.rb`, run with

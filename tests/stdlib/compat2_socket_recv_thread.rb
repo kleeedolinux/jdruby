@@ -5,22 +5,33 @@ require "socket"
 srv = TCPServer.new("127.0.0.1", 0)
 port = srv.addr[1]
 got = []
+ready = Queue.new
 t = Thread.new do
   s = srv.accept
-  got << s.recv(1024)
-  got << s.recvfrom(1024)[0]
-  got << s.readpartial(10)
+  # TCP can split or coalesce writes. Have the writer wait for each new
+  # read operation so a delayed thread cannot consume the next message.
+  [[:recv, 3], [:recvfrom, 3], [:readpartial, 5]].each do |op, n|
+    ready << op
+    buf = +""
+    while buf.bytesize < n
+      chunk = s.public_send(op, n - buf.bytesize)
+      chunk = chunk[0] if op == :recvfrom
+      raise "unexpected EOF" if chunk.empty?
+      buf << chunk
+    end
+    got << buf
+  end
   s.close
 end
 c = TCPSocket.new("127.0.0.1", port)
-sleep 0.05
-c.write "one"
-sleep 0.05
-c.write "two"
-sleep 0.05
-c.write "three"
-t.join(5)
+%w[one two three].each do |message|
+  ready.pop
+  sleep 0.01 # give the reader a chance to wait on the socket
+  c.write message
+end
+raise "socket thread did not finish" unless t.join(5)
 c.close
+srv.close
 p got
 # read on a listening socket fails at once (net-ftp active mode: sock.read rescue nil)
 l = Socket.new(:INET, :STREAM)

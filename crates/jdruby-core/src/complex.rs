@@ -49,8 +49,16 @@ fn op(th: &mut Thread, a: Value, name: &str, b: Value) -> R {
 fn is_zero_exact(v: Value) -> bool {
     v == Value::fixnum(0) || typed::<crate::numeric::Rat>(v).is_some_and(|r| r.num() == num_bigint::BigInt::from(0))
 }
-fn check_real(th: &mut Thread, v: Value) -> R<()> {
-    if is_real(th, v)? { Ok(()) } else { Err(th.type_error("not a real")) }
+fn real_component(th: &mut Thread, v: Value) -> R {
+    if is_complex(v) {
+        let (real, imag) = parts(v);
+        if rb_eq(th, imag, Value::fixnum(0))? {
+            return Ok(real);
+        }
+    } else if is_real(th, v)? {
+        return Ok(v);
+    }
+    Err(th.type_error("not a real"))
 }
 fn neg_sign(th: &mut Thread, v: Value) -> R<bool> {
     if is_float(v) {
@@ -75,22 +83,22 @@ fn format(th: &mut Thread, s: Value, insp: bool) -> R<String> {
     Ok(out)
 }
 fn num_quo(th: &mut Thread, a: Value, b: Value) -> R {
-    if is_integer(a) && is_integer(b) {
-        let q = call_str(th, a, "quo", &[b])?;
-        if let Some(r) = typed::<crate::numeric::Rat>(q) {
-            if r.den() == num_bigint::BigInt::from(1) {
-                return Ok(int_from_big(r.num()));
-            }
+    let q = op(th, a, if is_float(a) { "/" } else { "quo" }, b)?;
+    if let Some(r) = typed::<crate::numeric::Rat>(q) {
+        if r.den() == num_bigint::BigInt::from(1) {
+            return Ok(int_from_big(r.num()));
         }
-        return Ok(q);
     }
-    op(th, a, "/", b)
+    Ok(q)
 }
 fn mul(th: &mut Thread, s: Value, o: Value) -> R {
     if !is_complex(o) && !is_real(th, o)? {
-        return crate::numeric::coerce_bin(th, s, o, intern("*"), "Complex");
+        return crate::numeric::coerce_bin(th, s, o, intern("*"));
     }
     let (a, b) = parts(s);
+    if !is_complex(o) {
+        return Ok(cpx_new(op(th, a, "*", o)?, op(th, b, "*", o)?));
+    }
     let (c, d) = parts(o);
     let ac = op(th, a, "*", c)?;
     let bd = op(th, b, "*", d)?;
@@ -102,7 +110,8 @@ fn mul(th: &mut Thread, s: Value, o: Value) -> R {
 }
 fn div(th: &mut Thread, s: Value, o: Value) -> R {
     if !is_complex(o) && !is_real(th, o)? {
-        return crate::numeric::coerce_bin(th, s, o, intern("/"), "Complex");
+        let name = if is_a(o, vm().c.numeric) { "quo" } else { "/" };
+        return crate::numeric::coerce_bin(th, s, o, intern(name));
     }
     let (a, b) = parts(s);
     if !is_complex(o) {
@@ -133,7 +142,7 @@ fn div(th: &mut Thread, s: Value, o: Value) -> R {
 fn addsub(th: &mut Thread, s: Value, o: Value, name: &str) -> R {
     let (a, b) = parts(s);
     if !is_complex(o) && !is_real(th, o)? {
-        return crate::numeric::coerce_bin(th, s, o, intern(name), "Complex");
+        return crate::numeric::coerce_bin(th, s, o, intern(name));
     }
     let (c, d) = parts(o);
     let re = op(th, a, name, c)?;
@@ -153,7 +162,7 @@ fn arg_f(th: &mut Thread, s: Value) -> R<f64> {
 }
 fn pow(th: &mut Thread, s: Value, e: Value) -> R {
     if !is_complex(e) && !is_real(th, e)? {
-        return crate::numeric::coerce_bin(th, s, e, intern("**"), "Complex");
+        return crate::numeric::coerce_bin(th, s, e, intern("**"));
     }
     if is_integer(e) && e.is_fixnum() {
         let n = e.as_fixnum();
@@ -193,7 +202,7 @@ fn c_eq(th: &mut Thread, s: Value, o: Value) -> R<bool> {
 }
 fn to_real(th: &mut Thread, s: Value, what: &str) -> R {
     let (a, b) = parts(s);
-    if !is_zero_exact(b) {
+    if (is_float(b) && what != "Rational") || !rb_eq(th, b, Value::fixnum(0))? {
         let st = format(th, s, false)?;
         return Err(th.raise(vm().c.range_error, format!("can't convert {} into {}", st, what)));
     }
@@ -409,12 +418,21 @@ fn complex_convert(th: &mut Thread, a: &[Value]) -> R {
 }
 fn c_s_rect(th: &mut Thread, _c: Value, a: &[Value], _b: Value) -> R {
     check_args(th, a, 1, 2)?;
-    for &x in a {
-        check_real(th, x)?;
-    }
-    Ok(cpx_new(a[0], arg(a, 1).or_zero()))
+    let re = real_component(th, a[0])?;
+    let im = if a.len() > 1 { real_component(th, a[1])? } else { Value::fixnum(0) };
+    Ok(cpx_new(re, im))
+}
+fn common_denominator(th: &mut Thread, s: Value) -> R<(Value, Value, Value)> {
+    let (re, im) = parts(s);
+    let x = call_str(th, re, "denominator", &[])?;
+    let y = call_str(th, im, "denominator", &[])?;
+    Ok((op(th, x, "lcm", y)?, x, y))
 }
 pub fn str_to_c(th: &mut Thread, s: Value) -> R {
+    let enc = crate::string::enc_info(str_enc(s));
+    if !enc.ascii {
+        return Err(th.raise(crate::string::compat_error_class(), format!("ASCII incompatible encoding: {}", enc.name)));
+    }
     let st = rstr(s).s.clone();
     Ok(match parse_complex(th, &st)? {
         Some(((r, i), _)) => cpx_new(r, i),
@@ -429,14 +447,16 @@ pub fn init() {
     def_s(c, "rect", -1, c_s_rect);
     def_s(c, "polar", -1, |th, _, a, _| {
         check_args(th, a, 1, 2)?;
+        let radius = real_component(th, a[0])?;
         if a.len() == 1 {
-            return Ok(cpx_new(a[0], Value::fixnum(0)));
+            return Ok(cpx_new(radius, float_new(0.0)));
         }
-        let r = expect_f64(th, a[0])?;
-        let t = expect_f64(th, a[1])?;
-        if a[1] == Value::fixnum(0) {
-            return Ok(cpx_new(a[0], float_new(0.0)));
+        let angle = real_component(th, a[1])?;
+        if angle == Value::fixnum(0) {
+            return Ok(cpx_new(radius, float_new(0.0)));
         }
+        let r = expect_f64(th, radius)?;
+        let t = expect_f64(th, angle)?;
         Ok(cpx_new(float_new(r * t.cos()), float_new(r * t.sin())))
     });
     const_set(c, intern("I"), cpx_new(Value::fixnum(0), Value::fixnum(1)));
@@ -446,6 +466,17 @@ pub fn init() {
     def(c, "rectangular", 0, |_, s, _, _| { let (a, b) = parts(s); Ok(ary_new(vec![a, b])) });
     def(c, "rect", 0, |_, s, _, _| { let (a, b) = parts(s); Ok(ary_new(vec![a, b])) });
     def(c, "real?", 0, |_, _, _, _| Ok(Value::FALSE));
+    def(c, "denominator", 0, |th, s, _, _| Ok(common_denominator(th, s)?.0));
+    def(c, "numerator", 0, |th, s, _, _| {
+        let (re, im) = parts(s);
+        let (d, x, y) = common_denominator(th, s)?;
+        let scale = |th: &mut Thread, v: Value, denominator: Value| -> R {
+            let n = call_str(th, v, "numerator", &[])?;
+            let factor = op(th, d, "/", denominator)?;
+            op(th, n, "*", factor)
+        };
+        Ok(cpx_new(scale(th, re, x)?, scale(th, im, y)?))
+    });
     def(c, "+", 1, |th, s, a, _| addsub(th, s, a[0], "+"));
     def(c, "-", 1, |th, s, a, _| addsub(th, s, a[0], "-"));
     def(c, "*", 1, |th, s, a, _| mul(th, s, a[0]));
@@ -558,8 +589,8 @@ pub fn init() {
     def(n, "phase", 0, argf);
     def(n, "polar", 0, |th, s, _, _| {
         let a = call_str(th, s, "abs", &[])?;
-        let neg = neg_sign(th, s)?;
-        Ok(ary_new(vec![a, if neg { float_new(std::f64::consts::PI) } else { Value::fixnum(0) }]))
+        let angle = call_str(th, s, "arg", &[])?;
+        Ok(ary_new(vec![a, angle]))
     });
 }
 

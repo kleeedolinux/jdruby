@@ -3,11 +3,17 @@ use crate::util::*;
 use jdruby_runtime::*;
 use crate::regexp::is_regexp;
 use num_bigint::{BigInt, Sign};
+use std::collections::{HashMap, HashSet};
 
+#[derive(Default)]
 struct Dumper {
     out: Vec<u8>,
-    syms: Vec<Value>,
-    objs: Vec<Value>,
+    // Value hashes the VM identity directly. No user #hash or #eql? runs.
+    syms: HashMap<Value, usize>,
+    objs: HashMap<Value, usize>,
+    encodings: HashMap<u64, usize>,
+    userdefs: HashSet<Value>,
+    next_object: usize,
     depth: i64,
 }
 impl Dumper {
@@ -41,47 +47,65 @@ impl Dumper {
         self.out.extend_from_slice(b);
     }
     fn symbol(&mut self, s: Value) {
-        if let Some(i) = self.syms.iter().position(|&x| x == s) {
+        if let Some(&i) = self.syms.get(&s) {
             self.byte(b';');
             self.long(i as i64);
             return;
         }
-        self.syms.push(s);
-        let b = sym_bytes(s).to_vec();
-        // marshal.c w_symbol + w_encoding: binary symbols carry no encoding, others
-        // than UTF-8 (UTF-16, EUC-JP...) the "encoding" ivar with their name
-        let se = if b.is_ascii() { None } else { sym_enc(s) };
-        if b.is_ascii() || se == Some(ENC_BINARY) {
-            self.byte(b':');
-            self.bytes(&b);
-        } else if let Some(e) = se.filter(|&e| e != ENC_UTF8 && e != ENC_ASCII) {
+        self.syms.insert(root(s), self.syms.len());
+        let b = sym_bytes(s);
+        let enc = symbol_encoding(s);
+        // UTF-16/32 can have only low bytes without being ASCII-compatible.
+        let carry_enc = enc != ENC_BINARY && !(b.is_ascii() && crate::string::enc_info(enc).ascii);
+        if carry_enc {
             self.byte(b'I');
-            self.byte(b':');
-            self.bytes(&b);
+        }
+        self.byte(b':');
+        self.bytes(b);
+        if carry_enc {
             self.long(1);
-            self.symbol(intern("encoding"));
-            let name = crate::string::enc_info(e).name.as_bytes().to_vec();
-            // the name is an object of the stream (it takes an object-table index)
-            self.objs.push(Value::NIL);
-            self.byte(b'"');
-            self.bytes(&name);
-        } else {
-            self.byte(b'I');
-            self.byte(b':');
-            self.bytes(&b);
-            self.long(1);
-            self.symbol(intern("E"));
-            self.byte(b'T');
+            self.encoding(enc);
         }
     }
-    fn remember(&mut self, v: Value) -> bool {
-        if let Some(i) = self.objs.iter().position(|&x| x == v) {
+    fn encoding(&mut self, enc: u64) {
+        match enc {
+            ENC_UTF8 | ENC_ASCII => {
+                self.symbol(intern("E"));
+                self.byte(if enc == ENC_UTF8 { b'T' } else { b'F' });
+            }
+            ENC_BINARY => {}
+            _ => {
+                // marshal.c encoding_name shares the name String between
+                // all objects in this stream, including regexps and symbols.
+                self.symbol(intern("encoding"));
+                if let Some(&i) = self.encodings.get(&enc) {
+                    self.byte(b'@');
+                    self.long(i as i64);
+                } else {
+                    self.encodings.insert(enc, self.next_object);
+                    self.next_object += 1;
+                    self.byte(b'"');
+                    self.bytes(crate::string::enc_info(enc).name.as_bytes());
+                }
+            }
+        }
+    }
+    fn link(&mut self, v: Value) -> bool {
+        if let Some(&i) = self.objs.get(&v) {
             self.byte(b'@');
             self.long(i as i64);
             return true;
         }
-        self.objs.push(v);
         false
+    }
+    fn remember(&mut self, v: Value) {
+        // A hook can return a temporary object or mutate the rest of the
+        // graph. The object table remains live through the complete dump.
+        // w_bigfixnum advances the index but never writes links for fixnums.
+        if !v.is_fixnum() {
+            self.objs.insert(root(v), self.next_object);
+        }
+        self.next_object += 1;
     }
 }
 fn float_repr(d: f64) -> String {
@@ -125,38 +149,6 @@ fn float_repr(d: f64) -> String {
     }
     out
 }
-fn enc_ivar(d: &mut Dumper, v: Value) -> usize {
-    match str_enc(v) {
-        ENC_BINARY => 0,
-        _ => {
-            let _ = d;
-            1
-        }
-    }
-}
-fn write_enc(d: &mut Dumper, v: Value) {
-    match str_enc(v) {
-        ENC_UTF8 => {
-            d.symbol(intern("E"));
-            d.byte(b'T');
-        }
-        ENC_ASCII => {
-            d.symbol(intern("E"));
-            d.byte(b'F');
-        }
-        ENC_BINARY => {}
-        i => {
-            // Any other encoding: CRuby writes `:encoding "<name>"` (the name is a raw
-            // String without ivars).
-            if let Some(info) = crate::string::ENCODINGS.get(i as usize) {
-                d.symbol(intern("encoding"));
-                d.objs.push(Value::UNDEF); // CRuby counts the name String as an object
-                d.byte(b'"');
-                d.bytes(info.name.as_bytes());
-            }
-        }
-    }
-}
 fn class_path(th: &mut Thread, c: Value) -> R<Value> {
     match class_name_opt(c) {
         Some(n) if !n.starts_with("#<") => Ok(intern(&n)),
@@ -183,9 +175,9 @@ fn user_ivars(v: Value) -> Vec<(Value, Value)> {
     ivar_list(v).into_iter().filter(|(k, _)| sym_bytes(*k).first() == Some(&b'@')).collect()
 }
 /// CRuby w_extended: modules an object was extended with are written as 'e' records
-/// (nearest first) before its type byte; a singleton class with its own methods cannot
-/// be dumped when `check` is set ("singleton can't be dumped").
-fn extended(th: &mut Thread, d: &mut Dumper, v: Value, check: bool) -> R<()> {
+/// (nearest first) before its type byte. A singleton class with its own
+/// methods or instance variables cannot be dumped.
+fn extended(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
     if !v.is_heap() || is_class_or_module(v) {
         return Ok(());
     }
@@ -193,18 +185,23 @@ fn extended(th: &mut Thread, d: &mut Dumper, v: Value, check: bool) -> R<()> {
     if !sc.is_heap() || !cdata(sc).singleton {
         return Ok(());
     }
-    if check {
-        let own = call_str(th, v, "singleton_methods", &[Value::FALSE])?;
-        // (compat9) CRuby w_extended: also a singleton class holding instance variables
-        if (is_array(own) && !ary_ref(own).is_empty()) || !user_ivars(sc).is_empty() {
-            return Err(th.type_error("singleton can't be dumped"));
-        }
+    // Like marshal.c w_extended, inspect the actual singleton class.
+    // Private methods count too. The object may override reflection APIs.
+    if !cdata(sc).mtable.is_empty() || !user_ivars(sc).is_empty() {
+        return Err(th.type_error("singleton can't be dumped"));
     }
-    let anc = call_str(th, sc, "ancestors", &[])?;
-    let base = call_str(th, obj_class(v), "ancestors", &[])?;
-    let first = if is_array(base) { ary_ref(base).first().copied() } else { None };
-    let mods: Vec<Value> = if is_array(anc) { ary_ref(anc).iter().skip(1).copied().take_while(|&m| Some(m) != first).collect() } else { vec![] };
-    for m in mods {
+    let base = obj_class(v);
+    let n = ancestors(sc).len().saturating_sub(ancestors(base).len());
+    let mods = ancestors(sc)[..n].to_vec();
+    root_all(&mods);
+    for (i, mut m) in mods.into_iter().enumerate() {
+        if m == sc {
+            if i == 0 {
+                continue;
+            }
+            // The class name separates prepended and extended modules.
+            m = base;
+        }
         // CRuby w_extended words an anonymous module as a class
         if class_name_opt(m).is_none_or(|n| n.starts_with("#<")) {
             let s = inspect_str(th, m)?;
@@ -217,12 +214,16 @@ fn extended(th: &mut Thread, d: &mut Dumper, v: Value, check: bool) -> R<()> {
     Ok(())
 }
 fn dump(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
+    check_native_stack(th)?;
     if d.depth == 0 {
         return Err(th.arg_error("exceed depth limit"));
     }
-    d.depth -= 1;
+    let parent_limit = d.depth;
+    if d.depth > 0 {
+        d.depth -= 1;
+    }
     let r = dump_inner(th, d, v);
-    d.depth += 1;
+    d.depth = parent_limit;
     r
 }
 fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
@@ -250,10 +251,11 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         d.symbol(v);
         return Ok(());
     }
-    if d.remember(v) {
+    if d.link(v) {
         return Ok(());
     }
     if is_integer(v) {
+        d.remember(v);
         let x = big_of(v);
         d.byte(b'l');
         d.byte(if x.sign() == Sign::Minus { b'-' } else { b'+' });
@@ -266,6 +268,7 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         return Ok(());
     }
     if is_float(v) {
+        d.remember(v);
         d.byte(b'f');
         let s = float_repr(float_val(v));
         d.bytes(s.as_bytes());
@@ -274,58 +277,61 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
     let cls = obj_class(v);
     // user hooks
     if !is_class_or_module(v) && respond_to(v, intern("marshal_dump"), true) {
+        d.remember(v);
         let data = call_str(th, v, "marshal_dump", &[])?;
-        extended(th, d, v, false)?;
+        // A user-defined dump carries the payload, not the singleton class.
+        // Explicit 'e' records in an input stream can still override the loader.
         d.byte(b'U');
         let cp = class_path(th, cls)?;
         d.symbol(cp);
         return dump(th, d, data);
     }
     if !is_class_or_module(v) && respond_to(v, intern("_dump"), true) {
-        let s = call_str(th, v, "_dump", &[Value::fixnum(-1)])?;
-        let s = expect_str(th, s)?;
-        // the returned String's encoding and instance variables travel with it
-        // (all of them: Time#_dump keeps sub-microseconds in nano_num/nano_den, no @)
-        let mut sivs = ivar_list(s);
-        // compat9: a Time's own @ivars go first (marshal.c time_mdump copies them)
-        if const_get_own(vm().c.object, intern("Time")).is_some_and(|tc| is_a(v, tc)) {
-            let mut own = user_ivars(v);
-            own.retain(|(k, _)| !sivs.iter().any(|(x, _)| x == k));
-            own.extend(sivs);
-            sivs = own;
+        if !d.userdefs.insert(root(v)) {
+            return Err(th.runtime_error("can't dump recursive object using _dump()"));
         }
-        for k in ["nano_num", "nano_den", "offset", "zone"] {
+        let s = call_str(th, v, "_dump", &[int_from_i64(d.depth)])?;
+        if !is_string(s) {
+            return Err(th.type_error("_dump() must return string"));
+        }
+        // Time#_dump also carries private attributes without an @ prefix.
+        let mut sivs = ivar_list(s);
+        for k in ["nano_num", "nano_den", "submicro", "offset", "zone"] {
             if ivar_defined(s, intern(k)) {
                 sivs.push((intern(k), ivar_get(s, intern(k))));
             }
         }
-        let n = enc_ivar(d, s) + sivs.len();
+        let enc = str_enc(s);
+        let n = usize::from(enc != ENC_BINARY) + sivs.len();
+        root_pairs(&sivs);
         if n > 0 {
             d.byte(b'I');
         }
         d.byte(b'u');
         let cp = class_path(th, cls)?;
         d.symbol(cp);
-        d.bytes(&rstr(s).s.clone());
+        d.bytes(&rstr(s).s);
         if n > 0 {
             d.long(n as i64);
-            write_enc(d, s);
-            // marshal.c: the ivar values are entered in the object table before the
-            // object itself (its _load result is registered after reading them)
-            let me = d.objs.pop();
+            d.encoding(enc);
             for (k, x) in sivs {
                 d.symbol(k);
                 dump(th, d, x)?;
             }
-            if let Some(me) = me {
-                d.objs.push(me);
-            }
         }
+        // _load receives a String with all its attributes. Only the return
+        // value becomes linkable, after those attributes have been loaded.
+        d.userdefs.remove(&v);
+        d.remember(v);
         return Ok(());
     }
+    d.remember(v);
+    // Hooks can mutate the original graph while we descend. Keep every
+    // snapshot used after a recursive call visible to the collector.
     let ivs = if is_kind(v, Kind::Object) { vec![] } else { user_ivars(v) };
+    root_pairs(&ivs);
     let uclass = |th: &mut Thread, d: &mut Dumper, base: Value| -> R<()> {
-        extended(th, d, v, true)?;
+        extended(th, d, v)?;
         if cls != base {
             d.byte(b'C');
             let cp = class_path(th, cls)?;
@@ -334,16 +340,17 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         Ok(())
     };
     if is_string(v) {
-        let n = enc_ivar(d, v) + ivs.len();
+        let enc = str_enc(v);
+        let n = usize::from(enc != ENC_BINARY) + ivs.len();
         if n > 0 {
             d.byte(b'I');
         }
         uclass(th, d, vm().c.string)?;
         d.byte(b'"');
-        d.bytes(&rstr(v).s.clone());
+        d.bytes(&rstr(v).s);
         if n > 0 {
             d.long(n as i64);
-            write_enc(d, v);
+            d.encoding(enc);
             for (k, x) in ivs {
                 d.symbol(k);
                 dump(th, d, x)?;
@@ -352,44 +359,23 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         return Ok(());
     }
     if is_regexp(v) {
-        let src = call_str(th, v, "source", &[])?;
-        let ov = call_str(th, v, "options", &[])?;
-        let opts = expect_int(th, ov)?;
+        let re = typed::<crate::regexp::Re>(v).ok_or_else(|| th.type_error("uninitialized Regexp"))?;
+        let src = crate::regexp::source_bytes(th, re)?;
+        let opts = crate::regexp::public_options(re);
         // marshal.c w_encoding with the Regexp's own encoding: binary -> none,
         // UTF-8 -> E true, US-ASCII -> E false, others -> encoding "<name>"
-        let ev = call_str(th, v, "encoding", &[])?;
-        let en = call_str(th, ev, "name", &[])?;
-        let en = str_lossy(en);
-        let nenc = usize::from(en != "ASCII-8BIT");
-        let n = nenc + ivs.len();
+        let enc = re.enc;
+        let n = usize::from(enc != ENC_BINARY) + ivs.len();
         if n > 0 {
             d.byte(b'I');
         }
         uclass(th, d, vm().c.regexp)?;
         d.byte(b'/');
-        // compat9: the source bytes in the regexp's own encoding (UTF-16/32 keep theirs)
-        let src = if !matches!(en.as_str(), "ASCII-8BIT" | "UTF-8" | "US-ASCII") && crate::string::enc_index_by_name(&en).is_some() {
-            call_str(th, src, "encode", &[str_from(en.clone())]).unwrap_or(src)
-        } else {
-            src
-        };
-        d.bytes(&rstr(src).s.clone());
+        d.bytes(&src);
         d.byte((opts & 0xff) as u8);
         if n > 0 {
             d.long(n as i64);
-            match en.as_str() {
-                "ASCII-8BIT" => {}
-                "UTF-8" | "US-ASCII" => {
-                    d.symbol(intern("E"));
-                    d.byte(if en == "UTF-8" { b'T' } else { b'F' });
-                }
-                _ => {
-                    d.symbol(intern("encoding"));
-                    d.byte(b'"');
-                    d.bytes(en.as_bytes());
-                    d.objs.push(Value::UNDEF); // the name String counts as an object
-                }
-            }
+            d.encoding(enc);
             for (k, x) in ivs {
                 d.symbol(k);
                 dump(th, d, x)?;
@@ -404,6 +390,7 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         uclass(th, d, vm().c.array)?;
         d.byte(b'[');
         let items = ary_ref(v).clone();
+        root_all(&items);
         d.long(items.len() as i64);
         for x in items {
             dump(th, d, x)?;
@@ -434,6 +421,7 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         let def = rhash(v).h.default;
         d.byte(if def.is_nil() { b'{' } else { b'}' });
         let pairs = hash_pairs(v);
+        root_pairs(&pairs);
         d.long(pairs.len() as i64);
         for (k, x) in pairs {
             dump(th, d, k)?;
@@ -491,49 +479,62 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
         return dump(th, d, ary_new(pair));
     }
     if is_a(v, vm().c.struct_) || is_a(v, crate::struct_::data_class()) {
-        let sivs = user_ivars(v);
-        if !sivs.is_empty() {
+        if !ivs.is_empty() {
             d.byte(b'I');
         }
-        extended(th, d, v, true)?;
+        extended(th, d, v)?;
         d.byte(b'S');
         let cp = class_path(th, cls)?;
         d.symbol(cp);
-        let ms = call_str(th, v, "members", &[])?;
-        let vals = call_str(th, v, if is_a(v, vm().c.struct_) { "to_a" } else { "deconstruct" }, &[])?;
-        let ms = ary_ref(ms).clone();
-        let vals = ary_ref(vals).clone();
+        let ms = crate::struct_::members_of(cls);
+        let data = typed::<crate::struct_::StructData>(v).ok_or_else(|| th.type_error(format!("class {} not a struct", class_name(cls))))?;
+        let vals = data.vals().to_vec();
+        if ms.len() != vals.len() {
+            return Err(th.type_error("struct size differs"));
+        }
+        root_all(&vals);
         d.long(ms.len() as i64);
         for (m, x) in ms.into_iter().zip(vals) {
             d.symbol(m);
             dump(th, d, x)?;
         }
-        dump_ivars(th, d, sivs)?;
+        dump_ivars(th, d, ivs)?;
+        return Ok(());
+    }
+    if let Some(status) = typed::<crate::process::PStatus>(v) {
+        let (pid, code) = (status.pid, status.st);
+        d.byte(b'o');
+        d.symbol(class_path(th, cls)?);
+        d.long(if pid == 0 { 0 } else { 2 });
+        if pid != 0 {
+            d.symbol(intern("status"));
+            dump(th, d, fix(code as i64))?;
+            d.symbol(intern("pid"));
+            dump(th, d, fix(pid as i64))?;
+        }
         return Ok(());
     }
     if is_kind(v, Kind::Object) || is_exception(v) {
         if is_a(v, vm().c.set) {
-            // Ruby 4 core Set: dumped as an object with a @hash ivar
+            // set.c compat_dumper writes a separate Hash whose default is
+            // false. Its identity flag, depth and links follow Hash rules.
+            extended(th, d, v)?;
             let h = ivar_get(v, intern("__h"));
+            let payload = root(hash_new());
+            if is_hash(h) {
+                hash_copy_into(payload, h);
+            }
+            hash_set_default(payload, Value::FALSE);
             d.byte(b'o');
-            d.symbol(intern("Set"));
+            d.symbol(class_path(th, cls)?);
             d.long(1);
             d.symbol(intern("@hash"));
-            d.objs.push(h);
-            d.byte(b'}');
-            let keys: Vec<Value> = if is_hash(h) { hash_pairs(h).into_iter().map(|p| p.0).collect() } else { vec![] };
-            d.long(keys.len() as i64);
-            for k in keys {
-                dump(th, d, k)?;
-                d.byte(b'T');
-            }
-            d.byte(b'F');
-            return Ok(());
+            return dump(th, d, payload);
         }
         // Thread::Mutex / Queue / ConditionVariable are C data in CRuby: not dumpable
         for n in ["Mutex", "Queue", "ConditionVariable"] {
             if let Some(k) = const_get_own(vm().c.thread, intern(n)) {
-                if is_class(k) && call_str(th, v, "is_a?", &[k])?.truthy() {
+                if is_class(k) && is_a(v, k) {
                     // thread_sync.c: Queue/SizedQueue/ConditionVariable define marshal_dump
                     // raising "can't dump"; Mutex has no dumper at all
                     let msg = if n == "Mutex" { format!("no _dump_data is defined for class {}", class_name(cls)) } else { format!("can't dump {}", class_name(cls)) };
@@ -541,7 +542,7 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
                 }
             }
         }
-        extended(th, d, v, true)?;
+        extended(th, d, v)?;
         d.byte(b'o');
         let cp = class_path(th, cls)?;
         d.symbol(cp);
@@ -552,13 +553,25 @@ fn dump_inner(th: &mut Thread, d: &mut Dumper, v: Value) -> R<()> {
             ivs.retain(|(k, _)| sym_bytes(*k).first() == Some(&b'@'));
             ivs.insert(0, (intern("bt"), bt));
             ivs.insert(0, (intern("mesg"), msg));
+            let cause = ivar_get(v, sym::IV_CAUSE);
+            if !cause.is_nil() {
+                ivs.push((sym::IV_CAUSE, cause));
+            }
         }
+        root_pairs(&ivs);
         d.long(ivs.len() as i64);
         for (k, x) in ivs {
             d.symbol(k);
             dump(th, d, x)?;
         }
         return Ok(());
+    }
+    if v.is_heap() && is_typed_kind(kind_of_heap(v)) && respond_to(v, intern("_dump_data"), true) {
+        extended(th, d, v)?;
+        d.byte(b'd');
+        d.symbol(class_path(th, cls)?);
+        let data = call_str(th, v, "_dump_data", &[])?;
+        return dump(th, d, data);
     }
     let s = class_name(cls);
     Err(th.type_error(format!("no _dump_data is defined for class {}", s)))
@@ -611,11 +624,24 @@ fn frexp(x: f64) -> (f64, i32) {
     (f, e)
 }
 
+fn marshal_encoding(th: &mut Thread, key: &[u8], value: Value) -> R<Option<u64>> {
+    match key {
+        b"E" if value == Value::TRUE => Ok(Some(ENC_UTF8)),
+        b"E" if value == Value::FALSE => Ok(Some(ENC_ASCII)),
+        b"encoding" => {
+            let name = expect_str(th, value)?;
+            Ok(crate::string::enc_index_by_name(&str_lossy(name)))
+        }
+        _ => Ok(None),
+    }
+}
+
 struct Loader {
     b: Vec<u8>,
     pos: usize,
     syms: Vec<Value>,
     objs: Vec<Value>,
+    complete: Vec<bool>,
     proc_: Value,
     freeze: bool,
     /// The stream being read (nil for a String source): bytes are pulled from it only as
@@ -626,11 +652,12 @@ struct Loader {
 impl Loader {
     /// Makes `n` more bytes available at `pos` (from the stream, if any).
     fn need(&mut self, th: &mut Thread, n: usize) -> R<()> {
-        while self.b.len() < self.pos + n {
+        let end = self.pos.checked_add(n).ok_or_else(|| th.arg_error("marshaled data too big"))?;
+        while self.b.len() < end {
             if self.io.is_nil() {
                 return Err(th.arg_error("marshal data too short"));
             }
-            let want = self.pos + n - self.b.len();
+            let want = end - self.b.len();
             let chunk = call_str(th, self.io, "read", &[Value::fixnum(want as i64)])?;
             if !is_string(chunk) || rstr(chunk).s.is_empty() {
                 return Err(th.raise(vm().c.eof_error, "end of file reached"));
@@ -668,13 +695,17 @@ impl Loader {
         Ok(x)
     }
     fn bytes(&mut self, th: &mut Thread) -> R<Vec<u8>> {
-        let n = self.long(th)? as usize;
+        let n = self.length(th)?;
         self.need(th, n)?;
         let v = self.b[self.pos..self.pos + n].to_vec();
         self.pos += n;
         Ok(v)
     }
+    fn length(&mut self, th: &mut Thread) -> R<usize> {
+        usize::try_from(self.long(th)?).map_err(|_| th.arg_error("negative length"))
+    }
     fn symbol(&mut self, th: &mut Thread) -> R<Value> {
+        check_native_stack(th)?;
         let c = self.byte(th)?;
         self.symbol_body(th, c)
     }
@@ -692,23 +723,27 @@ impl Loader {
                 self.syms.get(i).copied().ok_or_else(|| th.arg_error("bad symbol"))
             }
             b'I' => {
-                let c2 = self.byte(th)?;
+                let mut c2 = self.byte(th)?;
+                while c2 == b'I' {
+                    c2 = self.byte(th)?;
+                }
+                if c2 == b';' {
+                    return Err(th.arg_error("dump format error (symlink with encoding)"));
+                }
                 let s = self.symbol_body(th, c2)?;
                 let idx = self.syms.len().saturating_sub(1);
-                let n = self.long(th)?;
+                let n = self.length(th)?;
                 let mut enc = None;
                 for _ in 0..n {
                     let k = self.symbol(th)?;
                     let x = self.load(th)?;
-                    match sym_bytes(k) {
-                        b"E" => enc = Some(if x.truthy() { ENC_UTF8 } else { ENC_ASCII }),
-                        b"encoding" if is_string(x) => enc = crate::string::enc_index_by_name(&str_lossy(x)),
-                        _ => {}
+                    if let Some(e) = marshal_encoding(th, sym_bytes(k), x)? {
+                        enc = Some(e);
                     }
                 }
                 match enc {
                     Some(e) if c2 == b':' => {
-                        let s2 = intern_bytes_enc(sym_bytes(s), e);
+                        let s2 = if crate::string::enc_info(e).ascii { intern_bytes_enc(sym_bytes(s), e) } else { intern_encoded_symbol(sym_bytes(s), e) };
                         if let Some(slot) = self.syms.get_mut(idx) {
                             *slot = s2;
                         }
@@ -723,11 +758,12 @@ impl Loader {
     fn reg(&mut self, v: Value) -> usize {
         root(v);
         self.objs.push(v);
+        self.complete.push(false);
         self.objs.len() - 1
     }
     fn post(&mut self, th: &mut Thread, v: Value) -> R {
         // CRuby r_leave: freeze: true dedups plain Strings (rb_str_to_interned_str)
-        let v = if self.freeze && is_string(v) && obj_class(v) == vm().c.string {
+        let v = if self.freeze && is_string(v) && class_of(v) == vm().c.string && ivar_list(v).is_empty() {
             call_str(th, v, "-@", &[])?
         } else if self.freeze && !is_class_or_module(v) {
             freeze(v)
@@ -735,130 +771,163 @@ impl Loader {
             v
         };
         if self.proc_.truthy() {
-            return call_proc(th, self.proc_, &[v], Value::NIL);
+            // A replacement returned by the load proc is absent from the
+            // object table and can outlive another callback (e.g. Hash key).
+            return call_proc(th, self.proc_, &[v], Value::NIL).map(root);
         }
         Ok(v)
     }
     fn load(&mut self, th: &mut Thread) -> R {
+        check_native_stack(th)?;
         let c = self.byte(th)?;
-        self.load_body(th, c, None)
+        self.load_body(th, c)
     }
-    fn set_ivars(&mut self, th: &mut Thread, v: Value) -> R<Value> {
-        let mut v = v;
-        let n = self.long(th)?;
+    /// Read the encoding attributes of a String (including the source of
+    /// a Regexp or an _load payload) without dispatching through overrides.
+    fn set_ivars(&mut self, th: &mut Thread, v: Value, payload: bool) -> R<()> {
+        let n = self.length(th)?;
         for _ in 0..n {
             let k = self.symbol(th)?;
             let x = self.load(th)?;
-            let kb = sym_bytes(k).to_vec();
-            if is_string(v) || is_regexp(v) {
-                if kb == b"E" || kb == b"encoding" {
-                    let enc = if kb == b"E" { if x.truthy() { "UTF-8".to_string() } else { "US-ASCII".to_string() } } else { str_lossy(x) };
-                    let ev = str_from(enc);
-                    if is_string(v) {
-                        call_str(th, v, "force_encoding", &[ev])?;
-                    } else if kb == b"encoding" {
-                        // compat9: a Regexp in another encoding (UTF-16/32...): rebuild it from
-                        // its source bytes in that encoding (marshal.c r_object TYPE_REGEXP)
-                        let src = call_str(th, v, "source", &[])?;
-                        let src = call_str(th, src, "b", &[])?;
-                        call_str(th, src, "force_encoding", &[ev])?;
-                        let opts = call_str(th, v, "options", &[])?;
-                        let cls = obj_class(v);
-                        let v2 = call_str(th, vm().c.regexp, "new", &[src, opts])?;
-                        hdr(v2).class = cls;
-                        root(v2);
-                        for o in self.objs.iter_mut() {
-                            if *o == v {
-                                *o = v2;
-                            }
-                        }
-                        v = v2;
-                    }
+            let kb = sym_bytes(k);
+            if is_string(v) {
+                if let Some(enc) = marshal_encoding(th, kb, x)? {
+                    crate::string::force_enc(v, enc);
                     continue;
                 }
             }
-            if kb.first() == Some(&b'@') {
+            if payload || kb.first() == Some(&b'@') {
+                if !v.is_heap() {
+                    return Err(th.arg_error("dump format error"));
+                }
                 ivar_set_raw(v, k, x);
             }
         }
-        Ok(v)
+        Ok(())
     }
     fn path(&mut self, th: &mut Thread, name: &[u8]) -> R {
         let s = str_from(String::from_utf8_lossy(name).into_owned());
         let obj = vm().c.object;
         match call_str(th, obj, "const_get", &[s]) {
-            Ok(c) => Ok(c),
+            Ok(c) if is_class_or_module(c) => Ok(root(c)),
+            Ok(_) => Err(th.arg_error(format!("{} does not refer to class/module", String::from_utf8_lossy(name)))),
             Err(_) => {
                 th.clear_pending();
                 Err(th.arg_error(format!("undefined class/module {}", String::from_utf8_lossy(name))))
             }
         }
     }
-    fn load_body(&mut self, th: &mut Thread, c: u8, ucls: Option<Value>) -> R {
+    fn class_path(&mut self, th: &mut Thread, name: &[u8]) -> R {
+        let class = self.path(th, name)?;
+        if !is_class(class) {
+            return Err(th.arg_error(format!("{} does not refer to class", String::from_utf8_lossy(name))));
+        }
+        if cdata(class).singleton {
+            return Err(th.type_error("singleton can't be loaded"));
+        }
+        Ok(class)
+    }
+    fn load_body(&mut self, th: &mut Thread, mut c: u8) -> R {
+        // Consume only the wrappers of this object. Nested objects are loaded
+        // independently, so an outer extension never leaks into a payload.
+        let mut modules = Vec::new();
+        let mut prepended = None;
+        let mut ivars = false;
+        loop {
+            match c {
+                b'I' if !ivars => ivars = true,
+                b'e' => {
+                    let name = self.symbol(th)?;
+                    let m = self.path(th, sym_bytes(name))?;
+                    if is_class(m) {
+                        if prepended.is_some() || cdata(m).singleton {
+                            return Err(th.arg_error("dump format error (prepended class)"));
+                        }
+                        // A class ends the group of prepends. Later 'e'
+                        // wrappers belong to the object below this group.
+                        prepended = Some((m, std::mem::take(&mut modules)));
+                    } else if is_module(m) {
+                        modules.push(m);
+                    } else {
+                        return Err(th.arg_error("dump format error (extension)"));
+                    }
+                }
+                _ => break,
+            }
+            c = self.byte(th)?;
+        }
+        let idx = self.objs.len();
         let v = match c {
             b'0' => Value::NIL,
             b'T' => Value::TRUE,
             b'F' => Value::FALSE,
-            b'i' => {
-                let x = self.long(th)?;
-                fix(x)
+            b'i' => fix(self.long(th)?),
+            b':' if ivars => {
+                self.pos -= 1;
+                ivars = false;
+                self.symbol_body(th, b'I')?
             }
-            b':' | b';' => return self.symbol_body(th, c),
+            b':' => self.symbol_body(th, c)?,
+            b';' => return self.symbol_body(th, c),
             b'@' => {
                 let i = self.long(th)? as usize;
-                return self.objs.get(i).copied().ok_or_else(|| th.arg_error("dump format error (unlinked)"));
+                let linked = self.objs.get(i).copied().ok_or_else(|| th.arg_error("dump format error (unlinked)"))?;
+                // A cycle may reference an object before it has all its
+                // members. Do not expose a partial object to the load proc.
+                return if self.complete[i] { self.post(th, linked) } else { Ok(linked) };
             }
-            b'I' => {
-                let c2 = self.byte(th)?;
-                if c2 == b':' {
-                    self.pos -= 1;
-                    let s = self.symbol_body(th, b'I');
-                    return s;
+            b'u' => {
+                // CRuby r_object: the ivars of an _dump String are set on it before
+                // _load (Time keeps nano_num/nano_den/offset there, no @)
+                let n = self.symbol(th)?;
+                let k = self.class_path(th, sym_bytes(n))?;
+                if !respond_to(k, intern("_load"), true) {
+                    return Err(th.type_error(format!("class {} needs to have method '_load'", class_name(k))));
                 }
-                if c2 == b'u' {
-                    // CRuby r_object: the ivars of an _dump String are set on it before
-                    // _load (Time keeps nano_num/nano_den/offset there, no @)
-                    let n = self.symbol(th)?;
-                    let k = self.path(th, sym_bytes(n))?;
-                    let b = self.bytes(th)?;
-                    let s = str_from_vec(b, ENC_BINARY);
-                    root(s);
-                    let cnt = self.long(th)?;
-                    for _ in 0..cnt {
-                        let nm = self.symbol(th)?;
-                        let x = self.load(th)?;
-                        let kb = sym_bytes(nm).to_vec();
-                        if kb == b"E" || kb == b"encoding" {
-                            let enc = if kb == b"E" { if x.truthy() { "UTF-8".to_string() } else { "US-ASCII".to_string() } } else { str_lossy(x) };
-                            call_str(th, s, "force_encoding", &[str_from(enc)])?;
-                        } else {
-                            ivar_set_raw(s, nm, x);
-                        }
-                    }
-                    let o = call_str(th, k, "_load", &[s])?;
-                    // compat9: Time's @ivars travel on the _dump String (marshal.c time_mload)
-                    if const_get_own(vm().c.object, intern("Time")).is_some_and(|tc| is_a(o, tc)) {
-                        for (nm, x) in user_ivars(s) {
-                            ivar_set_raw(o, nm, x);
-                        }
-                    }
-                    self.reg(o);
-                    return self.post(th, o);
+                let b = self.bytes(th)?;
+                let s = str_from_vec(b, ENC_BINARY);
+                root(s);
+                if ivars {
+                    self.set_ivars(th, s, true)?;
+                    ivars = false;
                 }
-                let v = self.load_body_raw(th, c2, ucls)?;
-                let v = self.set_ivars(th, v)?;
-                return self.post(th, v);
+                let o = call_str(th, k, "_load", &[s])?;
+                // TYPE_USERDEF registers the result of _load before calling
+                // the compatibility loader. Links to an Encoding refer to
+                // the name String, while the first value is the Encoding.
+                self.reg(o);
+                if k == vm().c.encoding { call_str(th, k, "find", &[o])? } else { o }
             }
-            _ => self.load_body_raw(th, c, ucls)?,
+            _ => self.load_body_raw(th, c, None, false, &mut modules, &mut ivars)?,
         };
-        // a String/Regexp without the 'I' wrapper (binary encoding) and a bare _dump object
-        // leave here too (freeze:, proc; compat7: core/marshal/load_spec "# encoding: binary")
-        if matches!(c, b'0' | b'T' | b'F' | b'i' | b'"' | b'/' | b'u') {
-            return self.post(th, v);
+        if !v.is_heap() && (!modules.is_empty() || prepended.is_some()) {
+            return Err(th.type_error("can't define singleton"));
         }
-        Ok(v)
+        while let Some(m) = modules.pop() {
+            extend_object(th, v, m)?;
+        }
+        if let Some((k, mut front)) = prepended {
+            if class_of(v) != k {
+                return Err(th.arg_error(format!(
+                    "prepended class {} differs from class {}", class_name(k), class_name(obj_class(v))
+                )));
+            }
+            let sc = singleton_class(th, v)?;
+            while let Some(m) = front.pop() {
+                prepend_module(th, sc, m)?;
+            }
+        }
+        if ivars {
+            self.set_ivars(th, v, false)?;
+        }
+        // TYPE_USERDEF and TYPE_USRMARSHAL use a separate completion
+        // path in CRuby. Their links are returned directly.
+        if !matches!(c, b'u' | b'U') && self.objs.get(idx) == Some(&v) {
+            self.complete[idx] = true;
+        }
+        self.post(th, v)
     }
-    fn load_body_raw(&mut self, th: &mut Thread, c: u8, ucls: Option<Value>) -> R {
+    fn load_body_raw(&mut self, th: &mut Thread, c: u8, ucls: Option<Value>, by_id: bool, modules: &mut Vec<Value>, ivars: &mut bool) -> R {
         match c {
             b'"' => {
                 let b = self.bytes(th)?;
@@ -871,13 +940,13 @@ impl Loader {
             }
             b'l' => {
                 let sign = self.byte(th)?;
-                let n = self.long(th)? as usize * 2;
+                let n = self.length(th)?.checked_mul(2).ok_or_else(|| th.arg_error("marshaled data too big"))?;
                 self.need(th, n)?;
                 let x = BigInt::from_bytes_le(if sign == b'-' { Sign::Minus } else { Sign::Plus }, &self.b[self.pos..self.pos + n]);
                 self.pos += n;
                 let v = int_from_big(x);
                 self.reg(v);
-                self.post(th, v)
+                Ok(v)
             }
             b'f' => {
                 let b = self.bytes(th)?;
@@ -896,10 +965,10 @@ impl Loader {
                 };
                 let v = float_new(f);
                 self.reg(v);
-                self.post(th, v)
+                Ok(v)
             }
             b'[' => {
-                let n = self.long(th)?;
+                let n = self.length(th)?;
                 let a = ary_new(vec![]);
                 if let Some(k) = ucls {
                     hdr(a).class = k;
@@ -909,11 +978,14 @@ impl Loader {
                     let x = self.load(th)?;
                     ary_push(a, x);
                 }
-                self.post(th, a)
+                Ok(a)
             }
             b'{' | b'}' => {
-                let n = self.long(th)?;
+                let n = self.length(th)?;
                 let h = hash_new();
+                // Equal but distinct keys must survive insertion. Switching
+                // on identity after insertion cannot recover collapsed keys.
+                rhash(h).h.cmp_id = by_id;
                 if let Some(k) = ucls {
                     hdr(h).class = k;
                 }
@@ -927,17 +999,27 @@ impl Loader {
                     let dv = self.load(th)?;
                     hash_set_default(h, dv);
                 }
-                self.post(th, h)
+                Ok(h)
             }
             b'/' => {
-                let src = self.bytes(th)?;
+                // The pattern's character set is stored after its bytes.
+                // Build it only after reading those attributes, as marshal.c
+                // does, so wide or multibyte input is interpreted correctly.
+                let src = root(str_from_vec(self.bytes(th)?, ENC_BINARY));
                 let opts = self.byte(th)? as i64;
-                let r = crate::regexp::regexp_new(th, &src, opts)?;
-                // compat9: a 'C' record (Regexp subclass) keeps its class
+                let idx = self.reg(Value::NIL);
+                if *ivars {
+                    self.set_ivars(th, src, false)?;
+                    *ivars = false;
+                }
+                let r = root(crate::regexp::r_new_plain(th, &[src, fix(opts)])?);
                 if let Some(k) = ucls {
                     hdr(r).class = k;
                 }
-                self.reg(r);
+                for (name, value) in user_ivars(src) {
+                    ivar_set_raw(r, name, value);
+                }
+                self.objs[idx] = r;
                 Ok(r)
             }
             b'c' | b'm' | b'M' => {
@@ -950,7 +1032,7 @@ impl Loader {
                     return Err(th.arg_error(format!("{} does not refer to {}", String::from_utf8_lossy(&n), what)));
                 }
                 self.reg(k);
-                self.post(th, k)
+                Ok(k)
             }
             b'C' => {
                 let n = self.symbol(th)?;
@@ -970,20 +1052,24 @@ impl Loader {
                 } else if k == vm().c.hash && (c2 == b'{' || c2 == b'}') {
                     by_id = true;
                 }
-                let v = self.load_body_raw(th, c2, Some(k))?;
-                // (not for a Hash already frozen by freeze: true: rehashing needs hash_set)
-                if by_id && is_hash(v) && !rhash(v).h.cmp_id && !is_frozen(v) {
-                    rhash(v).h.cmp_id = true;
-                    hash_rehash(th, v)?;
+                let expected = match c2 {
+                    b'{' | b'}' => vm().c.hash,
+                    b'[' => vm().c.array,
+                    b'"' => vm().c.string,
+                    b'/' => vm().c.regexp,
+                    _ => return Err(th.arg_error("dump format error (user class)")),
+                };
+                if !is_class(k) || !ancestors(k).contains(&expected) {
+                    return Err(th.arg_error("dump format error (user class)"));
                 }
-                Ok(v)
+                self.load_body_raw(th, c2, Some(k), by_id, modules, ivars)
             }
             b'o' => {
                 let n = self.symbol(th)?;
                 let nb = sym_bytes(n).to_vec();
                 if nb == b"Range" {
                     let idx = self.reg(Value::NIL);
-                    let cnt = self.long(th)?;
+                    let cnt = self.length(th)?;
                     let (mut b, mut e, mut x) = (Value::NIL, Value::NIL, false);
                     for _ in 0..cnt {
                         let k = self.symbol(th)?;
@@ -998,26 +1084,70 @@ impl Loader {
                     let r = range_new(b, e, x);
                     root(r);
                     self.objs[idx] = r;
-                    return self.post(th, r);
+                    return Ok(r);
                 }
-                let k = self.path(th, &nb)?;
-                if k == vm().c.set {
-                    let idx = self.reg(Value::NIL);
-                    let cnt = self.long(th)?;
+                let k = self.class_path(th, &nb)?;
+                if Some(k) == const_get_own(vm().c.process, intern("Status")) {
+                    let status = alloc_instance(th, k)?;
+                    self.reg(status);
+                    let mut pid = Value::NIL;
+                    let mut code = Value::NIL;
+                    let cnt = self.length(th)?;
+                    for _ in 0..cnt {
+                        let key = self.symbol(th)?;
+                        let val = self.load(th)?;
+                        match sym_str(key) {
+                            "pid" => pid = val,
+                            "status" => code = val,
+                            _ => {}
+                        }
+                    }
+                    let pid = if pid.is_nil() { 0 } else { crate::io::io_int(th, pid)? };
+                    let code = if code.is_nil() { 0 } else { crate::io::io_int(th, code)? };
+                    let st = typed::<crate::process::PStatus>(status).ok_or_else(|| th.arg_error("dump format error"))?;
+                    st.pid = pid;
+                    st.st = code;
+                    return Ok(status);
+                }
+                if class_includes(k, vm().c.set) {
+                    let set = alloc_instance(th, k)?;
+                    if !is_kind(set, Kind::Object) {
+                        return Err(th.arg_error("dump format error"));
+                    }
+                    self.reg(set);
+                    let cnt = self.length(th)?;
                     let mut h = Value::NIL;
                     for _ in 0..cnt {
-                        self.symbol(th)?;
-                        h = self.load(th)?;
+                        let name = self.symbol(th)?;
+                        let value = self.load(th)?;
+                        if name == intern("@hash") {
+                            h = value;
+                        }
                     }
-                    let keys = if is_hash(h) { hash_pairs(h).into_iter().map(|p| p.0).collect() } else { vec![] };
-                    let s = crate::misc::set_from(th, &keys)?;
-                    root(s);
-                    self.objs[idx] = s;
-                    return self.post(th, s);
+                    if !is_hash(h) {
+                        return Err(th.type_error(format!("wrong argument type {} (expected Hash)", class_name(obj_class(h)))));
+                    }
+                    // compat_loader consumes the entries into a separate
+                    // table. The load proc may keep its own copy of @hash.
+                    let entries = hash_pairs(h);
+                    root_pairs(&entries);
+                    let table = root(hash_new());
+                    rhash(table).h.cmp_id = rhash(h).h.cmp_id;
+                    ivar_set_raw(set, intern("__h"), table);
+                    for (key, val) in entries {
+                        if val != Value::TRUE {
+                            return Err(th.runtime_error(format!("expect true as Set value: {}", class_name(obj_class(val)))));
+                        }
+                        hash_set(th, table, key, Value::TRUE)?;
+                    }
+                    return Ok(set);
                 }
-                let o = call_str(th, k, "allocate", &[])?;
+                let o = alloc_instance(th, k)?;
+                if !is_kind(o, Kind::Object) && !is_exception(o) {
+                    return Err(th.arg_error("dump format error"));
+                }
                 self.reg(o);
-                let cnt = self.long(th)?;
+                let cnt = self.length(th)?;
                 for _ in 0..cnt {
                     let key = self.symbol(th)?;
                     let val = self.load(th)?;
@@ -1029,49 +1159,65 @@ impl Loader {
                         ivar_set_raw(o, key, val);
                     }
                 }
-                self.post(th, o)
+                Ok(o)
             }
             b'S' => {
                 let n = self.symbol(th)?;
-                let k = self.path(th, sym_bytes(n))?;
-                let idx = self.reg(Value::NIL);
-                let cnt = self.long(th)?;
-                let h = hash_new();
-                let vals = ary_new(vec![]);
-                for _ in 0..cnt {
-                    let m = self.symbol(th)?;
-                    let x = self.load(th)?;
-                    hash_set(th, h, m, x)?;
-                    ary_push(vals, x);
+                let k = self.class_path(th, sym_bytes(n))?;
+                let cnt = self.length(th)?;
+                let o = alloc_instance(th, k)?;
+                let fields = typed::<crate::struct_::StructData>(o).ok_or_else(|| th.type_error(format!("class {} not a struct", class_name(k))))?;
+                let members = crate::struct_::members_of(k);
+                if cnt != members.len() || cnt != fields.vals().len() {
+                    return Err(th.type_error(format!("struct {} not compatible (struct size differs)", class_name(k))));
                 }
-                let o = if is_a(k, crate::struct_::data_class()) || cdata(k).superclass == crate::struct_::data_class() || ancestors(k).contains(&crate::struct_::data_class()) {
-                    call_kw(th, k, sym::NEW, &[h], Value::NIL, true)?
-                } else {
-                    let o = call_str(th, k, "allocate", &[])?;
-                    for (i, x) in ary_ref(vals).clone().into_iter().enumerate() {
-                        call_str(th, o, "[]=", &[fix(i as i64), x])?;
+                // Register before reading values so a field may refer back
+                // to its own record. Marshal bypasses constructors and []=.
+                self.reg(o);
+                for (i, member) in members.into_iter().enumerate() {
+                    let slot = self.symbol(th)?;
+                    if member != slot {
+                        return Err(th.type_error(format!("struct {} not compatible (:{} for :{})", class_name(k), sym_str(slot), sym_str(member))));
                     }
-                    o
-                };
-                root(o);
-                self.objs[idx] = o;
-                self.post(th, o)
+                    let x = self.load(th)?;
+                    typed::<crate::struct_::StructData>(o).ok_or_else(|| th.arg_error("dump format error"))?.set(i, x);
+                    wb(o, x);
+                }
+                if class_includes(k, crate::struct_::data_class()) {
+                    freeze(o);
+                }
+                Ok(o)
             }
             b'U' => {
                 let n = self.symbol(th)?;
-                let k = self.path(th, sym_bytes(n))?;
+                let k = self.class_path(th, sym_bytes(n))?;
                 // CRuby r_object TYPE_USRMARSHAL: the object is allocated and registered
                 // before its data is read, so back-references inside the marshal_dump data
                 // (ActiveRecord Association -> @proxy -> @association) resolve to it
-                let pre = if k == vm().c.rational || k == vm().c.complex { None } else { Some(call_str(th, k, "allocate", &[])?) };
+                let pre = if k == vm().c.rational || k == vm().c.complex { None } else { Some(alloc_instance(th, k)?) };
                 if let Some(o) = pre {
                     root(o);
+                    while let Some(m) = modules.pop() {
+                        extend_object(th, o, m)?;
+                    }
+                    if !respond_to(o, intern("marshal_load"), true) {
+                        return Err(th.type_error(format!("instance of {} needs to have method 'marshal_load'", class_name(k))));
+                    }
                 }
                 let idx = self.reg(pre.unwrap_or(Value::NIL));
                 let data = self.load(th)?;
                 let o = if let Some(o) = pre {
                     call_str(th, o, "marshal_load", &[data])?;
+                    if data.is_heap() {
+                        for (name, value) in user_ivars(data) {
+                            if !ivar_defined(o, name) {
+                                ivar_set_raw(o, name, value);
+                            }
+                        }
+                    }
                     o
+                } else if !is_array(data) {
+                    return Err(th.arg_error("wrong dump data"));
                 } else if k == vm().c.rational {
                     let a = ary_ref(data).clone();
                     let kern = vm().c.kernel;
@@ -1081,37 +1227,25 @@ impl Loader {
                     let kern = vm().c.kernel;
                     call_str(th, kern, "Complex", &a)?
                 } else {
-                    let o = call_str(th, k, "allocate", &[])?;
-                    call_str(th, o, "marshal_load", &[data])?;
-                    o
+                    return Err(th.arg_error("dump format error"));
                 };
                 root(o);
                 self.objs[idx] = o;
-                self.post(th, o)
-            }
-            b'u' => {
-                let n = self.symbol(th)?;
-                let k = self.path(th, sym_bytes(n))?;
-                let b = self.bytes(th)?;
-                let s = str_from_vec(b, ENC_BINARY);
-                let o = call_str(th, k, "_load", &[s])?;
-                self.reg(o);
                 Ok(o)
             }
-            b'e' => {
-                let m = self.symbol(th)?;
-                let md = self.path(th, sym_bytes(m))?;
-                let o = self.load(th)?;
-                // freeze: true froze the object already: CRuby extends before freezing
-                let refreeze = self.freeze && o.is_heap() && hdr(o).flags & FL_FROZEN != 0;
-                if refreeze {
-                    jdruby_gc::fl_clear(o, FL_FROZEN);
+            b'd' => {
+                let n = self.symbol(th)?;
+                let k = self.class_path(th, sym_bytes(n))?;
+                let o = alloc_instance(th, k)?;
+                if !o.is_heap() || !is_typed_kind(kind_of_heap(o)) {
+                    return Err(th.arg_error("dump format error"));
                 }
-                let r = call_str(th, o, "extend", &[md]);
-                if refreeze {
-                    jdruby_gc::fl_set(o, FL_FROZEN);
+                self.reg(o);
+                if !respond_to(o, intern("_load_data"), true) {
+                    return Err(th.type_error(format!("class {} needs to have instance method '_load_data'", class_name(k))));
                 }
-                r?;
+                let data = self.load(th)?;
+                call_str(th, o, "_load_data", &[data])?;
                 Ok(o)
             }
             _ => Err(th.arg_error(format!("dump format error(0x{:x})", c))),
@@ -1129,7 +1263,7 @@ fn m_dump(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
             io = x;
         }
     }
-    let mut d = Dumper { out: vec![4, 8], syms: vec![], objs: vec![], depth: if depth < 0 { i64::MAX } else { depth } }; // compat11: CRuby's limit (w_object)
+    let mut d = Dumper { out: vec![4, 8], depth, ..Dumper::default() };
     // compat11: the port must respond to #write (TypeError) and is switched to binmode
     if io.truthy() {
         if !respond_to(io, intern("write"), true) {
@@ -1168,7 +1302,7 @@ fn m_load(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let freeze = kw_get(th, kw, "freeze")?.is_some_and(|v| v.truthy());
     let _g = root_scope();
     root(io);
-    let mut l = Loader { b, pos: 0, syms: vec![], objs: vec![], proc_: arg(&a, 1), freeze, io };
+    let mut l = Loader { b, pos: 0, syms: vec![], objs: vec![], complete: vec![], proc_: arg(&a, 1), freeze, io };
     l.need(th, 2)?;
     let (major, minor) = (l.b[0], l.b[1]);
     if major != 4 || minor > 8 {

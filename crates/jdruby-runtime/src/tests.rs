@@ -171,6 +171,29 @@ fn ivars_inline_and_spill() {
     assert_eq!(str_lossy(ivar_get(o2, names[5])), "x");
 }
 
+#[test]
+fn eval_keeps_the_lexical_slots_without_pinning_the_binding() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let th = init(vec![]);
+    let _roots = root_scope();
+    let caller = root(binding_of_frame(std::ptr::null_mut()));
+    let outer = intern("outside_eval");
+    binding_local_set(caller, outer, str_from("retained"));
+    let env = binding_payload(caller).unwrap().env;
+    let meta = binding_payload(caller).unwrap().meta;
+    let data = root(eval_data(th, env, vm().main_obj, vm().top_cref));
+    binding_svar_home(th, caller, data);
+    assert_eq!(rproc(data).extra, caller);
+    binding_finish_eval(data, caller, Value::NIL, std::ptr::null());
+    let later = intern("added_later");
+    binding_local_set(caller, later, str_from("private"));
+    jdruby_gc::collect(true);
+    assert!(rproc(data).extra.is_nil());
+    let saved = root(binding_new(vm().main_obj, rproc(data).env, meta, vm().top_cref));
+    assert_eq!(str_lossy(binding_local_get(saved, outer).unwrap()), "retained");
+    assert_eq!(binding_local_get(saved, later), None);
+}
+
 /// Array/String storage in the GC heap: growth, inline->buffer transition,
 /// large buffers, ownership after old buffers die, under GC stress.
 #[test]

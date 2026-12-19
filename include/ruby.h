@@ -7,6 +7,7 @@
 #define HAVE_RUBY_IO_H 1
 #define HAVE_RUBY_MEMORY_VIEW_H 1
 #define HAVE_RUBY_ONIGURUMA_H 1
+#define HAVE_RUBY_RACTOR_H 1
 #define HAVE_RUBY_RE_H 1
 #define HAVE_RUBY_REGEX_H 1
 #define HAVE_RUBY_ST_H 1

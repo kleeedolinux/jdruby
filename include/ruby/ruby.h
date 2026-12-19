@@ -308,6 +308,7 @@ void rb_jd_fl_unset(VALUE obj, VALUE f);
 long rb_num2long(VALUE);
 unsigned long rb_num2ulong(VALUE);
 long rb_num2int(VALUE);
+__attribute__((noreturn)) void rb_out_of_int(SIGNED_VALUE);
 long rb_fix2int(VALUE);
 unsigned long rb_num2uint(VALUE);
 unsigned long rb_fix2uint(VALUE);
@@ -339,7 +340,7 @@ static inline VALUE rb_ulong2num_inline(unsigned long v) { return RB_POSFIXABLE(
 static inline VALUE rb_int2num_inline(int v) { return RB_INT2FIX(v); }
 static inline VALUE rb_uint2num_inline(unsigned int v) { return RB_INT2FIX(v); }
 static inline int rb_long2int_inline(long n) {
-    if (n < INT_MIN || n > INT_MAX) rb_num2int(rb_long2num_inline(n));
+    if (n < INT_MIN || n > INT_MAX) rb_out_of_int(n);
     return (int)n;
 }
 #define rb_long2int(n) rb_long2int_inline(n)

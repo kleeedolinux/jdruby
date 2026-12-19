@@ -15,6 +15,228 @@ static DOUBLE: AtomicU64 = AtomicU64::new(0);
 static TROOTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 static SETUP: Once = Once::new();
 
+#[test]
+fn config_and_object_sizes_cannot_wrap() {
+    assert_eq!(micros("123"), Some(123_000));
+    assert_eq!(micros(&u64::MAX.to_string()), None);
+    assert_eq!(kib("0"), Some(0));
+    assert_eq!(kib("8"), Some(8192));
+    assert_eq!(kib(&(usize::MAX / 1024 + 1).to_string()), None);
+    assert_eq!(collect::runaway_ns(u64::MAX, usize::MAX), u64::MAX);
+    assert_eq!(heap::object_size(0), Some(16));
+    assert_eq!(heap::object_size(17), Some(24));
+    assert_eq!(heap::object_size(1 << 30), Some(1 << 30));
+    assert_eq!(heap::object_size(isize::MAX as usize), None);
+    assert_eq!(heap::object_size(usize::MAX - 7), None);
+    assert_eq!(heap::object_size(usize::MAX), None);
+    assert!(heap::card_prefix(usize::MAX) > usize::MAX >> heap::CARD_SHIFT);
+}
+
+#[test]
+fn bounded_history_keeps_paired_samples_in_order() {
+    let mut h = heap::History::new(4);
+    for n in 0..10_000 {
+        h.push((n, n + 1));
+    }
+    assert_eq!(h.iter().copied().collect::<Vec<_>>(), [(9996, 9997), (9997, 9998), (9998, 9999), (9999, 10_000)]);
+    h.set_limit(1);
+    assert_eq!(h.iter().next(), Some(&(9999, 10_000)));
+    h.push((1, 2));
+    assert_eq!(h.iter().copied().collect::<Vec<_>>(), [(1, 2)]);
+}
+
+#[test]
+fn profiles_complete_cycles_excluding_heap_walks() {
+    with_thread(|| unsafe {
+        init(Config { slice_ns: 1, ..Config::default() });
+        collect(true);
+        profile::clear();
+        profile::set_enabled(true);
+        profile::set_measure(false);
+        let ns = profile::measured_ns();
+        let p = new_obj(1);
+        root(0, p);
+        let big = new_obj(4096);
+        root(1, big);
+        let before = stats();
+        collect::start_cycle(&mut heap::lock_heap(thread::current()));
+        verify_internal_consistency().unwrap();
+        assert!(profile::snapshot().unwrap().1.is_empty());
+        assert_eq!(profile::latest().2, "marking");
+        start(true, true, true);
+        verify_internal_consistency().unwrap();
+        assert_eq!(profile::measured_ns(), ns);
+        profile::set_measure(true);
+        let (count, rows) = profile::snapshot().unwrap();
+        assert_eq!(count, before.young_collections + before.full_collections + 1);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].flags.major && rows[0].flags.immediate_sweep);
+        assert_eq!(rows[0].gc_ns, profile::elapsed_ns());
+        assert!(rows[0].gc_ns > 0 && rows[0].objects >= 2);
+        assert!(rows[0].used <= rows[0].total);
+        profile::set_enabled(false);
+        collect(false);
+        assert!(profile::snapshot().is_none());
+        assert!(profile::measured_ns() > ns);
+        profile::set_enabled(true);
+        assert_eq!(profile::snapshot().unwrap().1.len(), 1);
+        profile::clear();
+        assert!(profile::snapshot().unwrap().1.is_empty());
+        profile::set_enabled(false);
+    });
+}
+
+#[test]
+fn metadata_verifier_rejects_mismatched_marks_and_resumes_mutators() {
+    with_thread(|| unsafe {
+        init(Config::default());
+        let p = new_obj(1);
+        root(0, p);
+        collect(true);
+        verify_internal_consistency().unwrap();
+        (*p).flags ^= GC_MARK;
+        let err = verify_internal_consistency();
+        (*p).flags ^= GC_MARK;
+        assert_eq!(err, Err("JDGC: inconsistent mark and header"));
+        verify_internal_consistency().unwrap();
+        collect(true);
+        assert!(is_heap_object(p as u64));
+    });
+}
+
+#[test]
+fn occupancy_counts_open_regions_and_shared_lines_once() {
+    with_thread(|| unsafe {
+        collect(true);
+        let before = collect::occupancy(&mut heap::lock_heap(thread::current()));
+        for i in 0..32 {
+            root(i, new_obj(0));
+        }
+        let mut h = heap::lock_heap(thread::current());
+        let now = collect::occupancy(&mut h);
+        assert_eq!(now.bytes, before.bytes + 32 * 24);
+        assert_eq!(now.free + now.partial + now.full, h.blocks.len());
+        assert!(now.lines * block::LINE_SIZE >= now.bytes);
+        assert!(now.lines - before.lines < 32);
+    });
+}
+
+#[test]
+fn size_counts_follow_open_regions_growth_and_collection() {
+    with_thread(|| unsafe {
+        init(Config::default());
+        collect(true);
+        let before = stats_by_size();
+        let count = stats().young_collections;
+        // 24, 40, 48, 80, 88, 160, 168, 320, 328, 640, 648 and 32,792 bytes.
+        for (i, n) in [0, 2, 3, 7, 8, 17, 18, 37, 38, 77, 78, 4096].into_iter().enumerate() {
+            root(i, new_obj(n));
+        }
+        let p = new_obj(1);
+        root(12, p);
+        let now = stats_by_size();
+        let kinds = heap_kind_counts();
+        assert!(kinds[TK as usize] >= 13);
+        assert_eq!(kinds.iter().sum::<u64>(), now.iter().map(|p| p.live).sum::<u64>());
+        assert_eq!(count, stats().young_collections);
+        for (i, n) in [3, 2, 2, 2, 4].into_iter().enumerate() {
+            assert_eq!(now[i].live - before[i].live, n);
+            assert!(now[i].total_blocks >= now[i].blocks && now[i].blocks > 0);
+        }
+        if try_extend(p, 32, 80) {
+            let next = stats_by_size();
+            assert_eq!(next[0].live + 1, now[0].live);
+            assert_eq!(next[1].live, now[1].live + 1);
+            (*p).flags = ((*p).flags & 0xffff_ffff) | (7u64 << 32);
+        }
+        assert!(!grow_large(get_root(11), usize::MAX));
+        verify_internal_consistency().unwrap();
+        clear_roots();
+        for full in [false, true] {
+            clobber_stack();
+            collect(full);
+            let pools = stats_by_size();
+            let st = stats();
+            assert_eq!(pools.iter().map(|p| p.live).sum::<u64>(), st.allocated_objects - st.freed_objects);
+            assert_eq!(pools.iter().map(|p| p.freed).sum::<u64>(), st.freed_objects);
+            verify_internal_consistency().unwrap();
+        }
+    });
+}
+
+#[test]
+fn requested_verification_checks_references_for_one_cycle() {
+    with_thread(|| unsafe {
+        init(Config::default());
+        collect(true);
+        // Unit tests start with verification forced on.
+        heap::lock_heap(thread::current()).cfg.verify = false;
+        let holder = new_obj(1);
+        root(0, holder);
+        let child = new_obj(0);
+        set(holder, 1, Value::from_ptr(child));
+        let before = stats();
+        collect_verified().unwrap();
+        assert_eq!(stats().verified, before.verified + 1);
+        assert_eq!(stats().full_collections, before.full_collections + 1);
+        collect(true);
+        assert_eq!(stats().verified, before.verified + 1);
+        assert_eq!(get(holder, 1), child);
+        heap::lock_heap(thread::current()).cfg.verify = true;
+    });
+}
+
+#[test]
+fn suspending_gc_finishes_pending_work_and_manual_gc_still_runs() {
+    with_thread(|| unsafe {
+        init(Config { young_size: 256 << 10, ..Config::default() });
+        collect(true);
+        let p = new_obj(1);
+        root(0, p);
+        collect::start_cycle(&mut heap::lock_heap(thread::current()));
+        assert!(!set_disabled(true));
+        assert!(set_disabled(true));
+        let before = stats();
+        let _ = make_garbage(20_000, 8);
+        let after = stats();
+        assert_eq!(before.pause_count, after.pause_count);
+        start(true, false, false);
+        assert_eq!(stats().full_collections, before.full_collections + 1);
+        assert!(set_disabled(false));
+        assert!(!set_disabled(false));
+        assert!(is_heap_object(p as u64));
+    });
+}
+
+#[test]
+fn no_automatic_majors_keeps_survivors_and_barriers_young() {
+    with_thread(|| unsafe {
+        init(Config { young_size: 256 << 10, ..Config::default() });
+        let parent = new_obj(2);
+        root(0, parent);
+        collect(true);
+        set_allow_full_mark(false);
+        let n = stats().full_collections;
+        let small = new_obj(1);
+        let large = new_obj(4096);
+        set(parent, 1, Value::from_ptr(small));
+        set(parent, 2, Value::from_ptr(large));
+        for _ in 0..8 {
+            heap::lock_heap(thread::current()).need_full = true;
+            let _ = make_garbage(4000, 9);
+            collect(false);
+            assert!(value_is_young(Value::from_ptr(small)));
+            assert!(value_is_young(Value::from_ptr(large)));
+        }
+        assert_eq!(stats().full_collections, n);
+        collect(true);
+        assert_eq!(stats().full_collections, n + 1);
+        assert!(!allow_full_mark());
+        set_allow_full_mark(true);
+        init(Config::default());
+    });
+}
+
 unsafe fn nslots(o: *mut Header) -> usize {
     ((*o).flags >> 32) as usize
 }
@@ -148,6 +370,7 @@ fn failed_test_does_not_block_the_next_collection() {
     let t = std::thread::spawn(|| {
         with_thread(|| unsafe {
             let _ = make_garbage(100, 1);
+            let _slot = TestWeakSlot::new(Value::NIL);
             panic!("deliberate test failure");
         })
     });
@@ -155,6 +378,7 @@ fn failed_test_does_not_block_the_next_collection() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         with_thread(|| unsafe {
+            assert!(lock(&WEAK_SLOTS).is_empty(), "failed test left a dangling weak slot");
             let _ = make_garbage(100, 1);
             collect(true);
         });
@@ -216,6 +440,13 @@ unsafe fn stack_child(s: *mut Header) -> i64 {
     id(y)
 }
 
+// Only the numeric id may survive in the caller's stack frame when
+// checking that dropping the last precise root releases the child.
+#[inline(never)]
+unsafe fn stack_child_id(s: *mut Header) -> i64 {
+    id(get(s, 1))
+}
+
 #[test]
 fn stack_objects_are_roots_only() {
     with_thread(|| unsafe {
@@ -247,7 +478,7 @@ fn stack_objects_are_roots_only() {
         clobber_stack();
         collect(false);
         collect(true);
-        assert_eq!(id(get(s2, 1)), yid);
+        assert_eq!(stack_child_id(s2), yid);
         assert!(!finalized(yid));
         // dropped from the root: its children die
         clear_roots();
@@ -671,6 +902,26 @@ fn finalizers_exactly_once() {
 
 static WEAK_CB_SEEN: AtomicU64 = AtomicU64::new(0);
 static WEAK_TARGET: AtomicU64 = AtomicU64::new(0);
+
+// A failed assertion must not leave the next test's collector writing
+// through a dead stack address. Keep the slot stable even if this guard
+// moves, and unregister it before its storage is freed, including on unwind.
+struct TestWeakSlot(Box<core::cell::UnsafeCell<Value>>);
+
+impl TestWeakSlot {
+    fn new(value: Value) -> Self {
+        let slot = Self(Box::new(core::cell::UnsafeCell::new(value)));
+        unsafe { register_weak_slot(slot.0.get()) };
+        slot
+    }
+}
+
+impl Drop for TestWeakSlot {
+    fn drop(&mut self) {
+        unsafe { unregister_weak_slot(self.0.get()) };
+    }
+}
+
 unsafe fn weak_cb(ctx: &WeakCtx) {
     let t = Value(WEAK_TARGET.load(Ordering::Relaxed));
     if t.is_heap() && !ctx.is_alive(t) {
@@ -688,24 +939,18 @@ unsafe fn weak_setup(s1: *mut Value) {
 #[test]
 fn weak_refs_cleared() {
     with_thread(|| unsafe {
-        let s1: *mut Value = Box::into_raw(Box::new(Value::NIL));
-        let s2: *mut Value = Box::into_raw(Box::new(Value::NIL));
-        register_weak_slot(s1);
-        register_weak_slot(s2);
+        let s1 = TestWeakSlot::new(Value::NIL);
+        let s2 = TestWeakSlot::new(Value::NIL);
         add_weak_callback(weak_cb);
-        weak_setup(s1);
+        weak_setup(s1.0.get());
         let live = new_obj(0);
         root(0, live);
-        *s2 = Value::from_ptr(live);
+        *s2.0.get() = Value::from_ptr(live);
         clobber_stack();
         collect(false);
-        assert!((*s1).is_nil(), "weak slot to dead object not cleared");
-        assert_eq!(*s2, Value::from_ptr(live));
+        assert!((*s1.0.get()).is_nil(), "weak slot to dead object not cleared");
+        assert_eq!(*s2.0.get(), Value::from_ptr(live));
         assert_eq!(WEAK_CB_SEEN.load(Ordering::Relaxed), 1);
-        unregister_weak_slot(s1);
-        unregister_weak_slot(s2);
-        drop(Box::from_raw(s1));
-        drop(Box::from_raw(s2));
     });
 }
 
@@ -740,6 +985,44 @@ fn mutator(t: usize, iters: usize) {
 }
 
 #[test]
+fn allocation_totals_survive_concurrent_refills_and_thread_exit() {
+    with_thread(|| unsafe {
+        const THREADS: u64 = 4;
+        const N: u64 = 12_000;
+        init(Config { young_size: 128 << 10, ..Config::default() });
+        let start = total_allocated_objects();
+        let workers: Vec<_> = (0..THREADS).map(|_| std::thread::spawn(|| {
+            let anchor = 0u64;
+            register_thread(core::ptr::null_mut(), black_box(&anchor) as *const u64 as *const u8);
+            for i in 0..N {
+                black_box(new_obj(if i % 512 == 0 { 4096 } else { 3 }));
+            }
+            unregister_thread(core::ptr::null_mut());
+        })).collect();
+        blocking_enter(core::ptr::null_mut());
+        let mut last = start;
+        let mut monotonic = true;
+        while workers.iter().any(|worker| !worker.is_finished()) {
+            let n = total_allocated_objects();
+            monotonic &= n >= last;
+            last = n;
+            std::thread::yield_now();
+        }
+        blocking_leave(core::ptr::null_mut());
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert!(monotonic && last <= start + THREADS * N);
+        assert_eq!(total_allocated_objects(), start + THREADS * N);
+        assert_eq!(stats().allocated_objects, total_allocated_objects());
+        collect(true);
+        assert_eq!(total_allocated_objects(), start + THREADS * N);
+        let h = heap::lock_heap(thread::current());
+        assert_eq!(h.young_objs0, start + THREADS * N, "a major must start a new survival window");
+    });
+}
+
+#[test]
 fn multi_thread_stress() {
     with_thread(|| {
         let before = stats();
@@ -766,7 +1049,7 @@ fn multi_thread_stress() {
 fn stress_mode() {
     with_thread(|| unsafe {
         init(Config { stress: true, ..Config::default() });
-        let before = pause_log().len();
+        let before = stats().pause_count;
         let keep = make_list(300);
         let ids = list_ids(keep);
         for i in 0..300 {
@@ -779,7 +1062,7 @@ fn stress_mode() {
             assert_eq!(list_ids(get(m, 1)), ids);
         }
         // every slow path pauses (young collection or full-cycle slice)
-        assert!(pause_log().len() - before > 100);
+        assert!(stats().pause_count - before > 100);
         assert!(stats().full_collections > 0);
         assert_eq!(list_ids(keep), ids);
         init(Config::default());
@@ -896,14 +1179,15 @@ unsafe fn incremental_round(seed: u64, nodes: usize, weak: bool) {
     }
     root(0, head);
     collect(true); // everything old
-    let mut wslot = Value::NIL;
-    if weak {
+    let _weak_slot = if weak {
         let w = new_obj(1);
         set(w, 1, Value::from_ptr(new_obj(0)));
-        wslot = Value::from_ptr(w);
-        register_weak_slot(&mut wslot);
+        let slot = TestWeakSlot::new(Value::from_ptr(w));
         set(ns[0], 2, Value::from_ptr(w)); // reachable now
-    }
+        Some(slot)
+    } else {
+        None
+    };
     let mut want: Vec<i64> = ns.iter().map(|&n| id(get(n, 2))).collect();
     init(Config { slice_ns: 1, slice_bytes: 0, ..Config::default() });
     {
@@ -932,9 +1216,6 @@ unsafe fn incremental_round(seed: u64, nodes: usize, weak: bool) {
     assert_eq!(got, want);
     for &n in ns.iter() {
         assert_eq!(id(get(get(n, 2), 1)) > 0, true);
-    }
-    if weak {
-        unregister_weak_slot(&mut wslot);
     }
     black_box(&ns);
 }
@@ -1312,6 +1593,12 @@ unsafe fn rt19_regrow(owner: *mut Header, aging_new: bool) -> Option<(i64, i64)>
     let mut nb = core::ptr::null_mut();
     if aging_new {
         nb = black_box(new_obj(N));
+    } else {
+        // Allocating the replacement large buffer takes the slow path and
+        // advances the marker by one slice. Leave more than two slices of
+        // reachable work, so that adoption is actually between marking and
+        // termination even if the collector no longer defers termination.
+        root(5, make_list(2048));
     }
     while !ready(nb) && n < 100_000 {
         let _ = make_garbage(8, 2);
@@ -1321,6 +1608,7 @@ unsafe fn rt19_regrow(owner: *mut Header, aging_new: bool) -> Option<(i64, i64)>
         nb = new_obj(N);
     }
     let ok = ready(nb);
+    TROOTS[5].store(Value::NIL.0, Ordering::Relaxed);
     core::ptr::copy_nonoverlapping(slot(b, 1), slot(nb, 1), N);
     // the owner refers to its buffer without a barrier (hash.rs regrow)
     *slot(owner, 1) = Value::from_ptr(nb);
@@ -1494,6 +1782,42 @@ fn card_marked_large_object() {
                 assert!(!finalized(xid));
             }
         }
+    });
+}
+
+/// Leave a remembered card on a large object that is still young. This
+/// happens when a mutator writes through a black, aging buffer during an
+/// incremental young mark. A later collection can find a young referent
+/// on the card without reaching the buffer itself.
+#[inline(never)]
+unsafe fn leave_unreachable_card() -> i64 {
+    let holder = new_obj(8192);
+    let value = Value::from_ptr(new_obj(2));
+    (*holder).flags |= GC_MARK | GC_AGED | GC_AGING;
+    *slot(holder, 30) = value;
+    write_barrier_slot(holder, slot(holder, 30), value);
+    assert_ne!((*holder).flags & GC_CREM, 0);
+    (*holder).flags &= !(GC_MARK | GC_AGING);
+    id(holder)
+}
+
+#[test]
+fn dead_young_buffer_cannot_leave_a_remembered_card() {
+    with_thread(|| unsafe {
+        init(Config { young_age: 2, ..Config::default() });
+        collect(true);
+        let holder = leave_unreachable_card();
+        clobber_stack();
+        collect(false);
+        assert!(finalized(holder), "the unreachable holder should be swept");
+        {
+            let rem = lock(&heap::GLOBAL_REMSET);
+            let idx = heap::INDEX.read().unwrap();
+            for &e in rem.iter().filter(|&&e| e & 1 != 0) {
+                assert!(idx.large.contains_key(&(e & !1)), "remembered card points into a released buffer");
+            }
+        }
+        collect(true);
     });
 }
 
@@ -1721,6 +2045,18 @@ unsafe fn swap_buffer(o: *mut Header) -> (usize, i64) {
 unsafe fn buffer_marked(o: *mut Header) -> bool {
     (*get(o, 1)).flags & GC_MARK != 0
 }
+
+// Keep the buffer address out of the caller's frame. Evaluating the
+// receiver of set before make_list can spill it to a stack slot that
+// remains a valid conservative root through the end of the cycle.
+#[inline(never)]
+unsafe fn attach_buffer_list(o: *mut Header) -> i64 {
+    let bid = attach_large(o);
+    let list = make_list(50_000);
+    set(get(o, 1), 1, Value::from_ptr(list));
+    bid
+}
+
 #[inline(never)]
 fn step_cycle(work: usize) -> bool {
     clobber_stack();
@@ -1739,10 +2075,9 @@ fn buffer_retired_during_cycle_freed_by_it() {
     with_thread(|| unsafe {
         let o = new_obj(1);
         root(0, o);
-        let bid = attach_large(o);
         // a long list behind the buffer keeps the cycle marking for many
         // slices after the buffer itself was marked
-        set(get(o, 1), 1, Value::from_ptr(make_list(50_000)));
+        let bid = attach_buffer_list(o);
         clobber_stack();
         collect(true); // old
         clobber_stack();
@@ -1877,6 +2212,7 @@ fn evacuation_moves_and_updates_slots() {
         collect(true); // sparse blocks are candidates now
         let s = stats();
         assert!(s.moved_objects > m0 + 1000, "only {} objects moved ({} candidate blocks)", s.moved_objects - m0, s.evac_blocks);
+        assert!(s.allocated_objects >= s.freed_objects + before.len() as u64, "moved objects counted as dead");
         assert_eq!(list_ids_checked(get_root(1)), before);
         let mut cfg = Config::default();
         cfg.stress = true;
@@ -2021,6 +2357,45 @@ unsafe fn write_captured_slot(words: &mut [u64]) -> i64 {
 }
 
 #[test]
+fn parked_stack_rechecks_batch_edges_and_partial_ranges() {
+    with_thread(|| unsafe {
+        #[inline(never)]
+        unsafe fn write_refs(words: &mut [u64]) -> Vec<i64> {
+            [0, 1, 2, 31, 32, 33, 34, 63, 64, 65, 66, 95, 96].map(|i| {
+                let o = new_obj(if i == 64 { 4096 } else { 1 });
+                words[i] = o as u64 + 8;
+                id(o)
+            }).to_vec()
+        }
+        collect(true);
+        let mut words = vec![0u64; 97];
+        let lo = words.as_mut_ptr() as usize;
+        let top = lo + words.len() * 8;
+        stack_range_set(0xface, core::ptr::null_mut(), lo, top);
+        collect(false);
+        let mut lost = 0;
+        for _ in 0..2 {
+            let ids = write_refs(&mut words);
+            clobber_stack();
+            collect(false);
+            collect(false);
+            lost += count_finalized(&ids);
+        }
+        // Shrink and regrow a cached range with the same stack base.
+        stack_range_set(0xface, core::ptr::null_mut(), lo + 33 * 8, top);
+        collect(false);
+        let ids = write_refs(&mut words);
+        stack_range_set(0xface, core::ptr::null_mut(), lo, top);
+        clobber_stack();
+        collect(false);
+        lost += count_finalized(&ids);
+        stack_range_remove(0xface);
+        black_box(&words);
+        assert_eq!(lost, 0);
+    });
+}
+
+#[test]
 fn parked_range_observes_writes_without_resuming() {
     with_thread(|| unsafe {
         collect(true);
@@ -2153,6 +2528,43 @@ fn try_extend_newest_object_in_place() {
         collect(true);
         assert_eq!((*slot(get(p, 1), 0)).as_fixnum(), qid);
         assert_eq!((*slot(a, 0)).as_fixnum() > 0, true);
+    });
+}
+
+/// A large mapping may be retired before deferred work on the small-object
+/// bitmaps. Only small survivors can be in the list, including while the
+/// mutator drains it in batches after sweeping.
+#[test]
+fn deferred_aging_batches_exclude_large_mappings() {
+    with_thread(|| unsafe {
+        const N: usize = 4200;
+        init(Config { young_size: 4 << 20, young_age: 2, ..Config::default() });
+        collect(true);
+        let holder = new_obj(N + 2);
+        root(0, holder);
+        let mut ids = Vec::with_capacity(N + 2);
+        for i in 1..=N + 2 {
+            let item = new_obj(if i == 12 || i == N { 4500 } else { 0 });
+            ids.push(id(item));
+            set(holder, i, Value::from_ptr(item));
+        }
+        start(false, true, false);
+        if collect::unage_lazy_on() {
+            let mut h = heap::lock_heap(thread::current());
+            assert!(h.aged_pending.iter().all(|&p| (*(p as *mut Header)).flags & GC_LARGE == 0));
+            collect::unage_headers(&mut h, usize::MAX);
+            collect::sweep_some(&mut h, &mut collect::Budget::unlimited());
+            let n = h.aged_pending.len();
+            assert!(n > 1024, "too few young survivors in the pending list ({n})");
+            collect::on_slow_path(&mut h);
+            assert_eq!(n - 1024, h.aged_pending.len());
+        }
+        // A new collection must finish any work left after the last batch.
+        collect(false);
+        verify_internal_consistency().unwrap();
+        for (i, expected) in ids.into_iter().enumerate() {
+            assert_eq!(id(get(holder, i + 1)), expected);
+        }
     });
 }
 

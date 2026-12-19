@@ -58,5 +58,19 @@ ref_mkmf = $LOAD_PATH.map { |d| File.join(d, "mkmf.rb") }.find do |f|
   File.file?(f) && !File.read(f, 200).include?("mkmf for jdruby")
 end
 raise LoadError, "jdruby mkmf: reference mkmf.rb not found on $LOAD_PATH" unless ref_mkmf
+# mkmf identifies an in-tree extension by comparing $0 with the parent
+# of its source directory. A symlink to a shared stdlib must keep its
+# installed spelling here. Its physical parent may contain another
+# project's ext/, enc/, tool/ or test/ directory.
+installed = File.join(RbConfig::CONFIG.fetch("rubylibprefix"), RbConfig::CONFIG.fetch("RUBY_API_VERSION"), "mkmf.rb")
+if File.file?(installed) && File.identical?(installed, ref_mkmf)
+  ref_mkmf = installed
+else
+  # A development binary can use headers directly from a checkout.
+  include_dir = RbConfig::CONFIG.fetch("rubyhdrdir")
+  if File.basename(include_dir) == "include" && File.file?(File.join(include_dir, "ruby", "jd_api.h"))
+    $top_srcdir ||= File.dirname(include_dir)
+  end
+end
 load ref_mkmf
 $LOADED_FEATURES << File.expand_path(__FILE__) unless $LOADED_FEATURES.include?(File.expand_path(__FILE__))

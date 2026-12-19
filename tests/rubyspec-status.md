@@ -1,5 +1,89 @@
 # ruby/spec status
 
+## December 18, 2026 (compat13)
+
+On Linux x86-64, the selected language, core and library directories ran
+in 3,689 separate processes. All files produced a successful summary.
+The runner used eight workers, a 120-second timeout per file, `-O0` and
+`JDRUBY_RE_CACHE=0`. No tag filters were applied. The specs' own platform,
+version and feature guards still apply.
+
+| Selection | Files | Examples passed / run by JDRuby | Passed / historical reference |
+|---|---:|---:|---:|
+| Language and selected core | 1,241 | 18,374 / 18,374 | 18,374 / 18,374 |
+| Remaining core and selected library | 2,448 | 14,493 / 14,493 | 14,250 / 14,250 |
+| Combined | 3,689 | 32,867 / 32,867 | 32,624 / 32,624 |
+
+The historical score caps each file at the number of examples that
+passed on the reference machine. A missing dependency in the reference
+build can lower this cap. For example, the local CRuby 4.0.9 used by the
+runner lacks OpenSSL and Psych. The third column counts the examples
+that actually ran on JDRuby. A perfect score here covers these selections
+on this platform. Other Ruby programs, native extensions, execution tiers
+and application test suites require their own checks. See the
+[gem suite results](gems-status.md), [Ractor implementation](../docs/ractors.md)
+and [GC behavior](../docs/jdgc.md).
+
+The source checkouts were
+[ruby/spec at 0260823](https://github.com/ruby/spec/tree/0260823021feefce01cc18619f3e71825dd55219)
+and [mspec at 521207f](https://github.com/ruby/mspec/tree/521207f313abfaffd56dca274475c56012f90221).
+Use `tools/compat6_spec.sh` with a frozen binary, its matching `lib`,
+`jdruby-ext`, `tools` and the two reference JSON files on the benchmark
+host. The runner passes `RUBY_EXE` and `RUBY_FLAGS` to subprocess fixtures.
+The commands below describe the directory selections and reference data.
+
+### Checks outside ruby/spec
+
+The Linux release binary used for the compatibility checks has SHA-256
+`5fdffc364b93d537433359496242aa9f037d4960808fc4d223cf02651706b17c`.
+The [Rails and GC benchmarks](../docs/jdgc.md) use separate profile-guided
+builds. These results count different kinds of checks and are kept separate.
+
+| Check | Result |
+|---|---|
+| Ruby 4.0.9 bootstrap tests for GC, finalizers, threads, fibers and instructions | 452 passed on JDRuby and on CRuby |
+| Ruby 4.0.9 Ractor bootstrap tests | 154 passed on each runtime |
+| C API extensions and native calls | 19 and 13 passed, both normally and with the three GC checks below |
+| Linux command line and ahead-of-time compilation | 48 passed |
+| Rust workspace libraries excluding JDGC | 92 passed |
+| JDGC unit tests | 67 passed in debug and 67 in release |
+| Generated Rails 8.1 app | 19 tests, 43 assertions, no failures, errors or skips |
+| Repeated Rails app setup and fork with threads | 40 and 100 successful runs, respectively |
+
+The four TLS comparisons (`compat13_io_tls`, `compat6_tls12_idle`,
+`tls_loopback`, `tls_negative`) matched the output of the system Ruby
+with OpenSSL. These use a separate interpreter because the reference
+Ruby 4.0.9 build lacks the extension.
+
+The differential runner [conform.py](../tools/conform.py) compares standard
+output after normalizing addresses and checks exit status. Comparing
+standard error requires `--stderr`. Inspect the `TOTAL` row or the JSON
+report for all results. The `--baseline` option flags regressions among
+previously passing files. A matching nonzero status alone does not show
+that a program reached its final assertion. For the fork/Ractor regression
+we also checked successful exits and identical complete output across
+60 runs of each interpreter.
+
+The two suites matched CRuby 4.0.9 on 363 language and 253 standard
+library files for each value of `JDRUBY_TIER` (0, 1 and 2). We tested
+each tier with the following flags unset and with all three enabled.
+That gives 3,696 file comparisons across the six configurations.
+
+```sh
+export JDRUBY_GC_STRESS=1 JDRUBY_GC_VERIFY=1 JDRUBY_GC_CHECK=1
+```
+
+Set `JD` and `RUBY` to the absolute paths of the JDRuby and CRuby binaries.
+
+```sh
+python3 tools/conform.py --impl "$JD" --ref "$RUBY" --dir tests/lang \
+  --baseline tests/baseline.json --jobs 5 --timeout 180
+python3 tools/conform.py --impl "$JD" --ref "$RUBY" --dir tests/stdlib \
+  --jobs 5 --timeout 180
+```
+
+## Earlier measurements
+
 Measured 2026-12-15 on the box (maria-cpu), ruby/spec and mspec `master` shallow
 clones in `~/jdruby/ext/{spec,mspec}`. Every spec file runs in its own process
 (`mspec-run <file>`), per-file timeout 120 s, 12 in parallel, no tags (every spec

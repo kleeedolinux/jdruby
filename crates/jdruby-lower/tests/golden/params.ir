@@ -23,4 +23,5 @@ bb4:
   poll
   line 2
   %7 = %1
+  position 3
   ret %7

@@ -57,4 +57,8 @@ RUSTFLAGS="-Cprofile-use=$raw/merged.profdata -Cllvm-args=-pgo-warn-missing-func
   CARGO_TARGET_DIR="$T/pgo-use" cargo build -q --profile dist -j12 -p jdruby
 mkdir -p "$(dirname "$OUT")"
 cp "$T/pgo-use/dist/jdruby" "$OUT"
+if [[ -f "$T/pgo-use/dist/jdruby-ext/etc.so" ]]; then
+  mkdir -p "$(dirname "$OUT")/jdruby-ext"
+  cp "$T/pgo-use/dist/jdruby-ext/etc.so" "$(dirname "$OUT")/jdruby-ext/"
+fi
 echo "pgo binary: $OUT"

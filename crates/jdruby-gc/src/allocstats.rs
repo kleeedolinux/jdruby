@@ -17,10 +17,22 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// On (`JDRUBY_ALLOC_STATS` set at `init`).
+/// The allocator's existing slow path serves statistics and object tracing.
 pub static ON: AtomicBool = AtomicBool::new(false);
 static SITE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static SITE_NAMER: AtomicUsize = AtomicUsize::new(0);
+
+/// Observer of new objects. Only the header has been initialized at this
+/// point. The callback must never allocate a GC object or invoke Ruby.
+pub type AllocationHook = fn(jdruby_abi::Value);
+// Keep the pre-existing statistics setting across tracing sessions.
+static OBSERVER: Mutex<Option<(AllocationHook, bool)>> = Mutex::new(None);
+pub fn set_allocation_hook(hook: Option<AllocationHook>) {
+    let mut slot = OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let stats = slot.map_or_else(|| ON.load(Ordering::Relaxed), |(_, stats)| stats);
+    *slot = hook.map(|f| (f, stats));
+    ON.store(stats || hook.is_some(), Ordering::Release);
+}
 
 /// Site key of the current allocation: (frame meta or 0, line, builtin entry or 0).
 pub type SiteFn = fn() -> (u64, u32, u64);
@@ -63,6 +75,13 @@ fn kind_filter() -> Option<u8> {
 /// Record one allocation at `p` (header written: kind bits readable).
 #[cold]
 pub(crate) unsafe fn record(p: *mut jdruby_abi::Header, size: usize) {
+    let observer = *OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((observe, stats)) = observer {
+        observe(jdruby_abi::Value::from_ptr(p));
+        if !stats {
+            return;
+        }
+    }
     let hook = SITE_HOOK.load(Ordering::Acquire);
     let key = if hook == 0 { (0, 0, 0) } else { core::mem::transmute::<usize, SiteFn>(hook)() };
     let kind = ((*p).kind_bits() as usize & 31) as u8;

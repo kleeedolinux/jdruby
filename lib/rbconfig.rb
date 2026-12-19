@@ -16,13 +16,28 @@ module RbConfig
   bindir = File.dirname(exe)
   prefix = File.dirname(bindir)
   libdir_here = __dir__
-  stdlib = $LOAD_PATH.find { |d| d.end_with?("/stdlib-4.0") || d.end_with?("/lib/jdruby/4.0") } || libdir_here
+  stdlib = $LOAD_PATH.find { |d| d.is_a?(String) && d.end_with?("/stdlib-4.0", "/lib/jdruby/4.0") } || libdir_here
+  archdir = $LOAD_PATH.find { |d| d.is_a?(String) && d.end_with?("/jdruby-ext") } || stdlib
   cpu = `uname -m`.chomp rescue "x86_64"
   cpu = "x86_64" if cpu.nil? || cpu.empty?
-  # C headers: installed layout <prefix>/include/jdruby, else the development checkout's include/.
+  # Development binaries can run with a staged lib/ before the checkout's
+  # own copy. Use the headers beside the checkout if none are installed.
   hdrdir = File.join(prefix, "include", "jdruby")
-  dev_inc = File.expand_path("../include", libdir_here)
-  hdrdir = dev_inc if !File.exist?(File.join(hdrdir, "ruby", "ruby.h")) && File.exist?(File.join(dev_inc, "ruby", "ruby.h"))
+  unless File.file?(File.join(hdrdir, "ruby", "ruby.h"))
+    [libdir_here, *$LOAD_PATH].each do |d|
+      next unless d.is_a?(String)
+      dev_inc = File.expand_path("../include", d)
+      next unless File.file?(File.join(dev_inc, "ruby", "jd_api.h"))
+      next unless File.file?(File.join(dev_inc, "ruby.h")) && File.file?(File.join(dev_inc, "ruby", "ruby.h"))
+      hdrdir = dev_inc
+      break
+    end
+  end
+  # JDRuby exports rb_* from the executable and does not build a shared
+  # libruby. Its optional archive is located as in the driver's find_staticlib.
+  aot = [bindir, prefix].map { |dir| File.join(dir, "libjdruby_aot.a") }.find { |file| File.file?(file) } || ""
+  so_name = "jdruby"
+  so_ext = "so"
 
   TOPDIR = prefix
   DESTDIR = ""
@@ -35,7 +50,7 @@ module RbConfig
     "RUBY_BASE_NAME" => "jdruby",
     "RUBY_INSTALL_NAME" => File.basename(exe),
     "ruby_install_name" => File.basename(exe),
-    "RUBY_SO_NAME" => "jdruby",
+    "RUBY_SO_NAME" => so_name,
     "RUBYW_INSTALL_NAME" => "",
     "rubyw_install_name" => "",
     "engine" => "jdruby",
@@ -51,10 +66,11 @@ module RbConfig
     "includedir" => File.join(prefix, "include"),
     "mandir" => File.join(prefix, "share", "man"),
     "libdir" => File.join(prefix, "lib"),
+    "libdirname" => "libdir",
     "rubylibprefix" => File.join(prefix, "lib", "jdruby"),
     "rubylibdir" => stdlib,
-    "rubyarchdir" => stdlib,
-    "archdir" => stdlib,
+    "rubyarchdir" => archdir,
+    "archdir" => archdir,
     "topdir" => stdlib,
     "rubyhdrdir" => hdrdir,
     "rubyarchhdrdir" => hdrdir,
@@ -75,7 +91,7 @@ module RbConfig
     "target" => "#{cpu}-pc-linux", "target_cpu" => cpu, "target_os" => "linux", "target_vendor" => "pc",
     "build" => "#{cpu}-pc-linux", "build_cpu" => cpu, "build_os" => "linux-gnu",
     "EXEEXT" => "", "EXECUTABLE_EXTS" => "",
-    "DLEXT" => "so", "SOEXT" => "so", "LIBEXT" => "a", "OBJEXT" => "o",
+    "DLEXT" => "so", "SOEXT" => so_ext, "LIBEXT" => "a", "OBJEXT" => "o",
     # Toolchain, as mkmf reads it (values modelled on the reference's rbconfig.rb, gcc on
     # linux). Extensions link against nothing: rb_* symbols stay undefined in the .so and
     # bind to the jdruby executable (exported with -rdynamic) at dlopen. lib/mkmf.rb sets
@@ -92,8 +108,8 @@ module RbConfig
     "EXTDLDFLAGS" => "", "EXTLDFLAGS" => "", "ADDITIONAL_DLDFLAGS" => "",
     "LDSHARED" => "gcc -shared", "LDSHAREDXX" => "g++ -shared", "DLDSHARED" => "gcc -shared",
     "CCDLFLAGS" => "-fPIC", "LIBS" => "-lm -lpthread", "MAINLIBS" => "", "DLDLIBS" => "-lc", "SOLIBS" => "",
-    "LIBRUBY" => "", "LIBRUBYARG" => "", "LIBRUBYARG_SHARED" => "", "LIBRUBYARG_STATIC" => "",
-    "LIBRUBY_A" => "", "LIBRUBY_SO" => "", "LIBRUBY_SONAME" => "", "LIBRUBY_ALIASES" => "",
+    "LIBRUBY" => aot, "LIBRUBYARG" => "", "LIBRUBYARG_SHARED" => "", "LIBRUBYARG_STATIC" => "",
+    "LIBRUBY_A" => aot, "LIBRUBY_SO" => "lib#{so_name}.#{so_ext}", "LIBRUBY_SONAME" => "", "LIBRUBY_ALIASES" => "",
     "LIBRUBY_RELATIVE" => "no", "ENABLE_SHARED" => "no", "EXTSTATIC" => "", "ENCSTATIC" => "", "STATIC" => "",
     "OUTFLAG" => "-o ", "COUTFLAG" => "-o ", "CSRCFLAG" => "", "CPPOUTFILE" => "-o conftest.i",
     "LIBPATHFLAG" => "-L%1$-s", "RPATHFLAG" => "-Wl,-rpath,%1$-s", "LINK_SO" => "", "POSTLINK" => ":",

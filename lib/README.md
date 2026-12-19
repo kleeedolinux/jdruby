@@ -6,7 +6,8 @@ only jdruby's own replacements and Ruby-source core parts.
 ## Load path (crates/jdruby-core/src/misc.rs `default_load_path`)
 
 1. `$JDRUBY_LIB` (':'-separated), for development;
-2. installed layout next to the binary: `<prefix>/lib/jdruby/{site,jdruby,4.0}`;
+2. installed libraries under `<prefix>/lib/jdruby/{site,jdruby,jdruby-ext,4.0}`
+   and native extensions under `<bindir>/jdruby-ext`;
 3. development layout: this repo's `lib/` and `<repo>/../stdlib-4.0`.
 
 Our files always come before the reference copy. `tools/stdlib_sync.sh [dest]` copies
@@ -89,7 +90,12 @@ libssl. These differences are deliberate (decided by main) and covered by
   nothing. Also boots RubyGems for extconf.rb (CRuby does that before any script).
 - `rbconfig.rb` carries the toolchain keys mkmf reads (gcc, -fPIC, LIBRUBYARG empty, hdrdir =
   `<prefix>/include/jdruby` or the checkout's `include/`).
-- `etc.rb`: Etc over /etc/passwd, /etc/group, /proc and /sys (linux).
+- On GNU/Linux Cargo builds `jdruby-ext/etc.so` next to the executable.
+  Copy the directory with the binary or install it in `<prefix>/lib/jdruby/`.
+  The extension reads POSIX constants from the target headers. NSS lookups,
+  system queries and the Ruby wrappers in `jdruby/etc.rb` are shared with
+  self-contained binaries. Without the extension the VM uses a smaller set
+  of Linux configuration keys.
 - `fcntl.rb` (std12): the Fcntl constants (Linux values, = CRuby 4.0 Fcntl 1.3.0); IO#fcntl
   itself is native (io.rs).
 - `jdruby/gems/specifications/default/prism-1.8.2.gemspec` (std12): default-gem spec for the
@@ -103,9 +109,16 @@ CRuby source because the reference box has no libyaml), `io/wait.so`, `io/nonblo
 The reference's C extensions json, date_core and bigdecimal are compiled by
 tools/stdlib_sync.sh into the stdlib dir (tests/capi/ext.sh) and loaded through jdruby-capi.
 
-- `io/console.rb`, `objspace.rb`, `coverage.rb`, `ripper.rb` (std4): loadable stand-ins for
-  CRuby C extensions. io/console drives stty(1); objspace gives size estimates and no
-  allocation tracing; coverage tracks start/suspend state but records nothing
-  (`Coverage.supported?` is false); ripper is Prism::Translation::Ripper when prism loads
+- `objspace.rb` and `objspace/trace.rb` load the native `objspace.so` feature in
+  `jdruby-core`. It tracks allocation sites through JDGC, walks Ruby object references
+  and exports JSON heap dumps. Memory sizes approximate CRuby's 64-bit slot sizes.
+  JDGC has a different set of internal objects and roots. Allocations in compiled
+  frames already running when tracing starts may bypass the allocation hook.
+- `coverage.rb` measures lines, one-shot lines, branches, and method calls in
+  files compiled after `Coverage.setup` or `Coverage.start`. Pass `eval: true`
+  to include evaluated source. The interpreter and baseline compiler share
+  the counters. `Coverage.line_stub` compiles a file without executing it.
+- `io/console.rb` and `ripper.rb` stand in for CRuby C extensions.
+  io/console drives stty(1). ripper is Prism::Translation::Ripper when prism loads
   (taken from the same prism copy as the loaded prism.rb), else it raises NotImplementedError
   from every parse entry point.

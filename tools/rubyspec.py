@@ -17,7 +17,7 @@ Passed examples = examples - failures - errors (0 when there is no summary).
 The total column is the reference's example count for the same file, so files
 that cannot load count fully as missing. No tags are used: every spec runs.
 """
-import argparse, collections, concurrent.futures as cf, json, os, re, shlex, signal, subprocess, sys, time
+import argparse, collections, concurrent.futures as cf, json, os, re, shlex, shutil, signal, subprocess, sys, time
 
 SUMMARY = re.compile(r"(\d+) files?, (\d+) examples?, (\d+) expectations?, (\d+) failures?, (\d+) errors?, (\d+) tagged")
 HEAD = re.compile(r"^\d+\)\n(.*?) (FAILED|ERROR)\n(.*?)\n", re.M)
@@ -52,6 +52,11 @@ def cause(msg):
 def run_one(impl, mspec_run, spec, rel, timeout, env=None):
     t0 = time.time()
     cmd = impl + [mspec_run, rel]
+    # We invoke mspec-run directly. Provide the executable and flags its
+    # normal launcher sets, including an empty flags string for CRuby.
+    # Subprocess fixtures (e.g. Process.kill) consume these variables too.
+    env = dict(os.environ if env is None else env,
+               RUBY_EXE=shutil.which(impl[0]) or impl[0], RUBY_FLAGS=" ".join(impl[1:]))
     # own session so a timeout kills the whole process group (spec files fork and
     # spawn children; killing only the direct child left orphans running for hours)
     p = subprocess.Popen(cmd, cwd=spec, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -209,6 +209,8 @@ fn op_name(o: &Op) -> &'static str {
         Op::IsNil(..) => "IsNil",
         Op::IsType(..) => "IsType",
         Op::Line(..) => "Line",
+        Op::Position(..) => "Position",
+        Op::Coverage(..) => "Coverage*",
         Op::Poll => "Poll",
         Op::FrameSet(..) | Op::FramePush(..) => "Frame*",
         Op::Gen(..) => "Gen*",
@@ -583,7 +585,7 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 }
                 // no Ruby code runs (a REDEF test stays valid); d is redefined
                 Op::IsNil(d, _) | Op::IsType(d, _, _) | Op::Str(d, ..) | Op::FStr(d, ..) | Op::IvarGet(d, ..) | Op::SelfV(d) => ctx.set(*d, false),
-                Op::Line(..) | Op::Poll if spec => {}
+                Op::Line(..) | Op::Position(..) | Op::Poll if spec => {}
                 Op::Bin(..) | Op::Jump(..) | Op::Br(..) | Op::BrUndef(..) | Op::Ret(..) => {}
                 _ => ctx.clear(),
             }
@@ -738,6 +740,11 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.store(REGS, rd(*d), RAX);
                 true
             }
+            Op::Position(n) if spec => {
+                a.load(RAX, CX, o_fr);
+                a.store32_i(RAX, o_line, *n);
+                true
+            }
             Op::Line(n) if spec => {
                 let l = a.label();
                 exits.push((l, pc));
@@ -857,6 +864,10 @@ fn translate(f: &'static IFunc, code: &Code, warm: bool) -> Option<(Vec<u8>, Opt
                 a.test_ri(RAX, !(NIL_BITS as i32));
                 a.cmov(Cc::NE, RDX, R8);
                 a.store(REGS, rd(*d), RDX);
+            }
+            Op::Position(n) => {
+                a.load(RAX, CX, o_fr);
+                a.store32_i(RAX, o_line, *n);
             }
             Op::Line(n) => {
                 let l = a.label();
@@ -1821,6 +1832,8 @@ fn fast_entry(a: &mut Asm, f: &'static IFunc, code: &Code, body: Label, trace_p:
     a.store_i32(RSP, cxo(std::mem::offset_of!(Cx, fi)), f.fi as i32);
     a.store_i32(RSP, cxo(std::mem::offset_of!(Cx, nregs)), code.nregs as i32);
     a.store_i32(RSP, cxo(std::mem::offset_of!(Cx, scratch)), (code.nregs + pf.params.slot_count() as usize) as i32);
+    a.store_i32(RSP, cxo(std::mem::offset_of!(Cx, trace_binding)), NIL_BITS as i32);
+    a.store32_i(RSP, cxo(std::mem::offset_of!(Cx, trace_call_pc)), NOH);
     a.store8_i(RSP, cxo(std::mem::offset_of!(Cx, osr_done)), 0);
     // registers: arguments, then nil
     for i in 0..req {
@@ -2202,12 +2215,14 @@ unsafe extern "C" fn bl_op(cx: *mut Cx, op: *const Op) -> u64 {
         }
         Op::IsNil(d, s) => cx.s(*d, Value::from_bool(cx.g(*s).0 == NIL_BITS)),
         Op::IsType(d, s, t) => cx.s(*d, Value::from_bool(crate::is_type(cx.g(*s), *t))),
+        Op::Position(n) => (*cx.fr).line = *n,
         Op::Line(n) => {
             (*cx.fr).line = *n;
             if rt::trace_on(rt::trace_ev::LINE) {
-                chk!(rt::jd_rt_trace(th, rt::trace_ev::LINE, cx.fr, NIL));
+                chk!(crate::trace_frame_event(cx, rt::trace_ev::LINE, NIL));
             }
         }
+        Op::Coverage(counter) => crate::coverage::hit(cx, *counter),
         Op::Poll => {
             if std::ptr::read_volatile(&(*th).interrupt) != 0 {
                 chk!(rt::jd_rt_poll(th));

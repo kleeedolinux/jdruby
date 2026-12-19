@@ -68,7 +68,8 @@ pub fn type_of(v: Value) -> c_int {
         k if k == Kind::MatchData as u8 => T_MATCH,
         k if k == Kind::Rational as u8 => T_RATIONAL,
         k if k == Kind::Complex as u8 => T_COMPLEX,
-        k if k == Kind::Io as u8 => T_FILE,
+        // Dir and StringIO share the VM's IO tag but have no rb_io_t.
+        k if k == Kind::Io as u8 => if vm().hooks.io_descriptor.and_then(|get| get(v)).is_some() { T_FILE } else { T_DATA },
         k if k == Kind::Internal as u8 || k == Kind::Env as u8 => T_IMEMO,
         _ => T_DATA,
     }
@@ -791,7 +792,11 @@ pub unsafe extern "C" fn rb_jd_strerror(e: c_int) -> *const c_char {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_notimplement() -> ! {
-    raise(vm().c.not_implemented_error, "function is unimplemented on this machine")
+    raise(vm().c.not_implemented_error, &crate::method::not_implemented_message(th()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_f_notimplement(_argc: c_int, _argv: *const Value, _obj: Value, _marker: Value) -> ! {
+    rb_notimplement()
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_jd_bug_str(msg: *const c_char) -> ! {

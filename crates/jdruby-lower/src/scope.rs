@@ -34,9 +34,13 @@ pub struct Captures {
     /// optimiser demotes such slots back to registers when every block of
     /// the function was inlined.
     pub all_locals: HashSet<Key>,
+    /// Methods that consume their implicit block with yield or super.
+    pub uses_block: HashSet<Key>,
     /// yj6: locals assigned anywhere (by scope owning the local). A
     /// parameter not in here keeps its entry value for the whole call.
-    pub written: HashMap<Key, HashSet<Vec<u8>>>,
+    /// A syntactic assignment in a discarded branch still requires storage
+    /// but does not count toward the reassignment check for isolated Procs.
+    pub written: HashMap<Key, HashMap<Vec<u8>, u8>>,
 }
 
 impl Captures {
@@ -46,7 +50,7 @@ impl Captures {
     pub fn lazy_blk_ok(&self, k: Key, name: &[u8]) -> bool {
         !self.full_env.contains(&k)
             && (self.all_locals.contains(&k) || self.captured.get(&k).is_some_and(|s| s.contains(name)))
-            && !self.written.get(&k).is_some_and(|s| s.contains(name))
+            && !self.written.get(&k).is_some_and(|s| s.contains_key(name))
     }
     pub fn is_captured(&self, k: Key, name: &[u8]) -> bool {
         self.full_env.contains(&k)
@@ -58,6 +62,7 @@ impl Captures {
 struct V {
     stack: Vec<(Key, bool)>,
     out: Captures,
+    discarded: bool,
 }
 
 const FULL_ENV_CALLS: &[&[u8]] = &[b"binding", b"local_variables", b"eval"];
@@ -106,11 +111,26 @@ impl V {
                 i -= 1;
             }
         }
-        self.out.written.entry(self.stack[i].0).or_default().insert(name.to_vec());
+        let key = self.stack[i].0;
+        let count = self.out.written.entry(key).or_default().entry(name.to_vec()).or_default();
+        if !self.discarded {
+            *count = (*count + 1).min(2);
+        }
     }
     fn mark_full(&mut self) {
         for (k, _) in self.stack.iter().rev() {
             self.out.full_env.insert(*k);
+            if !matches!(k.1, K_BLOCK | K_LAMBDA | K_FOR | K_END) {
+                break;
+            }
+        }
+    }
+    fn mark_implicit_block(&mut self) {
+        for (k, _) in self.stack.iter().rev() {
+            if k.1 == K_DEF {
+                self.out.uses_block.insert(*k);
+                break;
+            }
             if !matches!(k.1, K_BLOCK | K_LAMBDA | K_FOR | K_END) {
                 break;
             }
@@ -136,6 +156,34 @@ impl V {
 }
 
 impl<'pr> Visit<'pr> for V {
+    fn visit_if_node(&mut self, n: &prism::IfNode<'pr>) {
+        self.visit(&n.predicate());
+        let folded = crate::lower::truth(&n.predicate());
+        let saved = self.discarded;
+        if let Some(body) = n.statements() {
+            self.discarded = saved || folded == Some(false);
+            self.visit_statements_node(&body);
+        }
+        if let Some(other) = n.subsequent() {
+            self.discarded = saved || folded == Some(true);
+            self.visit(&other);
+        }
+        self.discarded = saved;
+    }
+    fn visit_unless_node(&mut self, n: &prism::UnlessNode<'pr>) {
+        self.visit(&n.predicate());
+        let folded = crate::lower::truth(&n.predicate());
+        let saved = self.discarded;
+        if let Some(body) = n.statements() {
+            self.discarded = saved || folded == Some(true);
+            self.visit_statements_node(&body);
+        }
+        if let Some(other) = n.else_clause() {
+            self.discarded = saved || folded == Some(false);
+            self.visit_else_node(&other);
+        }
+        self.discarded = saved;
+    }
     fn visit_program_node(&mut self, n: &prism::ProgramNode<'pr>) {
         let k = key(&n.as_node(), K_PROGRAM);
         self.scoped(k, false, |v| prism::visit_program_node(v, n));
@@ -231,6 +279,12 @@ impl<'pr> Visit<'pr> for V {
         self.write(n.name().as_slice(), n.depth());
         prism::visit_local_variable_operator_write_node(self, n);
     }
+    fn visit_alias_method_node(&mut self, n: &prism::AliasMethodNode<'pr>) {
+        if n.old_name().as_symbol_node().is_some_and(|s| FULL_ENV_CALLS.contains(&s.unescaped())) {
+            self.mark_full();
+        }
+        prism::visit_alias_method_node(self, n);
+    }
     fn visit_call_node(&mut self, n: &prism::CallNode<'pr>) {
         let name = n.name().as_slice();
         if n.receiver().is_none() && FULL_ENV_CALLS.contains(&name) {
@@ -246,7 +300,16 @@ impl<'pr> Visit<'pr> for V {
             self.access_hidden(nm);
         }
     }
+    fn visit_yield_node(&mut self, n: &prism::YieldNode<'pr>) {
+        self.mark_implicit_block();
+        prism::visit_yield_node(self, n);
+    }
+    fn visit_super_node(&mut self, n: &prism::SuperNode<'pr>) {
+        self.mark_implicit_block();
+        prism::visit_super_node(self, n);
+    }
     fn visit_forwarding_super_node(&mut self, n: &prism::ForwardingSuperNode<'pr>) {
+        self.mark_implicit_block();
         // bare `super` in a block reads the method's parameters
         if self.stack.last().is_some_and(|(k, _)| matches!(k.1, K_BLOCK | K_LAMBDA | K_FOR | K_END)) {
             self.mark_full();
@@ -301,7 +364,7 @@ pub fn flip_flop_name(n: &Node<'_>) -> Vec<u8> {
 }
 
 pub fn analyze(root: &Node<'_>) -> Captures {
-    let mut v = V { stack: vec![], out: Captures::default() };
+    let mut v = V { stack: vec![], out: Captures::default(), discarded: false };
     v.visit(root);
     v.out
 }

@@ -18,6 +18,7 @@ fn e_exception(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = crate::kernel::obj_dup(th, s)?;
     ivar_set_raw(n, sym::IV_MESG, a[0]);
     ivar_remove(n, sym::IV_BT);
+    ivar_remove(n, sym::IV_BTLOC);
     Ok(n)
 }
 fn e_to_s(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
@@ -80,7 +81,7 @@ fn e_backtrace(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     Ok(ivar_get(s, sym::IV_BT))
 }
 fn e_backtrace_locations(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    let key = intern("__bt_locs");
+    let key = sym::IV_BTLOC;
     let c = ivar_get(s, key);
     if c == Value::FALSE {
         return Ok(Value::NIL);
@@ -95,22 +96,33 @@ fn e_backtrace_locations(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) ->
     if !ary_ref(bt).is_empty() && ary_ref(bt).iter().all(|&x| !is_string(x)) {
         return Ok(bt);
     }
-    let lines: Vec<String> = ary_ref(bt).iter().filter(|&&x| is_string(x)).map(|&x| str_lossy(x)).collect();
-    let locs = ary_collect(lines.iter().map(|l| crate::kernel::location_new(l)));
+    let lines: Vec<_> = ary_ref(bt).iter().filter(|&&x| is_string(x)).map(|&x| TraceLine {
+        line: str_lossy(x),
+        evaluated: ivar_get(x, evaluated_line_key()).truthy(),
+    }).collect();
+    let locs = ary_collect(lines.iter().map(crate::kernel::location_from_record));
     ivar_set_raw(s, key, locs);
     Ok(locs)
 }
 fn e_set_backtrace(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let v = a[0];
+    if v.is_nil() {
+        // The location records survive clearing a previously captured trace.
+        // Resolve them before discarding their lazily materialized source.
+        e_backtrace_locations(th, s, &[], Value::NIL)?;
+        ivar_remove(s, sym::IV_BT);
+        return Ok(v);
+    }
     let is_loc = |x: Value| x.is_heap() && class_name(obj_class(x)) == "Thread::Backtrace::Location";
-    let ok = v.is_nil() || is_string(v) || (is_array(v) && (ary_ref(v).iter().all(|&x| is_string(x)) || ary_ref(v).iter().all(|&x| is_loc(x))));
+    let ok = is_string(v) || (is_array(v) && (ary_ref(v).iter().all(|&x| is_string(x)) || ary_ref(v).iter().all(|&x| is_loc(x))));
     if !ok {
         return Err(th.type_error("backtrace must be an Array of String or an Array of Thread::Backtrace::Location"));
     }
     let locs = is_array(v) && !ary_ref(v).is_empty() && ary_ref(v).iter().all(|&x| is_loc(x));
     let bt = if is_string(v) { ary_new(vec![v]) } else if locs { ary_collect(ary_ref(v).to_vec().into_iter().map(|l| crate::kernel::location_line(l).map_or(Value::NIL, |t| str_from(&t)))) } else { v };
+    let previous = if locs { v } else { e_backtrace_locations(th, s, &[], Value::NIL)? };
     ivar_set_raw(s, sym::IV_BT, bt);
-    ivar_set_raw(s, intern("__bt_locs"), if locs { v } else { Value::FALSE });
+    ivar_set_raw(s, sym::IV_BTLOC, if previous.is_nil() { Value::FALSE } else { previous });
     Ok(bt)
 }
 fn e_cause(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
@@ -203,23 +215,17 @@ fn e_full_message(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         if !msg.ends_with('\n') {
             msg.push('\n');
         }
-        let rest = if bt.len() > 1 { &bt[1..] } else { &[][..] };
         if bottom {
             let mut part = String::new();
             if first {
                 part.push_str(if hl { "\x1b[1mTraceback\x1b[m (most recent call last):\n" } else { "Traceback (most recent call last):\n" });
             }
-            let w = bt.len().to_string().len();
-            for (i, l) in rest.iter().enumerate().rev() {
-                part.push_str(&format!("\t{:>w$}: from {}\n", i + 1, l, w = w));
-            }
+            append_backtrace(&mut part, &bt, true);
             part.push_str(&msg);
             out = format!("{}{}", part, out);
         } else {
             out.push_str(&msg);
-            for l in rest {
-                out.push_str(&format!("\tfrom {}\n", l));
-            }
+            append_backtrace(&mut out, &bt, false);
         }
         first = false;
         e = ivar_get(e, sym::IV_CAUSE);

@@ -32,7 +32,7 @@ impl Syms {
 /// instruction: numbers inside `SymId(..)`/`StrId(..)`/`FuncId(..)`/
 /// `BlockId(..)` are not registers; constant-only instructions read nothing.
 fn mentions(s: &str, r: Reg) -> bool {
-    for p in ["Int(", "Line(", "Float(", "BigInt(", "Nil(", "True(", "False(", "Sym(", "Str {", "Poll"] {
+    for p in ["Int(", "Line(", "Position(", "Float(", "BigInt(", "Nil(", "True(", "False(", "Sym(", "Str {", "Poll"] {
         if s.starts_with(p) {
             return false;
         }

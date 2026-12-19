@@ -199,6 +199,7 @@ st_index_t rb_hash_end(st_index_t);
 VALUE rb_env_clear(void);
 #define RHASH_SIZE(h) rb_hash_size_num(h)
 #define RHASH_EMPTY_P(h) (RHASH_SIZE(h) == 0)
+#define RHASH_SET_IFNONE(h, ifnone) rb_hash_set_ifnone((VALUE)(h), (ifnone))
 #define RHASH_TBL(h) ((void *)0)
 #define rb_hash_update_by(a, b, f) rb_funcall((a), rb_intern("update"), 1, (b))
 
@@ -406,6 +407,7 @@ __attribute__((noreturn)) void rb_mod_syserr_fail(VALUE, int, const char *);
 __attribute__((noreturn)) void rb_readwrite_sys_fail(int, const char *);
 __attribute__((noreturn)) void rb_readwrite_syserr_fail(int, int, const char *);
 __attribute__((noreturn)) void rb_notimplement(void);
+__attribute__((noreturn)) VALUE rb_f_notimplement(int argc, const VALUE *argv, VALUE obj, VALUE marker);
 __attribute__((noreturn)) void rb_error_arity(int, int, int);
 __attribute__((noreturn)) void rb_error_frozen(const char *);
 __attribute__((noreturn)) void rb_error_frozen_object(VALUE);
@@ -588,14 +590,15 @@ VALUE rb_mutex_synchronize(VALUE, VALUE (*)(VALUE), VALUE);
 void rb_ext_ractor_safe(bool);
 #define RB_EXT_RACTOR_SAFE(f) rb_ext_ractor_safe(f)
 #define HAVE_RB_EXT_RACTOR_SAFE 1
-int rb_ractor_shareable_p(VALUE);
+bool rb_ractor_main_p_(void);
+bool rb_ractor_shareable_p(VALUE);
 VALUE rb_ractor_make_shareable(VALUE);
 VALUE rb_ractor_make_shareable_copy(VALUE);
 VALUE rb_ractor_stdin(void);
 VALUE rb_ractor_stdout(void);
 VALUE rb_ractor_stderr(void);
-#define rb_ractor_main_p() 1
-#define RB_OBJ_SHAREABLE_P(obj) 1
+#define rb_ractor_main_p() rb_ractor_main_p_()
+#define RB_OBJ_SHAREABLE_P(obj) rb_ractor_shareable_p(obj)
 
 /* ---- IO and misc ---- */
 VALUE rb_io_write(VALUE, VALUE);
@@ -614,6 +617,10 @@ VALUE rb_io_get_io(VALUE);
 VALUE rb_io_check_io(VALUE);
 VALUE rb_io_taint_check(VALUE);
 int rb_io_descriptor(VALUE);
+struct rb_io;
+struct RFile { struct rb_io *fptr; };
+struct RFile *rb_jd_rfile(VALUE);
+#define RFILE(obj) rb_jd_rfile((VALUE)(obj))
 int rb_cloexec_open(const char *, int, mode_t);
 int rb_cloexec_dup(int);
 int rb_cloexec_pipe(int *);

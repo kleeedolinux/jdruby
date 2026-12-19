@@ -39,6 +39,8 @@ rt_fns! {
     // ---- module setup ------------------------------------------------------
     /// (ptr, len) -> Symbol value. Called from module init for every symbol.
     jd_rt_intern(P, I) -> V;
+    /// (ptr, len, encoding_ptr, encoding_len) for non-UTF-8 identifiers.
+    jd_rt_intern_encoded(P, I, P, I) -> V;
 
     // ---- calls -------------------------------------------------------------
     /// (th, recv, name, argc, argv, blk, flags, cache: *mut CallCache)
@@ -150,6 +152,10 @@ rt_fns! {
     /// (th, source, options with jdruby_ir::RE_STATIC) -> the shared frozen
     /// Regexp of a constant literal (cg23, runtime assume.rs).
     jd_rt_regexp_lit(P, V, I) -> V;
+    /// (th, site) -> cached Regexp, nil (owner), false (recursive) or UNDEF.
+    jd_rt_regexp_once_enter(P, I) -> V;
+    /// (th, site, entry result, Regexp or nil on unwind).
+    jd_rt_regexp_once_finish(P, I, V, V) -> Void;
     /// (th, fr) -> Proc | nil. The block of the current method as an object
     /// (`&blk` parameter, `block_given?`, `proc {}` without block).
     jd_rt_block_proc(P, P) -> V;
@@ -289,6 +295,16 @@ pub const REDEF_SYMBOL_EQ: u32 = 512;
 /// by the runtime crate (so `RT_FNS` and the runtime's `rt_symbols()` stay in
 /// sync). Used by inlined code (jdruby-opt inline.rs); cg4.
 pub const DRIVER_FNS: &[RtFn] = &[
+    // The eager JIT checks this process-wide event mask before entering
+    // Ruby code. An observed invocation runs with the original HIR.
+    // Init also publishes the unit's stable FuncMeta table. A lazy
+    // submodule uses its parent's table and passes (null, 0).
+    RtFn { name: "jd_interp_trace_mask", params: &[Ty::P, Ty::I], ret: Ty::P },
+    // (th, self, argc, argv, blk, data, compiled meta, function index)
+    RtFn { name: "jd_interp_trace_enter", params: &[Ty::P, Ty::V, Ty::I, Ty::P, Ty::V, Ty::V, Ty::P, Ty::I], ret: Ty::V },
+    // Already running when a hook was enabled: (th, frame, event, value,
+    // function index, spilled locals, register count, saved binding).
+    RtFn { name: "jd_interp_trace_event", params: &[Ty::P, Ty::P, Ty::I, Ty::V, Ty::I, Ty::P, Ty::I, Ty::P], ret: Ty::V },
     // (th, recv, name sym, key, kind | fcall << 8, cache) -> method entry or
     // false. kind 0: compiled method whose `RMe.meta == key`; 2/3: attr
     // reader/writer of ivar `key`; `| 0x200`: `recv` is already the class

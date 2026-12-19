@@ -7,7 +7,8 @@
 //! * Every transition runtime -> C (method bodies, allocators, block
 //!   functions, `Init_*`, `rb_protect`/`rb_rescue`/`rb_ensure` bodies) runs
 //!   through [`catch`], which saves callee-saved registers in a [`JmpBuf`]
-//!   (hand-written `capi_try`, a minimal setjmp) and pushes it on `STACK`.
+//!   (hand-written `capi_try`, a minimal setjmp) and pushes it on the
+//!   current coroutine's list of jump targets.
 //! * `rb_raise` & co make the exception pending ([`raise_value`]) and call
 //!   [`throw`], which longjmps (`capi_jump`) to the innermost buffer; `catch`
 //!   then returns `Err(Exc)` and the runtime sees an ordinary pending
@@ -25,8 +26,8 @@
 //! 2. `catch` restores the runtime thread state that C-level code may have
 //!    left inconsistent: frame chain head, scratch roots, catch tags and
 //!    iteration stack lengths.
-//! 3. The pending value (exception or break/throw tag) is never cleared by a
-//!    jump; `rb_protect` moves it to `PROTECTED` and `rb_jump_tag` restores it.
+//! 3. The pending value survives a jump. `rb_protect` saves it in the
+//!    execution context and `rb_jump_tag` restores it.
 use jdruby_runtime::*;
 use std::ffi::c_void;
 
@@ -133,21 +134,9 @@ unsafe fn jdruby_capi_jump(_buf: *mut Buf) -> ! {
     std::process::abort()
 }
 
-/// Innermost-last list of active `catch` buffers, each tagged with the coroutine
-/// (green Thread / Fiber) whose native stack holds it. Coroutines interleave: a
-/// C call that blocks (rb_thread_call_without_gvl -> sched_wait_fd) lets another
-/// Thread enter C and push above it, so `throw` must pick the innermost buffer of
-/// the RUNNING coroutine and `catch` removes only its own entry (compat7: pg
-/// threads jumped onto another Thread's stack -> SIGSEGV, or found the list
-/// truncated -> "exception raised outside of any Ruby->C call").
-static mut STACK: Vec<(*mut Buf, usize)> = Vec::new();
-/// Pending value saved by `rb_protect` (restored by `rb_jump_tag`).
-pub static mut PROTECTED: Value = Value::NIL;
-
 /// Number of active `catch` buffers of the running coroutine.
 pub fn depth() -> usize {
-    let me = coro_current_id();
-    unsafe { (*(&raw const STACK)).iter().filter(|e| e.1 == me).count() }
+    coro_capi_depth()
 }
 
 struct Ctx<F: FnOnce() -> Value> {
@@ -171,16 +160,10 @@ pub fn catch<F: FnOnce() -> Value>(f: F) -> R {
     let rooting = th.rooting;
     let mut buf = Buf { regs: [0; std::mem::size_of::<Regs>() / 8] };
     let mut ctx = Ctx { f: Some(f), out: Value::NIL };
-    let me = coro_current_id();
     let bp: *mut Buf = &mut buf;
-    unsafe { (*(&raw mut STACK)).push((bp, me)) };
+    coro_capi_push(bp.cast());
     let jumped = unsafe { jdruby_capi_try(bp, run::<F>, &mut ctx as *mut Ctx<F> as *mut c_void) };
-    unsafe {
-        let s = &mut *(&raw mut STACK);
-        if let Some(i) = s.iter().rposition(|e| e.0 == bp) {
-            s.remove(i);
-        }
-    }
+    coro_capi_pop(bp.cast());
     if jumped != 0 {
         let th = main_thread();
         th.head.frame = frame;
@@ -202,9 +185,8 @@ pub fn catch<F: FnOnce() -> Value>(f: F) -> R {
 /// Unwinds the C frames to the innermost `catch` (the pending value stays).
 pub fn throw() -> ! {
     unsafe {
-        let me = coro_current_id();
-        match (*(&raw const STACK)).iter().rev().find(|e| e.1 == me) {
-            Some(&(b, _)) => jdruby_capi_jump(b),
+        match coro_capi_top() {
+            Some(b) => jdruby_capi_jump(b.cast()),
             None => {
                 let th = main_thread();
                 let e = th.head.pending;

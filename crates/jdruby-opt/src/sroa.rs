@@ -188,7 +188,7 @@ pub fn scalar_replace(p: &Program, f: &mut Function, osr: Option<&[usize]>) -> b
                         }
                         Inst::Move { dst: d, .. } if *d == dst => break 'walk,
                         Inst::Move { .. } | Inst::Nil(_) | Inst::Int(..) | Inst::Float(..) | Inst::Sym(..) => {}
-                        Inst::True(_) | Inst::False(_) | Inst::Line(_) => {}
+                        Inst::True(_) | Inst::False(_) | Inst::Line(_) | Inst::Position(_) => {}
                         Inst::Array { .. } => {}
                         _ => break 'walk,
                     }

@@ -22,6 +22,9 @@ pub fn module_dup(_th: &mut Thread, v: Value) -> R {
     }
     nd.consts = d.consts.clone();
     nd.const_order = d.const_order.clone();
+    nd.private_consts = d.private_consts.clone();
+    nd.const_metadata = d.const_metadata.clone();
+    nd.autoload = d.autoload.clone();
     nd.includes = d.includes.clone();
     nd.prepends = d.prepends.clone();
     nd.cvars = d.cvars.clone();
@@ -96,13 +99,14 @@ fn m_set_temporary_name(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R 
     if const_path {
         return Err(th.arg_error("the temporary name must not be a constant path to avoid confusion"));
     }
-    let parent = cdata(s).lexical_parent;
-    ivar_set_raw(s, intern("__tmpname"), Value::TRUE);
-    jdruby_runtime::class::set_module_name(s, t, if parent.is_heap() { parent } else { Value::NIL });
-    ivar_set_raw(s, intern("__tmpname"), Value::TRUE);
+    jdruby_runtime::class::set_module_name(s, t, Value::NIL);
     Ok(s)
 }
 fn m_to_s(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    if let Some(target) = refinement_target(s) {
+        let owner = ivar_get(s, intern("__defined_at"));
+        return Ok(str_from(format!("#<refinement:{}@{}>", class_name(target), class_name(owner))));
+    }
     Ok(str_from(class_name(s)))
 }
 fn m_eqq(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -274,7 +278,7 @@ fn method_defined(th: &mut Thread, s: Value, a: &[Value], want: &dyn Fn(Visi) ->
     let n = expect_sym(th, a[0])?;
     let inherit = a.len() < 2 || a[1].truthy();
     let me = if inherit { find_method(s, n) } else { cdata(s).mtable.get(&n.0).copied().filter(|m| rme(*m).kind != MeKind::Undef) };
-    Ok(bool_v(me.is_some_and(|m| want(rme(m).visi))))
+    Ok(bool_v(me.is_some_and(|m| method_implemented(m) && want(rme(m).visi))))
 }
 fn m_method_defined(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     method_defined(th, s, a, &|v| v != Visi::Private)
@@ -342,6 +346,9 @@ pub fn define_method_impl(th: &mut Thread, cls: Value, a: &[Value], b: Value) ->
         let me = me_new(cls, name, MeKind::Bmethod, visi);
         rme(me).extra = p;
         wb(me, p);
+        if !ivar_get(body, intern("__ractor_shareable")).truthy() {
+            rme(me).ic[0] = current_ractor_id() as u64;
+        }
         rme(me).arity = proc_arity(p);
         // Method#source_location of a define_method'd method = its block's (Minitest
         // Result.from; Rails::TestUnitReporter crashed on nil for some `test "..." do`)
@@ -480,7 +487,7 @@ fn def_attr(th: &mut Thread, s: Value, a: &[Value], r: bool, w: bool) -> R {
 }
 fn set_visi(th: &mut Thread, s: Value, a: &[Value], v: Visi) -> R {
     if a.is_empty() {
-        let c = cref_of(caller_frame(th));
+        let c = visibility_cref(caller_frame(th));
         if rcref(c).klass == s {
             rcref(c).visi = v;
             rcref(c).module_func = false;
@@ -511,7 +518,7 @@ fn m_module_function(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Err(th.type_error("module_function must be called for modules"));
     }
     if a.is_empty() {
-        let c = cref_of(caller_frame(th));
+        let c = visibility_cref(caller_frame(th));
         if rcref(c).klass == s {
             rcref(c).module_func = true;
             rcref(c).visi = Visi::Private;
@@ -522,8 +529,9 @@ fn m_module_function(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     for &n in a {
         let n = expect_sym(th, n)?;
         // rb_mod_modfunc: a module also finds Object's (Kernel's) methods
-        let own = find_method(s, n);
-        let me = match own.or_else(|| find_method(vm().c.object, n)) {
+        let lookup = |c| find_method(c, n).and_then(|me| method_body(c, me));
+        let own = lookup(s);
+        let me = match own.or_else(|| lookup(vm().c.object)) {
             Some(m) => m,
             None => return Err(raise_name_error(th, format!("undefined method '{}' for module '{}'", sym_str(n), class_name(s)), n, s)),
         };
@@ -562,36 +570,46 @@ fn valid_const_name(b: &[u8]) -> bool {
     let first_ok = |b: &[u8]| b[0].is_ascii_uppercase() || b[0] >= 0x80 && std::str::from_utf8(b).ok().and_then(|s| s.chars().next()).is_none_or(|c| c.is_uppercase() || c.to_lowercase().next() != Some(c));
     !b.is_empty() && first_ok(b) && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80)
 }
+// Constant names are not necessarily UTF-8. Split paths without replacing
+// bytes in other encodings (e.g. EUC-JP) before the symbol table lookup.
+fn const_parts(mut name: &[u8]) -> Vec<&[u8]> {
+    let mut parts = vec![];
+    while let Some(pos) = name.windows(2).position(|p| p == b"::") {
+        parts.push(&name[..pos]);
+        name = &name[pos + 2..];
+    }
+    parts.push(name);
+    parts
+}
 fn m_const_get(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     check_args(th, a, 1, 2)?;
-    let n = if is_string(a[0]) { str_lossy(a[0]) } else { sym_str(expect_sym(th, a[0])?).to_string() };
+    let name = expect_sym(th, a[0])?;
+    let n = sym_bytes(name);
     let inherit = a.len() < 2 || a[1].truthy();
     let mut cur = s;
-    let parts: Vec<&str> = n.split("::").collect();
-    if parts.last().is_none_or(|p| p.is_empty()) {
-        return Err(raise_name_error(th, format!("wrong constant name {}", n), a[0], s));
-    }
-    if is_symbol(a[0]) && parts.len() > 1 {
-        return Err(raise_name_error(th, format!("wrong constant name {}", n), a[0], s));
+    let parts = const_parts(n);
+    if parts.last().is_none_or(|p| p.is_empty()) || is_symbol(a[0]) && parts.len() > 1 {
+        return Err(raise_name_error(th, format!("wrong constant name {}", String::from_utf8_lossy(n)), a[0], s));
     }
     for (i, p) in parts.iter().enumerate() {
         if p.is_empty() && i == 0 {
             cur = vm().c.object;
             continue;
         }
-        if !valid_const_name(p.as_bytes()) {
-            return Err(raise_name_error(th, format!("wrong constant name {}", p), intern(p), s));
+        if !valid_const_name(p) {
+            return Err(raise_name_error(th, format!("wrong constant name {}", String::from_utf8_lossy(p)), intern_bytes(p), s));
         }
-        let sym = intern(p);
+        let sym = if parts.len() == 1 { name } else { intern_bytes_enc(p, sym_enc(name).unwrap_or(ENC_UTF8)) };
         if !is_class_or_module(cur) {
             let ins = inspect_str(th, cur)?;
             return Err(th.type_error(format!("{} does not refer to class/module", ins)));
         }
         // CRuby rb_mod_const_get: segments after the first are looked up with rb_const_get_from (no Object fallback)
         let later = i > 0 && !(i == 1 && parts[0].is_empty());
-        jdruby_runtime::entry::const_warn_if_deprecated(th, cur, sym)?;
-        cur =if inherit { const_get_in(th, cur, sym, later)? } else {
+        let base = cur;
+        cur = if inherit { const_get_in(th, cur, sym, later)? } else {
             // pending autoload counts (Zeitwerk eager_load: const_get(cname, false))
+            jdruby_runtime::entry::const_warn_if_deprecated(th, cur, sym)?;
             match const_get_own(cur, sym) {
                 Some(v) => v,
                 None => match jdruby_runtime::entry::autoload_load(th, cur, sym)? {
@@ -600,6 +618,9 @@ fn m_const_get(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
                 },
             }
         };
+        // Dynamic lookups observe the same Ractor boundary as A::B, even
+        // with inheritance disabled or a multi-segment string path.
+        if ractor_seen() { ractor_iso_check(th, 1, base, sym, cur)?; }
     }
     Ok(cur)
 }
@@ -620,9 +641,15 @@ fn m_const_source_location(th: &mut Thread, s: Value, a: &[Value], _b: Value) ->
     check_args(th, a, 1, 2)?;
     let inherit = a.len() < 2 || a[1].truthy();
     let sym_given = is_symbol(a[0]);
-    let n = if sym_given { sym_str(a[0]).to_string() } else { let v = expect_str(th, a[0])?; str_lossy(v) };
-    let wrong = |th: &mut Thread, p: &str| raise_name_error(th, format!("wrong constant name {}", p), intern(p), s);
-    let parts: Vec<&str> = n.split("::").collect();
+    let name = if sym_given {
+        a[0]
+    } else {
+        let text = expect_str(th, a[0])?;
+        intern_bytes_enc(&rstr(text).s, str_enc(text))
+    };
+    let n = sym_bytes(name);
+    let wrong = |th: &mut Thread, p: &[u8]| raise_name_error(th, format!("wrong constant name {}", String::from_utf8_lossy(p)), intern_bytes(p), s);
+    let parts = const_parts(n);
     if sym_given && parts.len() > 1 {
         return Err(wrong(th, &n));
     }
@@ -632,10 +659,10 @@ fn m_const_source_location(th: &mut Thread, s: Value, a: &[Value], _b: Value) ->
             cur = vm().c.object;
             continue;
         }
-        if !valid_const_name(p.as_bytes()) {
-            return Err(wrong(th, if p.is_empty() { &n } else { p }));
+        if !valid_const_name(p) {
+            return Err(wrong(th, if p.is_empty() { n } else { p }));
         }
-        let sym = intern(p);
+        let sym = if parts.len() == 1 { name } else { intern_bytes_enc(p, sym_enc(name).unwrap_or(ENC_UTF8)) };
         if i + 1 < parts.len() {
             cur = if inherit { const_get_in(th, cur, sym, i > 0)? } else {
                 match const_get_own(cur, sym) {
@@ -656,7 +683,11 @@ fn m_const_source_location(th: &mut Thread, s: Value, a: &[Value], _b: Value) ->
         for k in chain {
             let has = const_get_own(k, sym).is_some() || cdata(k).autoload.contains_key(&sym.0);
             if has {
-                return Ok(match jdruby_runtime::entry::const_site(k, sym) {
+                let site = match autoload_declaration_elsewhere(k, sym) {
+                    Some(reg) => reg.site,
+                    None => jdruby_runtime::entry::const_site(k, sym),
+                };
+                return Ok(match site {
                     Some((f, l)) => ary_new(vec![str_from(&f), Value::fixnum(l as i64)]),
                     None => ary_new(vec![]),
                 });
@@ -667,25 +698,27 @@ fn m_const_source_location(th: &mut Thread, s: Value, a: &[Value], _b: Value) ->
     Ok(Value::NIL)
 }
 fn m_const_defined(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let n = if is_string(a[0]) { str_lossy(a[0]) } else { sym_str(expect_sym(th, a[0])?).to_string() };
+    check_args(th, a, 1, 2)?;
+    let name = expect_sym(th, a[0])?;
+    let n = sym_bytes(name);
     let inherit = a.len() < 2 || a[1].truthy();
     let mut cur = s;
-    let parts: Vec<&str> = n.split("::").collect();
+    let parts = const_parts(n);
     if is_symbol(a[0]) && parts.len() > 1 || n.is_empty() {
-        return Err(raise_name_error(th, format!("wrong constant name {}", n), intern(&n), s));
+        return Err(raise_name_error(th, format!("wrong constant name {}", String::from_utf8_lossy(n)), name, s));
     }
     for (i, p) in parts.iter().copied().enumerate() {
         if p.is_empty() && i == 0 && parts.len() > 1 {
             cur = vm().c.object;
             continue;
         }
-        if !valid_const_name(p.as_bytes()) {
-            return Err(raise_name_error(th, format!("wrong constant name {}", if p.is_empty() { n.as_str() } else { p }), intern(p), s));
+        if !valid_const_name(p) {
+            return Err(raise_name_error(th, format!("wrong constant name {}", String::from_utf8_lossy(if p.is_empty() { n } else { p })), intern_bytes(p), s));
         }
         if !is_class_or_module(cur) {
             return Ok(Value::FALSE);
         }
-        let sym = intern(p);
+        let sym = if parts.len() == 1 { name } else { intern_bytes_enc(p, sym_enc(name).unwrap_or(ENC_UTF8)) };
         // a registered autoload counts as defined unless it is running now or its feature
         // is already provided / being required without defining the constant (CRuby)
         // (other threads see an autoload running in one thread as still defined)
@@ -783,14 +816,18 @@ fn m_const_missing(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn m_remove_const(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = expect_sym(th, a[0])?;
+    check_frozen(th, s)?;
     jdruby_runtime::entry::const_warn_if_deprecated(th, s, n)?;
+    check_frozen(th, s)?;
     // removing a constant that is only an autoload drops the autoload (returns nil)
     if cdata(s).autoload.remove(&n.0).is_some() && !cdata(s).consts.contains_key(&n.0) {
+        cdata(s).forget_constant(n);
         vm().const_serial += 1;
         return Ok(Value::NIL);
     }
     match cdata(s).consts.remove(&n.0) {
         Some(v) => {
+            cdata(s).forget_constant(n);
             cdata(s).const_order.retain(|&k| k != n.0);
             vm().const_serial += 1;
             Ok(v)
@@ -799,15 +836,16 @@ fn m_remove_const(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
 }
 fn m_deprecate_constant(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    check_frozen(th, s)?;
     for &n in a {
         let n = expect_sym(th, n)?;
+        check_frozen(th, s)?;
         if const_get_own(s, n).is_none() && !cdata(s).autoload.contains_key(&n.0) {
             let msg = if s == vm().c.object { format!("constant {} not defined", sym_str(n)) } else { format!("constant {}::{} not defined", class_name(s), sym_str(n)) };
             return Err(raise_name_error(th, msg, n, s));
         }
         jdruby_runtime::entry::deprecate_const(s, n);
     }
-    vm().const_serial += 1;
     Ok(s)
 }
 fn m_private_constant(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -818,8 +856,10 @@ fn m_public_constant(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 /// CRuby set_const_visibility: every name must be a constant (or autoload) of `s` itself.
 fn set_const_visibility(th: &mut Thread, s: Value, a: &[Value], private: bool) -> R {
+    check_frozen(th, s)?;
     for &n in a {
         let n = expect_sym(th, n)?;
+        check_frozen(th, s)?;
         if const_get_own(s, n).is_none() && !cdata(s).autoload.contains_key(&n.0) {
             let msg = if s == vm().c.object { format!("constant {} not defined", sym_str(n)) } else { format!("constant {}::{} not defined", class_name(s), sym_str(n)) };
             return Err(raise_name_error(th, msg, n, s));
@@ -829,8 +869,8 @@ fn set_const_visibility(th: &mut Thread, s: Value, a: &[Value], private: bool) -
         } else {
             cdata(s).private_consts.remove(&n.0);
         }
+        vm().const_serial += 1;
     }
-    vm().const_serial += 1;
     Ok(Value::NIL)
 }
 fn cvar_name(th: &mut Thread, recv: Value, v: Value) -> R {
@@ -960,11 +1000,10 @@ pub fn m_autoload_p(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let inherit = a.get(1).map_or(true, |v| v.truthy());
     let chain = if inherit { ary(call_str(th, s, "ancestors", &[])?).clone() } else { vec![s] };
     for c in chain {
+        if let Some(reg) = autoload_declaration_elsewhere(c, n) {
+            return Ok(str_from(reg.path));
+        }
         if let Some(p) = cdata(c).autoload.get(&n.0) {
-            // other threads still see the path of an autoload running in one thread
-            if autoload_in_progress_elsewhere(c, n) {
-                return Ok(str_from(p.clone()));
-            }
             // nil once the constant exists or the feature is provided / being required
             if const_get_own(c, n).is_some() || resolve_feature(p).is_some_and(|f| feature_provided(&f)) {
                 return Ok(Value::NIL);
@@ -1237,9 +1276,7 @@ fn refinement_import_methods(th: &mut Thread, s: Value, a: &[Value], _b: Value) 
     }
     Ok(s)
 }
-/// A copy of `old` (same lexical class, parent and default visibility) whose active
-/// refinements are `refs`.
-fn cref_with_refs(old: Value, refs: Vec<Value>) -> Value {
+fn copy_cref(old: Value) -> Value {
     let o = rcref(old);
     let c = cref_new(o.klass, o.parent);
     let n = rcref(c);
@@ -1247,6 +1284,30 @@ fn cref_with_refs(old: Value, refs: Vec<Value>) -> Value {
     n.module_func = o.module_func;
     n.dynamic = o.dynamic;
     n.eval_block = o.eval_block;
+    n.eval_receiver = o.eval_receiver;
+    c
+}
+/// String eval inherits the caller's default method visibility. A change
+/// belongs to this eval alone, even when a Binding supplies its locals.
+pub(crate) fn visibility_cref(fr: *mut Frame) -> Value {
+    let old = cref_of(fr);
+    let Some(f) = (unsafe { fr.as_ref() }) else { return old };
+    if f.meta.is_null() || unsafe { (*f.meta).kind } != FuncKind::Eval || !is_proc(f.data) {
+        return old;
+    }
+    let c = copy_cref(old);
+    rproc(f.data).cref = c;
+    wb(f.data, c);
+    let refs = cref_refs(old);
+    if is_array(refs) && refs != cref_refs(rcref(c).parent) {
+        cref_set_refs(c, refs);
+    }
+    c
+}
+/// A copy of `old` (same lexical class, parent and default visibility) whose active
+/// refinements are `refs`.
+fn cref_with_refs(old: Value, refs: Vec<Value>) -> Value {
+    let c = copy_cref(old);
     let _g = root_scope();
     root(c);
     cref_set_refs(c, ary_new(refs));

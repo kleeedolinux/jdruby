@@ -44,6 +44,7 @@ mod collect;
 mod conc;
 mod heap;
 mod mem;
+pub mod profile;
 mod thread;
 #[cfg(test)]
 mod tests;
@@ -168,7 +169,8 @@ pub struct Config {
     /// Young-pause target (ns) that sizes the young space
     /// (`adapt_young_limit`); 0 = `slice_ns`. `JDRUBY_GC_YOUNG_US`.
     pub young_pause_ns: u64,
-    /// Bytes allocated between two slices of a full cycle.
+    /// Bytes allocated between two slices. Zero schedules work on the
+    /// next allocation slow path, leaving bump allocation unchanged.
     pub slice_bytes: usize,
     /// Evacuation: live bytes of sparse blocks copied out per incremental
     /// full cycle (in its terminating pause; 0 = off). `JDRUBY_GC_EVAC_KB`.
@@ -196,9 +198,9 @@ impl Config {
         gc_cpu_pct: 25,
         stress: false,
         verify: false,
-        slice_ns: 300_000,
+        slice_ns: 40_000,
         young_pause_ns: 0,
-        slice_bytes: 256 << 10,
+        slice_bytes: 0,
         // off by default: opt in with JDRUBY_GC_EVAC_KB (open crash with
         // candidate selection, see bench/gc/README.md "Evacuation")
         evac_bytes: 0,
@@ -231,8 +233,17 @@ pub struct Stats {
     /// finishing marking (collect.rs `collect_young`).
     pub young_slices: u64,
     pub full_collections: u64,
+    /// Total pauses, including those outside the retained history.
+    pub pause_count: u64,
     pub total_pause_ns: u64,
+    /// Ruby's opt-in timing counters, independent of pause diagnostics.
+    pub measured_mark_ns: u64,
+    pub measured_sweep_ns: u64,
     pub max_pause_ns: u64,
+    /// Longest individual sweep batch outside a pause on an allocating thread.
+    pub max_lazy_sweep_ns: u64,
+    /// Refills that drained an unfinished sweep at four nursery budgets.
+    pub forced_sweeps: u64,
     pub last_pause_ns: u64,
     /// Part of the pauses spent waiting for threads to reach a safepoint.
     pub total_stop_ns: u64,
@@ -244,6 +255,11 @@ pub struct Stats {
     pub heap_bytes: u64,
     pub large_bytes: u64,
     pub external_bytes: i64,
+    pub external_growth: u64,
+    pub old_external_growth: u64,
+    pub old_objects: u64,
+    pub empty_blocks: u64,
+    pub compact_count: u64,
     pub blocks: u64,
     /// Blocks whose pages were returned to the OS (cumulative).
     pub released_blocks: u64,
@@ -274,8 +290,13 @@ impl Stats {
         young_collections: 0,
         young_slices: 0,
         full_collections: 0,
+        pause_count: 0,
         total_pause_ns: 0,
+        measured_mark_ns: 0,
+        measured_sweep_ns: 0,
         max_pause_ns: 0,
+        max_lazy_sweep_ns: 0,
+        forced_sweeps: 0,
         last_pause_ns: 0,
         total_stop_ns: 0,
         freed_objects: 0,
@@ -285,6 +306,11 @@ impl Stats {
         heap_bytes: 0,
         large_bytes: 0,
         external_bytes: 0,
+        external_growth: 0,
+        old_external_growth: 0,
+        old_objects: 0,
+        empty_blocks: 0,
+        compact_count: 0,
         blocks: 0,
         released_blocks: 0,
         growth_pct: 0,
@@ -338,10 +364,27 @@ pub fn tlab_words() -> *mut u64 {
     if rec.is_null() { core::ptr::null_mut() } else { unsafe { &mut (*rec).tlab as *mut thread::Tlab as *mut u64 } }
 }
 
+// Invalid and overflowing overrides leave the configured value alone. A
+// wrapped zero can otherwise disable a threshold or force GC on every refill.
+fn micros(s: &str) -> Option<u64> {
+    s.parse::<u64>().ok()?.checked_mul(1000)
+}
+fn kib(s: &str) -> Option<usize> {
+    s.parse::<usize>().ok()?.checked_mul(1024)
+}
+fn env_ns(key: &str) -> Option<u64> {
+    micros(&std::env::var(key).ok()?)
+}
+fn env_kib(key: &str) -> Option<usize> {
+    kib(&std::env::var(key).ok()?)
+}
+
 /// Configure the collector. May be called again (e.g. by tests) to change
 /// pacing; the heap itself persists.
 pub fn init(cfg: Config) {
     let mut h = heap::lock_heap(thread::current());
+    h.profile.init();
+    h.pauses.set_limit(if std::env::var_os("JDRUBY_GC_STATS").is_some() { 131_072 } else { 4096 });
     heap::LOCAL_HOLES.store(!cfg.stress && std::env::var("JDRUBY_GC_LOCAL_HOLES").map_or(false, |v| v == "1"), Ordering::Relaxed);
     // start small; adapt_young_limit grows it while pauses stay short
     h.young_limit = heap::young_limit_for(&cfg).min(1 << 20).max(if cfg.stress { 0 } else { 256 << 10 });
@@ -351,9 +394,11 @@ pub fn init(cfg: Config) {
         h.full_trigger = h.full_threshold;
     }
     collect::YOUNG_AGE.store(cfg.young_age.clamp(1, 4), Ordering::Relaxed);
+    h.startup_stress = cfg.stress;
     h.cfg = cfg;
     // adaptive tenuring restarts from aging (a new configuration)
     h.tenure_all = false;
+    h.high_survival = false;
     if let Some(p) = std::env::var("JDRUBY_GC_CPU_PCT").ok().and_then(|s| s.parse::<usize>().ok()) {
         h.cfg.gc_cpu_pct = p;
     }
@@ -374,37 +419,37 @@ pub fn init(cfg: Config) {
     let mut h = heap::lock_heap(thread::current());
     // unit tests always verify; elsewhere opt in (JDRUBY_GC_VERIFY=1)
     h.cfg.verify |= cfg!(test) || std::env::var_os("JDRUBY_GC_VERIFY").is_some();
-    if let Some(us) = std::env::var("JDRUBY_GC_SLICE_US").ok().and_then(|s| s.parse::<u64>().ok()) {
-        h.cfg.slice_ns = us * 1000;
+    if let Some(ns) = env_ns("JDRUBY_GC_SLICE_US") {
+        h.cfg.slice_ns = ns;
     }
-    if let Some(us) = std::env::var("JDRUBY_GC_YOUNG_US").ok().and_then(|s| s.parse::<u64>().ok()) {
-        h.cfg.young_pause_ns = us * 1000;
+    if let Some(ns) = env_ns("JDRUBY_GC_YOUNG_US") {
+        h.cfg.young_pause_ns = ns;
     }
-    if let Some(us) = std::env::var("JDRUBY_GC_TRACE_US").ok().and_then(|s| s.parse::<u64>().ok()) {
-        collect::TRACE_NS.store(us * 1000, Ordering::Relaxed);
+    if let Some(ns) = env_ns("JDRUBY_GC_TRACE_US") {
+        collect::TRACE_NS.store(ns, Ordering::Relaxed);
     }
     if let Some(n) = std::env::var("JDRUBY_GC_AGING_CAP").ok().and_then(|s| s.parse::<usize>().ok()) {
         collect::AGING_CAP_N.store(n, Ordering::Relaxed);
         collect::AGING_CAP_FIXED.store(true, Ordering::Relaxed);
     }
-    if let Some(kb) = std::env::var("JDRUBY_GC_YOUNG_KB").ok().and_then(|s| s.parse::<usize>().ok()) {
-        h.cfg.young_size = kb << 10;
+    if let Some(bytes) = env_kib("JDRUBY_GC_YOUNG_KB") {
+        h.cfg.young_size = bytes;
         h.young_limit = heap::young_limit_for(&h.cfg);
     }
     // JDRUBY_GC_PAUSE_LOG_US: alias of the pause limit log (phase + root
     // provider breakdown of every pause over the threshold)
-    if let Some(us) = std::env::var("JDRUBY_GC_PAUSE_LIMIT_US").or_else(|_| std::env::var("JDRUBY_GC_PAUSE_LOG_US")).ok().and_then(|s| s.parse::<u64>().ok()) {
-        collect::PAUSE_LIMIT_NS.store(us * 1000, Ordering::Relaxed);
+    if let Some(ns) = env_ns("JDRUBY_GC_PAUSE_LIMIT_US").or_else(|| env_ns("JDRUBY_GC_PAUSE_LOG_US")) {
+        collect::PAUSE_LIMIT_NS.store(ns, Ordering::Relaxed);
     }
-    if let Some(kb) = std::env::var("JDRUBY_GC_EVAC_KB").ok().and_then(|s| s.parse::<usize>().ok()) {
-        h.cfg.evac_bytes = kb << 10;
-        h.cfg.evac_sync_bytes = if kb == 0 { 0 } else { (64usize << 20).max(kb << 10) };
+    if let Some(bytes) = env_kib("JDRUBY_GC_EVAC_KB") {
+        h.cfg.evac_bytes = bytes;
+        h.cfg.evac_sync_bytes = if bytes == 0 { 0 } else { (64usize << 20).max(bytes) };
     }
     if let Some(p) = std::env::var("JDRUBY_GC_EVAC_PCT").ok().and_then(|s| s.parse::<usize>().ok()) {
         h.cfg.evac_pct = p;
     }
-    if let Some(kb) = std::env::var("JDRUBY_GC_SLICE_KB").ok().and_then(|s| s.parse::<usize>().ok()) {
-        h.cfg.slice_bytes = kb << 10;
+    if let Some(bytes) = env_kib("JDRUBY_GC_SLICE_KB") {
+        h.cfg.slice_bytes = bytes;
     }
     // JDRUBY_GC_CHECK=1: every precise reference must be an object start
     // (always on in debug builds); a dangling one aborts with its holder
@@ -448,7 +493,7 @@ pub unsafe fn alloc(size: usize, flags: u64, class: Value) -> *mut Header {
         let end = p + size;
         if end <= t.limit {
             t.cursor = end;
-            t.count += 1;
+            t.note_alloc();
             return heap::init_obj(p, size, flags, class);
         }
     }
@@ -473,7 +518,7 @@ pub unsafe fn try_extend(obj: *mut Header, old_size: usize, new_size: usize) -> 
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let rec = thread::current();
     let p = obj as usize;
-    if rec.is_null() || new_size & 7 != 0 || new_size <= old_size || new_size >= LARGE_MIN || old_size < 16 {
+    if rec.is_null() || (old_size | new_size) & 7 != 0 || new_size <= old_size || new_size >= LARGE_MIN || old_size < 16 {
         return false;
     }
     if !*ON.get_or_init(|| std::env::var("JDRUBY_GC_EXTEND").map_or(true, |v| v != "0")) {
@@ -497,6 +542,10 @@ pub unsafe fn try_extend(obj: *mut Header, old_size: usize, new_size: usize) -> 
         let b = block::block_of(p);
         block::bm_clear(b, block::OFF_END_BM, block::granule(old_end - 8));
         block::bm_set(b, block::OFF_END_BM, block::granule(new_end - 8));
+        let counts = &mut *block::size_counts(b);
+        counts[block::size_class(old_size / block::GRANULE)] -= 1;
+        counts[block::size_class(new_size / block::GRANULE)] += 1;
+        *block::sizes_seen(b) |= 1 << block::size_class(new_size / block::GRANULE);
     }
     EXTENDED.fetch_add(1, Ordering::Relaxed);
     true
@@ -514,7 +563,7 @@ unsafe fn alloc_recorded(size: usize, flags: u64, class: Value) -> *mut Header {
             let end = p + size;
             if end <= t.limit {
                 t.cursor = end;
-                t.count += 1;
+                t.note_alloc();
                 break 'a heap::init_obj(p, size, flags, class);
             }
         }
@@ -760,7 +809,7 @@ pub unsafe fn unregister_thread(_th: *mut ThreadHead) {
         let mut g = lock(&heap::GLOBAL_REMSET);
         g.extend((*rec).remset.drain(..).map(|p| p as usize));
         heap::close_tlab(&mut (*rec).tlab);
-        heap::FLUSHED_OBJECTS.fetch_add((*rec).tlab.count, Ordering::Relaxed);
+        heap::FLUSHED_OBJECTS.fetch_add((*rec).tlab.count.load(Ordering::Relaxed), Ordering::Relaxed);
         collect::range_cache_forget_thread(rec as usize);
     });
 }
@@ -1036,7 +1085,7 @@ pub unsafe fn grow_large(obj: *mut Header, new_bytes: usize) -> bool {
     if obj.is_null() || (*obj).flags & GC_LARGE == 0 {
         return false;
     }
-    let new_bytes = (new_bytes + 7) & !7;
+    let Some(new_bytes) = heap::object_size(new_bytes) else { return false };
     let rec = thread::current();
     heap::drain_unmaps(rec);
     let mut h = heap::lock_heap(rec);
@@ -1066,9 +1115,11 @@ pub fn conc_stats() -> [u64; 6] {
     [&MARK_NS, &MARKED, &FENCES, &HANDOVERS, &CYCLES, &DEFERRED].map(|a| a.load(Ordering::Relaxed))
 }
 
-/// Every stop-the-world pause so far: (kind index into `PAUSE_NAMES`, ns).
+/// Most recent stop-the-world pauses (kind index into `PAUSE_NAMES`, ns),
+/// oldest first. Keeps 4096 samples, or 131072 with JDRUBY_GC_STATS.
+/// See `stats().pause_count` and `stats().total_pause_ns` for lifetime data.
 pub fn pause_log() -> Vec<(u8, u64)> {
-    heap::lock_heap(thread::current()).pauses.clone()
+    heap::lock_heap(thread::current()).pauses.iter().map(|&(kind, wall, _)| (kind, wall)).collect()
 }
 
 /// Run a collection now, synchronously, including the sweep (`full`: also
@@ -1077,6 +1128,69 @@ pub fn collect(full: bool) {
     let rec = thread::current();
     let mut h = heap::lock_heap(rec);
     unsafe { collect::collect_locked(&mut h, full) };
+}
+
+/// Ruby GC.start with the caller's scheduling preferences.
+pub fn start(full: bool, immediate_mark: bool, immediate_sweep: bool) {
+    let mut h = heap::lock_heap(thread::current());
+    unsafe { collect::start_locked(&mut h, full, immediate_mark, immediate_sweep) };
+}
+
+/// Check allocation metadata in place without starting a collection.
+pub fn verify_internal_consistency() -> Result<(), &'static str> {
+    let mut h = heap::lock_heap(thread::current());
+    unsafe { collect::verify_metadata(&mut h) }
+}
+
+/// Synchronous full collection with a second, independent trace from
+/// roots before sweep. Use the ordinary verifier's fail-stop handling
+/// for a missed edge and return allocation metadata errors to the caller.
+/// The heap lock serializes this temporary policy with background work.
+pub fn collect_verified() -> Result<(), &'static str> {
+    let mut h = heap::lock_heap(thread::current());
+    if h.in_gc {
+        return Err("JDGC: already collecting");
+    }
+    let verify = h.cfg.verify;
+    h.cfg.verify = true;
+    unsafe { collect::collect_locked(&mut h, true) };
+    h.cfg.verify = verify;
+    unsafe { collect::verify_metadata(&mut h) }
+}
+
+/// Return the previous disabled state. Finish outstanding work before a
+/// caller starts a region in which it expects GC.count to remain stable.
+pub fn set_disabled(disabled: bool) -> bool {
+    let mut h = heap::lock_heap(thread::current());
+    if disabled && !h.disabled {
+        unsafe { collect::finish_active(&mut h) };
+    }
+    core::mem::replace(&mut h.disabled, disabled)
+}
+
+pub fn allow_full_mark() -> bool {
+    heap::lock_heap(thread::current()).allow_full_mark
+}
+
+/// A policy change must not split a cycle across two promotion rules.
+pub fn set_allow_full_mark(allow: bool) {
+    let mut h = heap::lock_heap(thread::current());
+    if h.allow_full_mark != allow {
+        unsafe { collect::finish_active(&mut h) };
+        h.allow_full_mark = allow;
+    }
+}
+
+/// The environment's verification/stress mode remains in force even if a
+/// Ruby program temporarily switches its own GC.stress back off.
+pub fn set_stress(stress: bool) {
+    let mut h = heap::lock_heap(thread::current());
+    let enabled = stress || h.startup_stress;
+    if h.cfg.stress != enabled {
+        unsafe { collect::finish_active(&mut h) };
+        h.cfg.stress = enabled;
+        heap::LOCAL_HOLES.store(!enabled && std::env::var("JDRUBY_GC_LOCAL_HOLES").as_deref() == Ok("1"), Ordering::Relaxed);
+    }
 }
 
 /// Safepoint poll: the runtime calls this from `jd_rt_poll` when
@@ -1114,28 +1228,20 @@ pub fn adjust_external(delta: isize) {
     heap::EXTERNAL.fetch_add(delta, Ordering::Relaxed);
 }
 
-/// GC.stat(:total_allocated_objects) without the heap lock: objects of
-/// retired TLABs + exited threads + every live thread's open TLAB (read
-/// racily, as in `stats`). Same value as `stats().allocated_objects`.
+/// GC.stat(:total_allocated_objects) without the heap lock. THREADS
+/// protects both transfers of a mutator's count (retirement and exit).
+/// Active mutators can keep allocating while we sample their counters.
 pub fn total_allocated_objects() -> u64 {
     let g = lock(&thread::THREADS);
-    loop {
-        let s = heap::STAT_SEQ.load(Ordering::SeqCst);
-        if s & 1 != 0 {
-            core::hint::spin_loop();
-            continue;
-        }
-        let mut n = heap::STAT_ALLOC_OBJS.load(Ordering::Relaxed) + heap::FLUSHED_OBJECTS.load(Ordering::Relaxed);
-        for &r in g.list.iter() {
-            unsafe { n += core::ptr::read_volatile(&(*r).tlab.count) };
-        }
-        if heap::STAT_SEQ.load(Ordering::SeqCst) == s {
-            return n;
-        }
+    let mut n = heap::STAT_ALLOC_OBJS.load(Ordering::Relaxed) + heap::FLUSHED_OBJECTS.load(Ordering::Relaxed);
+    for &r in g.list.iter() {
+        unsafe { n += (*r).tlab.count.load(Ordering::Relaxed) };
     }
+    n
 }
 
-/// GC.total_time without the heap lock (`stats().total_pause_ns`).
+/// Diagnostic pause time, including ObjectSpace walks, regardless of
+/// Ruby's GC.measure_total_time setting.
 pub fn total_pause_ns() -> u64 {
     heap::STAT_PAUSE_NS.load(Ordering::Relaxed)
 }
@@ -1148,17 +1254,11 @@ pub fn stats() -> Stats {
     s.large_bytes = h.large_bytes as u64;
     s.blocks = h.blocks.len() as u64;
     s.external_bytes = heap::EXTERNAL.load(Ordering::Relaxed) as i64;
-    s.allocated_objects += heap::FLUSHED_OBJECTS.load(Ordering::Relaxed);
-    // objects counted in every live thread's open TLAB (not only the
-    // caller's: GC.stat total_allocated_objects must be exact); other
-    // threads' counters are read racily, a snapshot is all GC.stat promises
-    {
-        let g = lock(&thread::THREADS);
-        for &r in g.list.iter() {
-            unsafe { s.allocated_objects += core::ptr::read_volatile(&(*r).tlab.count) };
-        }
-    }
-    let _ = rec;
+    s.external_growth = s.external_bytes.saturating_sub(h.ext_at_gc as i64).max(0) as u64;
+    s.old_external_growth = s.external_bytes.saturating_sub(h.ext_at_full as i64).max(0) as u64;
+    s.empty_blocks = h.free.len() as u64;
+    s.allocated_objects = total_allocated_objects();
+    s.old_objects = s.old_objects.min(s.allocated_objects.saturating_sub(s.freed_objects));
     if let Some(p) = memsnap_path() {
         // checked at most every 100 ms (Rails calls GC.stat per event)
         static LAST: AtomicU64 = AtomicU64::new(0);
@@ -1173,6 +1273,22 @@ pub fn stats() -> Stats {
         }
     }
     s
+}
+
+/// JDGC uses variable-sized allocations in shared blocks. A block can
+/// contain several size classes. Large mappings contribute to occupancy
+/// in the last class without claiming a block.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SizeStats {
+    pub live: u64,
+    pub freed: u64,
+    pub blocks: u64,
+    pub total_blocks: u64,
+}
+
+pub fn stats_by_size() -> [SizeStats; block::SIZE_CLASSES] {
+    let mut h = heap::lock_heap(thread::current());
+    unsafe { collect::stats_by_size(&mut h) }
 }
 
 /// rt25 memory attribution: `JDRUBY_GC_MEMSNAP=<file>`: a `stats()` call
@@ -1248,43 +1364,18 @@ fn memsnap_line(h: &heap::Heap) -> String {
 }
 
 /// Heap occupancy for `JDRUBY_GC_STATS` (finishes the pending sweep first):
-/// blocks by state, bytes in used lines vs bytes of live objects (start bits
-/// of swept blocks), and large-object bytes including the card prefixes.
+/// blocks by state, bytes in occupied lines vs bytes of allocated objects
+/// and large-object bytes including the card prefixes.
 pub fn census() -> String {
     let rec = thread::current();
     let mut h = heap::lock_heap(rec);
     unsafe { collect::finish_sweep(&mut h) };
-    let (mut free, mut part, mut full, mut used_lines, mut obj_bytes) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    for &b in h.blocks.iter() {
-        let lm = unsafe { block::line_marks(b) };
-        let fl = (block::META_LINES..block::LINES).filter(|&l| unsafe { *lm.add(l) } == 0).count();
-        if fl == block::USABLE_LINES {
-            free += 1;
-        } else if fl == 0 {
-            full += 1;
-        } else {
-            part += 1;
-        }
-        used_lines += block::USABLE_LINES - fl;
-        unsafe {
-            for wi in (block::DATA_START / block::GRANULE / 64)..(block::BLOCK_SIZE / block::GRANULE / 64) {
-                let mut w = *((b + block::OFF_START_BM + wi * 8) as *const u64);
-                while w != 0 {
-                    let g = wi * 64 + w.trailing_zeros() as usize;
-                    w &= w - 1;
-                    obj_bytes += (block::find_end(b, g) + 1 - g) * block::GRANULE;
-                }
-            }
-        }
-    }
-    let idx = heap::INDEX.read().unwrap_or_else(|e| e.into_inner());
-    let prefix: usize = idx.large.values().map(|&s| heap::card_prefix(s)).sum();
     let mb = |x: usize| x as f64 / 1048576.0;
-    // pause histogram in thread CPU time (wall minus OS descheduling)
-    let mut cpu = h.pauses_cpu.clone();
+    // Exclude the diagnostic walk itself from the run's histogram.
+    let mut cpu: Vec<_> = h.pauses.iter().map(|p| p.2).collect();
     let mut cpu_line = String::new();
     if !cpu.is_empty() && cpu.iter().any(|&c| c != 0) {
-        let desched = h.pauses.iter().zip(cpu.iter()).filter(|(w, &c)| w.1 > c + 500_000).count();
+        let desched = h.pauses.iter().filter(|p| p.1.saturating_sub(p.2) > 500_000).count();
         cpu.sort_unstable();
         let q = |p: f64| cpu[((cpu.len() as f64 * p) as usize).min(cpu.len() - 1)] as f64 / 1e6;
         cpu_line = format!(
@@ -1335,6 +1426,10 @@ pub fn census() -> String {
             collect::YSWEEP_REDO.load(Ordering::Relaxed),
         ));
         cpu_line.push_str(&format!(
+            "JDGC lazy_sweep max={:.3}ms forced={}\n",
+            h.stats.max_lazy_sweep_ns as f64 / 1e6, h.stats.forced_sweeps,
+        ));
+        cpu_line.push_str(&format!(
             "JDGC gcx5 weak_us(slots,cb1..)={:?} memlimit_mb={} memlimit_hits={} weak_skips={} range_prescans={} unaged_lazy={} unaged_remembered={} rem_young={} unaged_forced(sweep_end,pause)={:?}\n",
             collect::WEAK_NS.iter().map(|n| n.load(Ordering::Relaxed) / 1000).collect::<Vec<u64>>(),
             collect::memlimit().unwrap_or(0) >> 20,
@@ -1356,6 +1451,9 @@ pub fn census() -> String {
             collect::PAUSE_OVER_DESCHED.load(Ordering::Relaxed)
         ));
     }
+    let collect::Occupancy { free, partial: part, full, lines: used_lines, bytes: obj_bytes } = unsafe { collect::occupancy(&mut h) };
+    let idx = heap::INDEX.read().unwrap_or_else(|e| e.into_inner());
+    let prefix: usize = idx.large.values().map(|&s| heap::card_prefix(s)).sum();
     format!(
         "{cpu_line}JDGC census blocks free={free} partial={part} full={full} used_lines_mb={:.1} object_mb={:.1} line_frag={:.1}% large_mb={:.1} card_prefix_mb={:.2}\nJDGC evac candidates={} moved={} moved_mb={:.1} stayed={} slots={} evac_ms={:.2}",
         mb(used_lines * block::LINE_SIZE),
@@ -1410,8 +1508,17 @@ pub fn heap_objects(keep: &mut dyn FnMut(*mut Header) -> bool) -> Vec<Value> {
     let rec = thread::current();
     let mut h = heap::lock_heap(rec);
     let mut out = Vec::new();
-    unsafe { collect::walk_heap(&mut h, &mut |p| if keep(p) { out.push(Value(p as u64)) }) };
+    unsafe { collect::walk_heap(&mut h, |p| if keep(p) { out.push(Value(p as u64)) }) };
     out
+}
+
+/// Count allocated objects by their raw kind byte. The Ruby layer decides
+/// which kinds are visible. No per-object callback crosses that boundary.
+pub fn heap_kind_counts() -> [u64; 256] {
+    let mut h = heap::lock_heap(thread::current());
+    let mut counts = [0u64; 256];
+    unsafe { collect::walk_heap(&mut h, |p| counts[(*p).kind_bits() as usize] += 1) };
+    counts
 }
 
 /// True iff `word` is the exact start address of a live-or-unswept JDGC object.
@@ -1444,6 +1551,9 @@ pub struct WeakCtx {
     pub(crate) young: bool,
     /// `is_alive` saw a survivor that is not old.
     pub(crate) saw_young: core::cell::Cell<bool>,
+    checked: core::cell::Cell<u64>,
+    kept: core::cell::Cell<u64>,
+    finalizers: core::cell::Cell<bool>,
 }
 
 /// gcx5: "may refer to a young object" state of one weak table, so that its
@@ -1485,6 +1595,10 @@ pub fn value_is_young(v: Value) -> bool {
 /// Weak-table walks skipped by `WeakCtx::skip`.
 pub static WEAK_SKIPS: AtomicU64 = AtomicU64::new(0);
 impl WeakCtx {
+    /// Record Ruby finalizers scheduled by this weak processing pass.
+    pub fn note_finalizer(&self) {
+        self.finalizers.set(true);
+    }
     /// True if table `t` cannot change in this collection (a young one, and
     /// no entry of `t` refers to a young object): the callback returns.
     pub fn skip(&self, t: &WeakTable) -> bool {
@@ -1516,11 +1630,14 @@ impl WeakCtx {
             return true;
         }
         let f = unsafe { (*v.as_ptr()).flags };
+        self.checked.set(self.checked.get() + 1);
         if f & (GC_MARK | GC_AGING | FL_STACK) == GC_MARK {
+            self.kept.set(self.kept.get() + 1);
             return true;
         }
         let alive = f & (GC_MARK | FL_STACK) != 0 || unsafe { collect::is_fwd(v.as_ptr()) };
         if alive {
+            self.kept.set(self.kept.get() + 1);
             self.saw_young.set(true);
         }
         alive

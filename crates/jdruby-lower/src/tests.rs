@@ -10,6 +10,99 @@ fn lower_ok(src: &str) -> Program {
     p
 }
 
+#[test]
+fn singleton_class_return_is_a_non_local_exit() {
+    use jdruby_ir::{FuncKind, Function, Inst, Term, ThrowKind};
+    let mut p = lower_ok("def f(receiver); class << receiver; return :done; end; end");
+    let body = p.funcs.iter_mut().find(|f| f.kind == FuncKind::ClassBody).unwrap();
+    let term = body.blocks.iter_mut().find_map(|b| match &mut b.term {
+        Term::Throw { kind, .. } => Some(kind),
+        _ => None,
+    }).unwrap();
+    assert_eq!(*term, ThrowKind::Return);
+    *term = ThrowKind::Break;
+    assert!(verify(&p).is_err());
+
+    // Unreachable code elimination can remove the defining instruction
+    // without renumbering (or deleting) the body in the function table.
+    let mut p = lower_ok("def f(x); return; class << x; return :done; end; end");
+    let method = p.funcs.iter_mut().find(|f| f.kind == FuncKind::Method).unwrap();
+    assert!(method.blocks[0].insts.iter().all(|i| !matches!(i, Inst::SingletonClass { .. })));
+    method.blocks.truncate(1);
+    assert!(verify(&p).is_ok());
+
+    let mut p = lower_ok("class Example; 1; end");
+    let body = p.funcs.iter().position(|f| f.kind == FuncKind::ClassBody).unwrap();
+    p.funcs[body].blocks[0].term = Term::Throw { kind: ThrowKind::Return, val: 0 };
+    assert!(verify(&p).is_err());
+    p.funcs[body].name = Function::SINGLETON_CLASS_NAME.into();
+    assert!(verify(&p).is_err());
+}
+
+#[test]
+fn rescue_exit_preserves_the_pending_exception_or_throw() {
+    use jdruby_ir::{Inst, Term};
+    for code in ["a rescue b", "begin; a; rescue TypeError; b; rescue; c; end"] {
+        let mut p = lower_ok(code);
+        let f = &p.funcs[0];
+        let (index, previous) = f.blocks.iter().enumerate().find_map(|(index, b)| {
+            match b.insts.as_slice() {
+                [Inst::PendingSave(r), Inst::ErrinfoSet { src }, Inst::PendingRestore { saved }]
+                    if r == saved && r != src && matches!(b.term, Term::Propagate) => Some((index, *src)),
+                _ => None,
+            }
+        }).expect("rescue needs an exceptional exit that restores $!");
+        assert!(f.blocks.iter().any(|b| b.handler.is_some_and(|h| h.0 as usize == index)));
+        assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i, Inst::GvarGet { dst, name } if *dst == previous && p.symbols[name.0 as usize] == "$!")
+        }));
+        // Bad cached or generated handlers must still fail verification.
+        p.funcs[0].blocks[index].insts.remove(0);
+        assert!(verify(&p).is_err());
+    }
+}
+
+#[test]
+fn block_unwind_restores_errinfo_after_inner_ensure() {
+    use jdruby_ir::{FuncKind, Inst, Term};
+    for clause in ["rescue", "ensure"] {
+        for exit in ["break", "return"] {
+            let p = lower_ok(&format!(
+                "def f; 1.times do; begin; a; {clause}; begin; {exit}; ensure; b($!); end; end; end; end"
+            ));
+            let f = p.funcs.iter().find(|f| f.kind == FuncKind::Block).unwrap();
+            let mut found = false;
+            for b in f.blocks.iter().filter(|b| matches!(b.term, Term::Throw { .. })) {
+                // The throw takes the exceptional edge into the inner ensure.
+                // Restoring $! here would give b the wrong exception.
+                assert!(!b.insts.iter().any(|i| matches!(i, Inst::ErrinfoSet { .. })));
+                let inner = &f.blocks[b.handler.unwrap().0 as usize];
+                assert!(matches!(inner.insts.first(), Some(Inst::PendingSave(_))));
+                let leave = &f.blocks[inner.handler.unwrap().0 as usize];
+                assert!(leave.insts.iter().any(|i| matches!(i, Inst::ErrinfoSet { .. })));
+                found |= leave.handler.is_some();
+            }
+            assert!(found, "expected an unwind crossing both the inner ensure and {clause}");
+        }
+    }
+}
+
+#[test]
+fn regexp_once_guards_the_interpolation_and_all_exits() {
+    use jdruby_ir::Inst;
+    let p = lower_ok(r#"def make(x); /#{return :skip if x; x.to_s}/o; end"#);
+    let f = p.funcs.iter().find(|f| f.name == "make").unwrap();
+    let insts: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).collect();
+    let count = |predicate: fn(&Inst) -> bool| insts.iter().filter(|i| predicate(i)).count();
+    assert_eq!(count(|i| matches!(i, Inst::RegexpOnceEnter { .. })), 1);
+    assert_eq!(count(|i| matches!(i, Inst::RegexpOnceFinish { src: Some(_), .. })), 1);
+    // One cleanup at the inline return, one on exception propagation.
+    assert_eq!(count(|i| matches!(i, Inst::RegexpOnceFinish { src: None, .. })), 2);
+    let p = lower_ok(r#"def make(x); /#{x}/; end"#);
+    assert!(!p.funcs.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts)
+        .any(|i| matches!(i, Inst::RegexpOnceEnter { .. } | Inst::RegexpOnceFinish { .. })));
+}
+
 /// Golden IR dumps: `tests/golden/<name>.rb` -> `<name>.ir`.
 /// Regenerate with `UPDATE_GOLDEN=1 cargo test -p jdruby-lower`.
 #[test]
@@ -41,6 +134,72 @@ fn captured_local_goes_to_env() {
     assert_eq!(p.funcs[0].env_slots, vec!["x".to_string()]);
     let s = print_program(&p);
     assert!(s.contains("env[1][0]"), "{}", s);
+}
+
+#[test]
+fn ractor_captures_distinguish_reads_writes_and_yield() {
+    let p = lower_ok("def f(a)\n  b = 1\n  b = 2\n  proc { a += b; yield }\nend\n");
+    assert_eq!(p.outer_names.len(), 1);
+    let captures = &p.outer_names[0].1;
+    assert!(captures.contains(&("a".into(), true, 2)));
+    assert!(captures.contains(&("b".into(), false, 2)));
+    assert!(captures.contains(&("yield".into(), false, 0)));
+
+    let p = lower_ok("x = 1\nproc { 1.times { x } }\n");
+    assert_eq!(p.outer_names.len(), 2);
+    for (_, captures) in p.outer_names {
+        assert_eq!(captures, vec![("x".into(), false, 1)]);
+    }
+    let p = lower_ok("if false; x = 2; end; proc { x = 1 if false; x }");
+    assert_eq!(p.outer_names[0].1, vec![("x".into(), false, 0)]);
+    let p = lower_ok("x = 1; false && (x = 2); proc { x }");
+    assert_eq!(p.outer_names[0].1, vec![("x".into(), false, 2)]);
+}
+
+#[test]
+fn eval_retains_assignment_history_of_lexical_owners() {
+    let p = lower_ok("def f(arg); arg = 1; x = 2; y = 3 if false; binding; end");
+    assert_eq!(p.slot_writes(1), &[2, 1, 0]);
+    let p = lower_ok("x = 1; y = 2; binding");
+    assert!(p.env_writes.is_empty());
+    let p = lower_ok("x = 1; x = 2; proc { |arg| arg += 1; [binding, x] }");
+    assert_eq!(p.slot_writes(0), &[2]);
+    assert_eq!(p.slot_writes(1), &[2]);
+    assert_eq!(p.outer_names[0].1, vec![("x".into(), false, 2)]);
+}
+
+#[test]
+fn eval_reports_outer_slot_assignments_during_lowering() {
+    let opts = LowerOptions {
+        file: "isolated.rb".into(),
+        line: 7,
+        is_eval: true,
+        outer_scope: Some(vec![vec!["x".into(), "y".into()], vec!["x".into()]]),
+        isolated_scopes: 1,
+        eval_yield: EvalYield::Isolated,
+        ..Default::default()
+    };
+    let mut accesses = Vec::new();
+    assert!(lower_eval(b"y", &opts, None, &mut accesses).is_err());
+    assert_eq!(accesses, vec![Some((1, 1, false))]);
+    accesses.clear();
+    assert!(lower_eval(b"[].map { y = 3 }", &opts, None, &mut accesses).is_err());
+    assert_eq!(accesses, vec![Some((1, 1, true))]);
+    accesses.clear();
+    assert!(lower_eval(b"[].map { |y| y = 4 }; if false; y = 3; end", &opts, None, &mut accesses).is_ok());
+    assert!(accesses.is_empty());
+    assert!(lower_eval(b"x = 5", &opts, None, &mut accesses).is_ok());
+    assert_eq!(accesses, vec![Some((0, 0, true))]);
+    accesses.clear();
+    let err = lower_eval(b"yield", &opts, None, &mut accesses).unwrap_err();
+    assert_eq!(err[0].message, "can not yield from isolated Proc");
+    assert_eq!(accesses, vec![None]);
+    let outside = LowerOptions { eval_yield: EvalYield::OutsideMethod, ..opts.clone() };
+    let err = lower_eval(b"-> { yield }", &outside, None, &mut accesses).unwrap_err();
+    assert_eq!(err[0].message, "Invalid yield");
+    assert!(lower_eval(b"def m; yield; end", &outside, None, &mut accesses).is_ok());
+    let err = lower_eval(b"1 +\ny.to_i", &opts, None, &mut accesses).unwrap_err();
+    assert_eq!(err[0].line, 7);
 }
 
 #[test]

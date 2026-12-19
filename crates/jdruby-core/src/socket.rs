@@ -2,11 +2,13 @@
 //! (fds and packed sockaddr strings). The socket classes of CRuby's
 //! ext/socket (BasicSocket, Socket, TCPSocket, Addrinfo, ...) are Ruby in
 //! lib/jdruby/socket_so.rb; the reference's socket.rb is loaded on top.
-//! Blocking calls wait through `sys::wait_fd_sched`, so other green threads run.
+//! Blocking calls wait through `sys::wait_fd_th`, so other green threads run.
+use crate::io::io_int;
 use crate::sys::wait_fd_th;
 use crate::util::*;
 use jdruby_runtime::*;
 use std::ffi::{CStr, CString};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 
 fn errno() -> i32 {
     crate::sys::errno()
@@ -24,7 +26,35 @@ fn bin(b: &[u8]) -> Value {
     str_from_vec(b.to_vec(), ENC_BINARY)
 }
 fn int(th: &mut Thread, a: &[Value], i: usize) -> R<i32> {
-    Ok(expect_int(th, a[i])? as i32)
+    io_int(th, a[i])
+}
+fn socket_fd(th: &mut Thread, socket: Value) -> R<i32> {
+    if is_integer(socket) {
+        return io_int(th, socket);
+    }
+    Ok(crate::io::io_of(th, socket)?.fd)
+}
+
+/// Call the scheduler only when a syscall would block. A socket object carries
+/// the timeout and must reach Fiber.scheduler unchanged.
+fn wait_socket(th: &mut Thread, socket: Value, events: i64, timeout: Value, detail: &str) -> R<()> {
+    let fd = socket_fd(th, socket)?;
+    if is_integer(socket) {
+        wait_fd_th(th, fd, events as i16, -1)?;
+        return Ok(());
+    }
+    let ready = crate::io::wait_for_io(th, socket, events, timeout)?;
+    if ready == Value::FALSE {
+        return Err(crate::io::io_timeout(th, events == 1));
+    }
+    if ready.is_nil() || expect_int(th, ready)? & events == 0 {
+        return Err(err(th, libc::EAGAIN, detail));
+    }
+    // Even coercing a scheduler result may run Ruby and close the socket.
+    if socket_fd(th, socket)? != fd {
+        return Err(th.raise(vm().c.io_error, "stream closed in another thread"));
+    }
+    Ok(())
 }
 fn sa_store(b: &[u8]) -> (libc::sockaddr_storage, libc::socklen_t) {
     let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -58,18 +88,23 @@ fn opt_cstr(th: &mut Thread, v: Value) -> R<Option<CString>> {
 
 fn s_socket(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let (d, t, p) = (int(th, a, 0)?, int(th, a, 1)?, int(th, a, 2)?);
-    let fd = unsafe { libc::socket(d, t | libc::SOCK_CLOEXEC, p) };
+    crate::io::ownership::drain();
+    let fd = unsafe { libc::socket(d, t | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, p) };
     if fd < 0 {
         return Err(err(th, errno(), "socket(2)"));
     }
+    crate::io::ownership::reserve(fd);
     Ok(fix(fd as i64))
 }
 fn s_socketpair(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let (d, t, p) = (int(th, a, 0)?, int(th, a, 1)?, int(th, a, 2)?);
+    crate::io::ownership::drain();
     let mut sv = [0i32; 2];
-    if unsafe { libc::socketpair(d, t | libc::SOCK_CLOEXEC, p, sv.as_mut_ptr()) } < 0 {
+    if unsafe { libc::socketpair(d, t | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, p, sv.as_mut_ptr()) } < 0 {
         return Err(err(th, errno(), "socketpair(2)"));
     }
+    crate::io::ownership::reserve(sv[0]);
+    crate::io::ownership::reserve(sv[1]);
     Ok(ary_new(vec![fix(sv[0] as i64), fix(sv[1] as i64)]))
 }
 fn s_bind(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
@@ -89,16 +124,18 @@ fn s_listen(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     }
     Ok(fix(0))
 }
-/// connect(fd, sockaddr, nonblock, detail): nil when connected; :wait_writable
-/// for a nonblocking connect in progress.
+/// connect(socket, sockaddr, nonblock, detail, timeout = nil)
 fn s_connect(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-    let fd = int(th, a, 0)?;
+    check_args(th, a, 4, 5)?;
+    let fd = socket_fd(th, a[0])?;
     let b = bytes(th, a[1])?;
     let nb = a[2].truthy();
     let detail = if is_string(a[3]) { String::from_utf8_lossy(str_bytes(a[3])).into_owned() } else { "connect(2)".into() };
     let (ss, n) = sa_store(&b);
     let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
+    if fl < 0 || (fl & libc::O_NONBLOCK == 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0) {
+        return Err(err(th, errno(), &detail));
+    }
     let r = loop {
         let r = unsafe { libc::connect(fd, &ss as *const _ as *const libc::sockaddr, n) };
         if r < 0 && errno() == libc::EINTR {
@@ -114,50 +151,57 @@ fn s_connect(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
             e => Err(err(th, e, &detail)),
         };
     }
+    // Restore before calling a scheduler which could time out, close or
+    // re-open the descriptor. The pending connect continues asynchronously.
+    if fl & libc::O_NONBLOCK == 0 { unsafe { libc::fcntl(fd, libc::F_SETFL, fl) }; }
     let mut e = r;
     if r == libc::EINPROGRESS {
-        wait_fd_th(th, fd, libc::POLLOUT, -1)?;
+        let timeout = a.get(4).copied().unwrap_or(Value::NIL);
+        wait_socket(th, a[0], 5, timeout, &detail)?;
         let mut so: i32 = 0;
         let mut l = 4 as libc::socklen_t;
-        unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, &mut so as *mut _ as *mut _, &mut l) };
-        e = so;
+        let status = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, &mut so as *mut _ as *mut _, &mut l) };
+        e = if status < 0 { errno() } else { so };
     }
-    unsafe { libc::fcntl(fd, libc::F_SETFL, fl) };
     if e != 0 {
         return Err(err(th, e, &detail));
     }
     Ok(fix(0))
 }
-/// accept(fd, nonblock) -> [fd, sockaddr] or :wait_readable
-fn s_accept(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-    let fd = int(th, a, 0)?;
-    let nb = a[1].truthy();
+/// Accept into a managed socket, or give the caller a raw fd for sysaccept.
+fn accept_fd(th: &mut Thread, socket: Value, nb: bool, managed: bool) -> R {
+    crate::io::ownership::drain();
+    let fd = socket_fd(th, socket)?;
     loop {
-        if !nb {
-            wait_fd_th(th, fd, libc::POLLIN, -1)?;
-        }
         let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut l = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        if nb && crate::sys::wait_fd(fd, libc::POLLIN, 0) == 0 {
-            return Ok(wait_sym(true));
-        }
         let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
-        let c = unsafe { libc::accept4(fd, &mut ss as *mut _ as *mut libc::sockaddr, &mut l, libc::SOCK_CLOEXEC) };
-        let e0 = errno();
-        unsafe { libc::fcntl(fd, libc::F_SETFL, fl) };
-        crate::sys::set_errno(e0);
+        if fl < 0 || (fl & libc::O_NONBLOCK == 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0) {
+            return Err(err(th, errno(), "accept(2)"));
+        }
+        let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+        let c = unsafe { libc::accept4(fd, &mut ss as *mut _ as *mut libc::sockaddr, &mut l, flags) };
+        let e = errno();
+        if fl & libc::O_NONBLOCK == 0 && !nb {
+            unsafe { libc::fcntl(fd, libc::F_SETFL, fl) };
+        }
         if c < 0 {
-            let e = errno();
-            if e == libc::EINTR || (!nb && (e == libc::EAGAIN || e == libc::ECONNABORTED)) {
+            if e == libc::EINTR || !nb && e == libc::ECONNABORTED {
                 continue;
             }
-            if nb && e == libc::EAGAIN {
-                return Ok(wait_sym(true));
+            if e == libc::EAGAIN {
+                if nb {
+                    return Ok(wait_sym(true));
+                }
+                wait_socket(th, socket, 1, Value::NIL, "accept(2)")?;
+                continue;
             }
             return Err(err(th, e, "accept(2)"));
         }
-        let out = ary_new(vec![fix(c as i64)]);
+        if managed { crate::io::ownership::reserve(c); }
+        else { crate::io::ownership::forget(c); }
+        let _g = root_scope();
+        let out = root(ary_new(vec![fix(c as i64)]));
         ary_push(out, sa_bytes(&ss, l));
         return Ok(out);
     }
@@ -214,13 +258,16 @@ fn s_getaddrinfo(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     if r != 0 {
         return Err(socket_error(th, format!("getaddrinfo: {}", gai_msg(r)), r));
     }
-    let out = ary_new(vec![]);
+    let _g = root_scope();
+    let out = root(ary_new(vec![]));
     let mut p = res;
     while !p.is_null() {
         let ai = unsafe { &*p };
-        let sa = bin(unsafe { std::slice::from_raw_parts(ai.ai_addr as *const u8, ai.ai_addrlen as usize) });
         let e = ary_new(vec![fix(ai.ai_family as i64), fix(ai.ai_socktype as i64), fix(ai.ai_protocol as i64)]);
         ary_push(out, e);
+        let sa = if ai.ai_addr.is_null() { bin(&[]) } else {
+            bin(unsafe { std::slice::from_raw_parts(ai.ai_addr as *const u8, ai.ai_addrlen as usize) })
+        };
         ary_push(e, sa);
         let cn = if ai.ai_canonname.is_null() { Value::NIL } else { str_from(unsafe { CStr::from_ptr(ai.ai_canonname) }.to_string_lossy().into_owned()) };
         ary_push(e, cn);
@@ -245,9 +292,11 @@ fn s_getnameinfo(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     ary_push(out, str_from(unsafe { CStr::from_ptr(s.as_ptr()) }.to_string_lossy().into_owned()));
     Ok(out)
 }
-fn s_gethostname(_th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
+fn s_gethostname(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
     let mut h = [0 as libc::c_char; 256];
-    unsafe { libc::gethostname(h.as_mut_ptr(), h.len()) };
+    if unsafe { libc::gethostname(h.as_mut_ptr(), h.len() - 1) } < 0 {
+        return Err(err(th, errno(), "gethostname(2)"));
+    }
     Ok(str_from(unsafe { CStr::from_ptr(h.as_ptr()) }.to_string_lossy().into_owned()))
 }
 fn s_shutdown(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
@@ -259,16 +308,16 @@ fn s_shutdown(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 }
 /// send(fd, data, flags, sockaddr|nil, nonblock) -> bytes sent or :wait_writable
 fn s_send(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-    let fd = int(th, a, 0)?;
     let d = bytes(th, a[1])?;
-    let fl = int(th, a, 2)?;
+    let fl = int(th, a, 2)? | libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+    let fd = socket_fd(th, a[0])?;
     let to = if a[3].is_nil() { None } else { Some(sa_store(&bytes(th, a[3])?)) };
     let nb = a[4].truthy();
     loop {
         let r = unsafe {
             match &to {
-                Some((ss, n)) => libc::sendto(fd, d.as_ptr() as *const _, d.len(), fl | libc::MSG_NOSIGNAL, ss as *const _ as *const libc::sockaddr, *n),
-                None => libc::send(fd, d.as_ptr() as *const _, d.len(), fl | libc::MSG_NOSIGNAL | if nb { libc::MSG_DONTWAIT } else { 0 }),
+                Some((ss, n)) => libc::sendto(fd, d.as_ptr() as *const _, d.len(), fl, ss as *const _ as *const libc::sockaddr, *n),
+                None => libc::send(fd, d.as_ptr() as *const _, d.len(), fl),
             }
         };
         if r < 0 {
@@ -280,7 +329,7 @@ fn s_send(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
                 if nb {
                     return Ok(wait_sym(false));
                 }
-                wait_fd_th(th, fd, libc::POLLOUT, -1)?;
+                wait_socket(th, a[0], 4, Value::NIL, "send(2)")?;
                 continue;
             }
             return Err(err(th, e, if to.is_some() { "sendto(2)" } else { "send(2)" }));
@@ -290,35 +339,128 @@ fn s_send(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 }
 /// recv(fd, maxlen, flags, nonblock) -> [data, sockaddr] or :wait_readable
 fn s_recv(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-    let fd = int(th, a, 0)?;
-    let n = expect_int(th, a[1])?.max(0) as usize;
+    let count = expect_int(th, a[1])?;
     let fl = int(th, a, 2)?;
+    let fd = socket_fd(th, a[0])?;
     let nb = a[3].truthy();
-    let mut buf = vec![0u8; n];
+    let mut buf = crate::io::read_buffer(th, count)?;
+    let n = buf.len();
     loop {
-        if !nb {
-            wait_fd_th(th, fd, libc::POLLIN, -1)?;
-        }
         let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut l = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        let r = unsafe { libc::recvfrom(fd, buf.as_mut_ptr() as *mut _, n, fl | if nb { libc::MSG_DONTWAIT } else { 0 }, &mut ss as *mut _ as *mut libc::sockaddr, &mut l) };
+        let r = unsafe { libc::recvfrom(fd, buf.as_mut_ptr() as *mut _, n, fl | libc::MSG_DONTWAIT, &mut ss as *mut _ as *mut libc::sockaddr, &mut l) };
         if r < 0 {
             let e = errno();
-            if e == libc::EINTR || (!nb && e == libc::EAGAIN) {
+            if e == libc::EINTR {
                 continue;
             }
             if e == libc::EAGAIN {
-                return Ok(wait_sym(true));
+                if nb {
+                    return Ok(wait_sym(true));
+                }
+                wait_socket(th, a[0], 1, Value::NIL, "recvfrom(2)")?;
+                continue;
             }
             return Err(err(th, e, "recvfrom(2)"));
         }
         buf.truncate(r as usize);
-        let out = ary_new(vec![bin(&buf)]);
+        let _g = root_scope();
+        let out = root(ary_new(vec![str_from_vec(buf, ENC_BINARY)]));
         ary_push(out, if l == 0 { Value::NIL } else { sa_bytes(&ss, l) });
         return Ok(out);
     }
 }
 /// wait(fd, writable?, timeout_seconds|nil) -> true when ready, false on timeout
+/// UNIXSocket passes an open descriptor over an AF_UNIX socket in an
+/// SCM_RIGHTS control message. Stream sockets also require a data byte.
+fn send_io(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    let fd = socket_fd(th, a[0])?;
+    let sent = socket_fd(th, a[1])?;
+    let mut byte = 0u8;
+    let mut iov = libc::iovec { iov_base: (&mut byte as *mut u8).cast(), iov_len: 1 };
+    // cmsghdr alignment and enough space for one descriptor, with padding.
+    let mut control = [0usize; 4];
+    let len = std::mem::size_of::<libc::c_int>() as libc::c_uint;
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    unsafe {
+        msg.msg_controllen = libc::CMSG_SPACE(len) as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(len) as _;
+        libc::CMSG_DATA(cmsg).cast::<libc::c_int>().write_unaligned(sent);
+    }
+    loop {
+        let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+        if n >= 0 {
+            return Ok(Value::NIL);
+        }
+        match errno() {
+            libc::EINTR => continue,
+            libc::EAGAIN => wait_socket(th, a[0], 4, Value::NIL, "sendmsg(2)")?,
+            e => return Err(err(th, e, "sendmsg(2)")),
+        }
+    }
+}
+
+fn recv_io(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    crate::io::ownership::drain();
+    let fd = socket_fd(th, a[0])?;
+    let mut byte = 0u8;
+    let mut iov = libc::iovec { iov_base: (&mut byte as *mut u8).cast(), iov_len: 1 };
+    let mut control = [0usize; 4];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    loop {
+        msg.msg_controllen = std::mem::size_of_val(&control) as _;
+        let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
+        if n >= 0 {
+            break;
+        }
+        match errno() {
+            libc::EINTR => continue,
+            libc::EAGAIN => wait_socket(th, a[0], 1, Value::NIL, "recvmsg(2)")?,
+            e => return Err(err(th, e, "recvmsg(2)")),
+        }
+    }
+    // Even a truncated ancillary message may contain installed descriptors.
+    // Own all of them until the single expected one is handed to Ruby.
+    let mut received = Vec::new();
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let bytes = ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                let data = libc::CMSG_DATA(cmsg).cast::<libc::c_int>();
+                for i in 0..bytes / std::mem::size_of::<libc::c_int>() {
+                    received.push(OwnedFd::from_raw_fd(data.add(i).read_unaligned()));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    if received.len() != 1 || msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        let c = const_get_own(vm().c.object, intern("SocketError")).unwrap_or(vm().c.io_error);
+        return Err(th.raise(c, "file descriptor was not passed"));
+    }
+    let fd = received.pop().unwrap().into_raw_fd();
+    let fdnum = fix(fd as i64);
+    if a[1].is_nil() {
+        crate::io::ownership::forget(fd);
+        return Ok(fdnum);
+    }
+    let reservation = crate::io::ownership::reserve(fd);
+    let args = [fdnum, a[2]];
+    let argc = if a[2].is_nil() { 1 } else { 2 };
+    let wrapped = call(th, a[1], intern("for_fd"), &args[..argc]);
+    if wrapped.is_err() { reservation.cancel(); }
+    wrapped
+}
 fn s_wait(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let fd = int(th, a, 0)?;
     let ev = if a[1].truthy() { libc::POLLOUT } else { libc::POLLIN };
@@ -369,8 +511,9 @@ fn define(th: &mut Thread) -> R<()> {
     def_s(m, "socketpair", 3, s_socketpair);
     def_s(m, "bind", 3, s_bind);
     def_s(m, "listen", 2, s_listen);
-    def_s(m, "connect", 4, s_connect);
-    def_s(m, "accept", 2, s_accept);
+    def_s(m, "connect", -1, s_connect);
+    def_s(m, "accept", 2, |th, _, a, _| accept_fd(th, a[0], a[1].truthy(), true));
+    def_s(m, "sysaccept", 1, |th, _, a, _| accept_fd(th, a[0], false, false));
     def_s(m, "getsockname", 1, |th, s, a, b| s_name(th, s, a, b, false));
     def_s(m, "getpeername", 1, |th, s, a, b| s_name(th, s, a, b, true));
     def_s(m, "setsockopt", 4, s_setsockopt);
@@ -381,9 +524,11 @@ fn define(th: &mut Thread) -> R<()> {
     def_s(m, "shutdown", 2, s_shutdown);
     def_s(m, "send", 5, s_send);
     def_s(m, "recv", 4, s_recv);
+    def_s(m, "send_io", 2, send_io);
+    def_s(m, "recv_io", 3, recv_io);
     def_s(m, "wait", 3, s_wait);
     def_s(m, "ifaddrs", 0, s_ifaddrs);
-    def_s(m, "raise_errno", 2, |th, _, a, _| { let e = expect_int(th, a[0])? as i32; let d = expect_string(th, a[1])?; Err(err(th, e, &d)) });
+    def_s(m, "raise_errno", 2, |th, _, a, _| { let e = io_int(th, a[0])?; let d = expect_string(th, a[1])?; Err(err(th, e, &d)) });
     let consts: &[(&str, i64)] = &[
         ("AF_UNSPEC", libc::AF_UNSPEC as i64), ("AF_INET", libc::AF_INET as i64), ("AF_INET6", libc::AF_INET6 as i64), ("AF_UNIX", libc::AF_UNIX as i64),
         ("SOCK_STREAM", libc::SOCK_STREAM as i64), ("SOCK_DGRAM", libc::SOCK_DGRAM as i64), ("SOCK_RAW", libc::SOCK_RAW as i64), ("SOCK_SEQPACKET", libc::SOCK_SEQPACKET as i64),

@@ -68,6 +68,10 @@ pub fn intern_bytes_enc(b: &[u8], enc: u64) -> Value {
     if enc == crate::ENC_UTF8 || b.is_ascii() {
         return intern_bytes(b);
     }
+    intern_encoded_symbol(b, enc)
+}
+/// Retain the encoding even for 7-bit bytes (e.g. UTF-16BE and dummy encodings).
+pub fn intern_encoded_symbol(b: &[u8], enc: u64) -> Value {
     let t = table();
     let mut key = b.to_vec();
     key.extend_from_slice(b"\xff\x00enc");
@@ -83,7 +87,7 @@ pub fn intern_bytes_enc(b: &[u8], enc: u64) -> Value {
     t.encs.insert(id, enc);
     Value::static_sym(id)
 }
-/// Encoding index of a non-UTF-8 non-ASCII symbol (None: US-ASCII or UTF-8).
+/// Explicit encoding index of a symbol (None: US-ASCII or UTF-8).
 pub fn sym_enc(sym: Value) -> Option<u64> {
     let t = table();
     if t.encs.is_empty() {

@@ -9,6 +9,7 @@ D=~/jdruby/spec-runs/stage-$N
 rm -rf "$D"; mkdir -p "$D/bin" "$D/lib/jdruby"
 cp "$CARGO_TARGET_DIR/release/jdruby" "$D/bin/jdruby"
 cp -r lib "$D/lib/jdruby/jdruby"
+if [ -d "$CARGO_TARGET_DIR/release/jdruby-ext" ]; then cp -r "$CARGO_TARGET_DIR/release/jdruby-ext" "$D/lib/jdruby/"; fi
 ln -s ~/jdruby/stdlib-4.0 "$D/lib/jdruby/4.0"
 cp tools/rubyspec.py ~/jdruby/spec-runs/rubyspec.py
 echo "$D/bin/jdruby"

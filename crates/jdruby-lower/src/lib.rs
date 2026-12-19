@@ -24,10 +24,90 @@ mod lower;
 mod node_name;
 mod scope;
 
-pub use jdruby_syntax::Diagnostic;
+pub use jdruby_syntax::{parse_errors, Diagnostic};
 pub use node_name::node_name;
 
 use jdruby_ir::{FuncKind, Program};
+
+/// Preorder traversal of Prism's source tree. A flat list avoids borrowing
+/// parser nodes across the boundary to Ripper, and preserves byte offsets.
+pub fn syntax_nodes(source: &[u8], file: &str, line: i32) -> Vec<(&'static str, u32, u32, i32, u32, u32)> {
+    use jdruby_syntax::prism::{self, Node, Visit};
+    #[derive(Default)]
+    struct Visitor {
+        nodes: Vec<(&'static str, u32, u32, i32, u32, u32)>,
+        depth: u32,
+    }
+    impl Visitor {
+        fn record(&mut self, node: Node<'_>) {
+            let loc = node.location();
+            let name = node_name(&node).trim_end_matches("Node");
+            self.nodes.push((name, loc.start(), loc.end(), loc.start_line(), loc.start_column(), self.depth));
+        }
+
+        // Prism's generated visitor enters nodes reached through Node or
+        // NodeList, but calls the typed handlers directly for fields with
+        // one possible type. Preserve those intermediate nodes as well.
+        fn typed(&mut self, node: Node<'_>) -> bool {
+            let loc = node.location();
+            let name = node_name(&node).trim_end_matches("Node");
+            if self.nodes.last().is_some_and(|n| n.0 == name && n.1 == loc.start() && n.2 == loc.end()) {
+                return false;
+            }
+            self.record(node);
+            true
+        }
+    }
+    macro_rules! typed_branch {
+        ($visit:ident, $kind:ident) => {
+            fn $visit(&mut self, node: &prism::$kind<'pr>) {
+                let added = self.typed(node.as_node());
+                self.depth += u32::from(added);
+                prism::$visit(self, node);
+                self.depth -= u32::from(added);
+            }
+        };
+    }
+    impl<'pr> Visit<'pr> for Visitor {
+        typed_branch!(visit_statements_node, StatementsNode);
+        typed_branch!(visit_arguments_node, ArgumentsNode);
+        typed_branch!(visit_parameters_node, ParametersNode);
+        fn visit_block_parameter_node(&mut self, node: &prism::BlockParameterNode<'pr>) {
+            self.typed(node.as_node());
+        }
+        fn visit_rest_parameter_node(&mut self, node: &prism::RestParameterNode<'pr>) {
+            self.typed(node.as_node());
+        }
+        fn visit_keyword_rest_parameter_node(&mut self, node: &prism::KeywordRestParameterNode<'pr>) {
+            self.typed(node.as_node());
+        }
+        fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            self.record(node);
+            self.depth += 1;
+        }
+        fn visit_branch_node_leave(&mut self) {
+            self.depth -= 1;
+        }
+        fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+            self.record(node);
+        }
+    }
+    let opts = prism::Options::default().filepath(file).version(prism::Version::CRuby4_0).line(line).main_script(true).build();
+    let result = prism::parse_with_options(source, &opts);
+    let mut visitor = Visitor::default();
+    visitor.visit(&result.node());
+    visitor.nodes
+}
+
+/// Lexical context of a yield in eval source. The nearest non-block
+/// scope determines whether there is a method to yield from at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EvalYield {
+    #[default]
+    Method,
+    OutsideMethod,
+    Isolated,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct LowerOptions {
@@ -37,6 +117,10 @@ pub struct LowerOptions {
     /// outermost first. A local found in `outer_scope[k]` is accessed with
     /// `EnvGet{depth: hops + (len - k), slot: index}`.
     pub outer_scope: Option<Vec<Vec<String>>>,
+    /// Outermost scopes whose names can be parsed but whose values
+    /// cannot be accessed by eval inside an isolated Proc.
+    pub isolated_scopes: usize,
+    pub eval_yield: EvalYield,
     /// First line number (eval with explicit line).
     pub line: i32,
     /// The program's main script: defines `DATA` when the file has `__END__`.
@@ -151,7 +235,8 @@ pub fn lower_def(src: &[u8], file: &str, d: &jdruby_ir::LazyDef) -> Result<Progr
         l.sigs.insert(d.line.max(1) as u32, (**sg).clone());
     }
     l.set_pending_hints(d.hints);
-    l.fsl_force = FROZEN_STRING_LITERAL.load(std::sync::atomic::Ordering::Relaxed) == 1 && magic_fsl(src) != Some(false);
+    l.fsl_mutable = magic_fsl(src) == Some(false);
+    l.fsl_force = FROZEN_STRING_LITERAL.load(std::sync::atomic::Ordering::Relaxed) == 1 && !l.fsl_mutable;
     let top = l.program(&root, FuncKind::Top, None);
     if !l.errs.is_empty() {
         return Err(l.errs);
@@ -173,7 +258,13 @@ pub fn lower_def(src: &[u8], file: &str, d: &jdruby_ir::LazyDef) -> Result<Progr
 }
 
 /// Prism warnings that CRuby shows without `-w`.
-const DEFAULT_WARNINGS: &[&str] = &["END in method; use at_exit", "in conditional, should be ==", "is duplicated and overwritten"];
+const DEFAULT_WARNINGS: &[&str] = &[
+    "END in method; use at_exit",
+    "in conditional, should be ==",
+    "is duplicated and overwritten",
+    "regex literal in condition",
+    "is too big for a number variable",
+];
 
 /// `# -*- coding: x -*-` / `# encoding: x` on the first line (or the second
 /// after a shebang).
@@ -260,22 +351,6 @@ fn magic_fsl(src: &[u8]) -> Option<bool> {
     r
 }
 
-/// Sorted, deduplicated line numbers of every `Line` op in `p` (all functions: the
-/// script body, methods, blocks): the "executable lines" Coverage's lines mode reports
-/// as 0 before they run (for the loader's script-loaded hook).
-pub fn executable_lines(p: &Program) -> Vec<u32> {
-    let mut v: Vec<u32> = p
-        .funcs
-        .iter()
-        .flat_map(|f| f.blocks.iter())
-        .flat_map(|b| b.insts.iter())
-        .filter_map(|i| if let jdruby_ir::Inst::Line(l) = i { Some(*l) } else { None })
-        .collect();
-    v.sort_unstable();
-    v.dedup();
-    v
-}
-
 /// compat10: `break` / `next` / `redo` that no loop or block encloses inside a method or a
 /// class/module body: "Invalid break" & co, a SyntaxError of the whole program as CRuby's
 /// compile step reports it (also when the def body itself is lowered lazily later).
@@ -359,6 +434,30 @@ fn invalid_jumps(root: &jdruby_syntax::prism::Node<'_>, file: &str) -> Vec<Diagn
 }
 
 pub fn lower(source: &[u8], opts: &LowerOptions) -> Result<Program, Vec<Diagnostic>> {
+    lower_inner(source, opts, None, None)
+}
+
+/// Compile every body now, including uncalled methods. The plan's points
+/// refer to the resulting, unoptimised IR and are not stored in the HIR cache.
+pub fn lower_covered(source: &[u8], opts: &LowerOptions, modes: jdruby_ir::coverage::Modes) -> Result<(Program, jdruby_ir::coverage::Plan), Vec<Diagnostic>> {
+    let mut plan = jdruby_ir::coverage::Plan { modes, ..Default::default() };
+    let p = lower_inner(source, opts, Some(&mut plan), None)?;
+    Ok((p, plan))
+}
+
+/// Report outer accesses as (binding depth, slot, is_write), or None for
+/// yield. Even an eval rejected by the isolation check affects future
+/// attempts to share a Proc.
+pub fn lower_eval(
+    source: &[u8], opts: &LowerOptions, plan: Option<&mut jdruby_ir::coverage::Plan>, accesses: &mut Vec<Option<(usize, usize, bool)>>,
+) -> Result<Program, Vec<Diagnostic>> {
+    debug_assert!(opts.is_eval);
+    lower_inner(source, opts, plan, Some(accesses))
+}
+
+fn lower_inner(
+    source: &[u8], opts: &LowerOptions, plan: Option<&mut jdruby_ir::coverage::Plan>, accesses: Option<&mut Vec<Option<(usize, usize, bool)>>>,
+) -> Result<Program, Vec<Diagnostic>> {
     let po = jdruby_syntax::ParseOpts { partial: opts.is_eval, scopes: opts.outer_scope.clone().unwrap_or_default(), line: if opts.line == 0 && !opts.is_eval { 1 } else { opts.line } };
     let pr = jdruby_syntax::parse_with(source, &opts.file, &po)?;
     let root = pr.node();
@@ -368,12 +467,23 @@ pub fn lower(source: &[u8], opts: &LowerOptions) -> Result<Program, Vec<Diagnost
             return Err(bad);
         }
     }
-    let caps = scope::analyze(&root);
+    let mut caps = scope::analyze(&root);
+    if opts.is_main {
+        // TOPLEVEL_BINDING can be read by a required file, even when the
+        // main script never refers to the constant itself.
+        caps.full_env.insert(scope::key(&root, scope::K_PROGRAM));
+    }
     let mut l = lower::Lower::new(&opts.file, caps, opts.outer_scope.clone().unwrap_or_default());
+    l.isolated_scopes = opts.isolated_scopes;
+    l.eval_yield = opts.eval_yield;
+    l.eval_accesses = accesses.as_ref().map(|_| Vec::new());
     l.src = source;
     // cg29: also under an eval binding: a def body never sees the outer
     // locals (scope gate), so its slice lowers alone (the driver decides)
-    l.lazy = opts.lazy;
+    l.lazy = opts.lazy && plan.is_none();
+    if let Some(p) = plan.as_ref() {
+        l.enable_coverage(p.modes);
+    }
     l.record_defs = opts.record_defs;
     let kind = if opts.is_eval { FuncKind::Eval } else { FuncKind::Top };
     let data = if opts.is_main && !opts.is_eval { pr.data_offset() } else { None };
@@ -392,11 +502,18 @@ pub fn lower(source: &[u8], opts: &LowerOptions) -> Result<Program, Vec<Diagnost
         w.sort_unstable();
         l.partial = Some((w, spans.iter().map(|&(f, nf, ns)| (f, (nf, ns))).collect()));
     }
-    l.fsl_force = FROZEN_STRING_LITERAL.load(std::sync::atomic::Ordering::Relaxed) == 1 && magic_fsl(source) != Some(false);
+    l.fsl_mutable = magic_fsl(source) == Some(false);
+    l.fsl_force = FROZEN_STRING_LITERAL.load(std::sync::atomic::Ordering::Relaxed) == 1 && !l.fsl_mutable;
     let id = l.program(&root, kind, data);
     l.prog.entry = Some(id);
+    if let (Some(out), Some(slots)) = (accesses, l.eval_accesses.take()) {
+        out.extend(slots);
+    }
     if !l.errs.is_empty() {
         return Err(l.errs);
+    }
+    if let Some(p) = plan {
+        *p = l.take_coverage();
     }
     Ok(l.prog)
 }

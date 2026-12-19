@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Compare frozen builds on the benchmark host, keeping JIT caches separate.
+# A sibling lib/jdruby and jdruby-ext travel with each binary. For a bare
+# binary use the checkout's Ruby library.
 #   bash bench/rails/compare.sh OUT before=/path/to/jdruby after=/path/to/jdruby yjit cruby
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -21,7 +23,17 @@ for spec in "$@"; do
     yjit|cruby) impl[$name]=cruby ;;
     *=*)
       impl[$name]=jd
-      cp "${spec#*=}" "$dir/jdruby"
+      src=$(realpath "${spec#*=}")
+      base=$(dirname "$src")
+      cp "$src" "$dir/jdruby"
+      if [[ -d "$base/lib/jdruby" ]]; then
+        cp -a "$base/lib" "$dir/lib"
+      else
+        cp -a "$PWD/lib" "$dir/lib"
+      fi
+      if [[ -d "$base/jdruby-ext" ]]; then
+        cp -a "$base/jdruby-ext" "$dir/"
+      fi
       sha256sum "$dir/jdruby"
       ;;
     *) echo "expected label=binary, yjit or cruby" >&2; exit 2 ;;
@@ -41,7 +53,7 @@ for ((r=0; r<=rounds; r++)); do
     if [[ $name == yjit ]]; then yjit=(YJIT=1); fi
     bash tools/quiet.sh env "${yjit[@]}" W="$dir/work" JD="$dir/jdruby" \
       OUT="$out" XDG_CACHE_HOME="$dir/cache" PORT=$((25000 + RANDOM % 1500)) \
-      JDRUBY_LIB="$PWD/lib:$HOME/jdruby/stdlib-4.0" \
+      JDRUBY_LIB="$dir/lib:$HOME/jdruby/stdlib-4.0" \
       timeout 400 bash bench/rails/run.sh "${impl[$name]}" server "$seconds" "$warm" \
       > "$out/summary" 2>&1
     for phase in warm load; do
@@ -50,5 +62,6 @@ for ((r=0; r<=rounds; r++)); do
     done
     grep -Eq '^result .* peak [1-9][0-9]* MB ' "$out/summary"
     echo "r$r $name $(grep '^result ' "$out/summary")"
+    echo "r$r $name $(grep '^latency ' "$out/summary")"
   done
 done

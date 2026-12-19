@@ -7,6 +7,7 @@ use jdruby_runtime::*;
 pub struct MethodObj {
     pub recv: Value,
     pub me: Value,
+    pub owner: Value,
     pub name: Value,
     pub bound: bool,
 }
@@ -14,9 +15,10 @@ impl Payload for MethodObj {
     fn trace(&mut self, v: &mut Visitor) {
         v.visit_slot(&mut self.recv);
         v.visit_slot(&mut self.me);
+        v.visit_slot(&mut self.owner);
     }
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(MethodObj { recv: self.recv, me: self.me, name: self.name, bound: self.bound }))
+        Some(Box::new(self.clone()))
     }
 }
 impl InlinePayload for MethodObj {
@@ -25,25 +27,19 @@ impl InlinePayload for MethodObj {
 fn mo(v: Value) -> &'static mut MethodObj {
     typed::<MethodObj>(v).expect("method")
 }
-/// Method#owner / UnboundMethod#owner. An alias entry keeps the original's owner (super
-/// continues from there), but CRuby reports the class the alias was made in (`class P < G;
-/// alias pa gm; end` -> P): the class whose method table holds this alias entry.
-/// rspec-mocks any_instance restores a stubbed alias only when its owner is the class.
-fn method_owner(s: Value) -> Value {
-    let m = mo(s);
-    let me = m.me;
-    let o = rme(me).owner;
-    if rme(me).name != rme(me).orig_name {
-        let start = if m.bound { class_of(m.recv) } else { m.recv };
-        if is_class_or_module(start) {
-            for &c in ancestors(start) {
-                if cdata(c).mtable.get(&rme(me).name.0) == Some(&me) {
-                    return c;
-                }
-            }
+/// Capture both the definition used by `super` and the class that installed
+/// the alias or changed its visibility. Neither changes on later redefinition.
+fn capture_method(recv: Value, entry: Value, name: Value, bound: bool) -> Option<Value> {
+    let start = if bound { class_of(recv) } else { recv };
+    let me = method_body(start, entry)?;
+    let mut owner = rme(entry).owner;
+    if rme(entry).name != rme(entry).orig_name {
+        if let Some(&c) = ancestors(start).iter().find(|&&c| cdata(c).mtable.get(&name.0) == Some(&entry)) {
+            owner = c;
         }
     }
-    o
+    let k = if bound { vm().c.method } else { vm().c.unbound_method };
+    Some(inline_new(k, Kind::Method, MethodObj { recv, me, owner, name, bound }))
 }
 pub fn method_entry_of(v: Value) -> Option<Value> {
     typed::<MethodObj>(v).map(|m| m.me)
@@ -63,12 +59,15 @@ pub fn find_method_at_caller(th: &Thread, cls: Value, name: Value) -> Option<Val
     find_method(cls, name)
 }
 pub fn method_object(th: &mut Thread, recv: Value, name: Value, public_only: bool) -> R {
-    match find_method_at_caller(th, class_of(recv), name) {
-        Some(me) if !public_only || rme(me).visi == Visi::Public => Ok(inline_new(vm().c.method, Kind::Method, MethodObj { recv, me, name, bound: true })),
+    let found = find_method_at_caller(th, class_of(recv), name).filter(|&me| !public_only || rme(me).visi == Visi::Public);
+    match found.and_then(|entry| capture_method(recv, entry, name, true)) {
+        Some(m) => Ok(m),
         _ => {
             if call(th, recv, sym::RESPOND_TO_MISSING, &[name, bool_v(!public_only)])?.truthy() {
                 // (compat11: public_method asks respond_to_missing? with include_all = false)
                 let me = me_new(class_of(recv), name, MeKind::Builtin, Visi::Public);
+                // Distinguish missing methods using the same forwarding function.
+                rme(me).extra = name;
                 rme(me).rfn = Some(|th, s, a, b| {
                     let me = frame_me(th.frame());
                     let n = rme(me).name;
@@ -76,7 +75,7 @@ pub fn method_object(th: &mut Thread, recv: Value, name: Value, public_only: boo
                     v.extend_from_slice(a);
                     call_blk(th, s, sym::METHOD_MISSING, &v, b)
                 });
-                return Ok(inline_new(vm().c.method, Kind::Method, MethodObj { recv, me, name, bound: true }));
+                return Ok(inline_new(vm().c.method, Kind::Method, MethodObj { recv, me, owner: class_of(recv), name, bound: true }));
             }
             let desc = recv_desc(recv);
             let e = exc_new(vm().c.name_error, &format!("undefined method '{}' for {}", sym_str(name), desc));
@@ -87,8 +86,8 @@ pub fn method_object(th: &mut Thread, recv: Value, name: Value, public_only: boo
     }
 }
 pub fn unbound_method_object(th: &mut Thread, cls: Value, name: Value) -> R {
-    match find_method_at_caller(th, cls, name) {
-        Some(me) => Ok(inline_new(vm().c.unbound_method, Kind::Method, MethodObj { recv: cls, me, name, bound: false })),
+    match find_method_at_caller(th, cls, name).and_then(|entry| capture_method(cls, entry, name, false)) {
+        Some(m) => Ok(m),
         None => {
             let kind = if cdata(cls).is_module { "module" } else { "class" };
             Err(raise_name_error(th, format!("undefined method '{}' for {} '{}'", sym_str(name), kind, class_name(cls)), name, cls))
@@ -158,27 +157,28 @@ fn params_list(meta: *const FuncMeta, lambda: bool) -> Value {
     }
     out
 }
-fn me_arity(me: Value) -> i32 {
-    let m = rme(me);
-    match m.kind {
-        MeKind::AttrReader => 0,
-        MeKind::AttrWriter => 1,
-        MeKind::Bmethod => proc_arity(m.extra),
-        _ if !m.meta().is_null() => {
-            // CRuby rb_method_entry_arity (iseq min/max): optional keywords make it -(req+1)
-            let ps = unsafe { &(*m.meta()).params };
-            let min = (ps.req + ps.post) as i32 + if ps.kw_required > 0 { 1 } else { 0 };
-            let max = (ps.req + ps.opt + ps.post) as i32 + if ps.kw_count > 0 || ps.kwrest_slot >= 0 { 1 } else { 0 };
-            if ps.rest_slot < 0 && min == max { min } else { -(min + 1) }
-        }
-        _ => m.arity,
-    }
-}
 
 // ---- Proc ------------------------------------------------------------------------
 fn p_call(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let kw = th.take_kw();
     call_proc_kw(th, s, a, b, kw)
+}
+fn p_parameters(th: &mut Thread, s: Value, a: &[Value], _: Value) -> R {
+    let (_, kw) = kwargs(th, a);
+    let lambda = kw_get(th, kw, "lambda")?.filter(|v| !v.is_nil()).map_or(rproc(s).lambda, |v| v.truthy());
+    let proc = rproc(s);
+    if proc.meta.is_null() && proc.native.is_some() {
+        if let Some(me) = method_entry_of(proc.extra) {
+            if let Some(params) = crate::misc::gc_parameters(rme(me), lambda) {
+                return Ok(params);
+            }
+        }
+        // Symbol#to_proc has arity -2, with one required argument.
+        if proc.arity == -2 {
+            return Ok(ary_new(vec![ary_new(vec![intern("req")]), ary_new(vec![intern("rest")])]));
+        }
+    }
+    Ok(params_list(proc.meta, lambda))
 }
 fn p_inspect(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let p = rproc(s);
@@ -217,21 +217,17 @@ fn p_curry(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn make_curry(p: Value, n: usize, got: Vec<Value>) -> Value {
     let st = ary_new(vec![p, Value::fixnum(n as i64), ary_new(got)]);
-    native_proc(
-        |th, me, a, _| {
-            let st = rproc(me).extra;
-            let (p, n) = (ary(st)[0], ary(st)[1].as_fixnum() as usize);
-            let mut got = ary(ary(st)[2]).clone();
-            got.extend_from_slice(a);
-            if got.len() >= n {
-                return call_proc(th, p, &got, Value::NIL);
-            }
-            Ok(make_curry(p, n, got))
-        },
-        st,
-        -1,
-        rproc(p).lambda,
-    )
+    native_proc(curry_call, st, -1, rproc(p).lambda)
+}
+fn curry_call(th: &mut Thread, me: Value, a: &[Value], _blk: Value) -> R {
+    let st = rproc(me).extra;
+    let (p, n) = (ary(st)[0], ary(st)[1].as_fixnum() as usize);
+    let mut got = ary(ary(st)[2]).clone();
+    got.extend_from_slice(a);
+    if got.len() >= n {
+        return call_proc(th, p, &got, Value::NIL);
+    }
+    Ok(make_curry(p, n, got))
 }
 fn p_compose(th: &mut Thread, s: Value, a: &[Value], right: bool) -> R {
     check_args(th, a, 1, 1)?;
@@ -288,6 +284,31 @@ fn m_call(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let (r, me) = (m.recv, m.me);
     invoke(th, r, me, a, b, kw)
 }
+fn check_bind(th: &mut Thread, method: Value, receiver: Value) -> R<()> {
+    let owner = mo(method).owner;
+    let owner = refinement_target(owner).unwrap_or(owner);
+    if is_module(owner) || is_a(receiver, owner) {
+        return Ok(());
+    }
+    if cdata(owner).singleton {
+        return Err(th.type_error("singleton method called for a different object"));
+    }
+    Err(th.type_error(format!("bind argument must be an instance of {}", class_name(owner))))
+}
+fn m_super_method(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    let o = mo(s);
+    let start = if o.bound { class_of(o.recv) } else { o.recv };
+    // A method bound to a receiver outside the module's hierarchy gets
+    // a temporary ancestor for execution. Method#super_method follows the
+    // recorded inclusion, which is absent in this case (proc.c).
+    let owner = rme(o.me).owner;
+    if o.bound && is_module(owner) && refinement_target(owner).is_none() && !ancestors(start).contains(&owner) {
+        return Ok(Value::NIL);
+    }
+    let name = rme(o.me).orig_name;
+    let next = find_super_method(start, o.me);
+    Ok(next.and_then(|me| capture_method(o.recv, me, name, o.bound)).unwrap_or(Value::NIL))
+}
 fn m_to_proc(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let ar = me_arity(mo(s).me);
     Ok(native_proc(
@@ -320,9 +341,10 @@ fn m_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     } else {
         class_name(m.recv)
     };
-    let head = if !cdata(owner).singleton && recv_cls != oname { format!("{}({})", recv_cls, oname) } else { oname };
+    let head = if m.bound && !cdata(owner).singleton && recv_cls != oname { format!("{}({})", recv_cls, oname) } else { oname };
     let kind = if m.bound { "Method" } else { "UnboundMethod" };
-    let ps = params_list(rme(m.me).meta(), true);
+    let gc_params = crate::misc::gc_parameters(rme(m.me), true);
+    let ps = gc_params.unwrap_or_else(|| params_list(rme(m.me).meta(), true));
     let mut parts = Vec::new();
     for p in ary(ps).clone() {
         let k = sym_str(ary(p)[0]);
@@ -338,8 +360,8 @@ fn m_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
             _ => n,
         });
     }
-    if rme(m.me).kind == MeKind::Builtin {
-        let ar = rme(m.me).arity;
+    if rme(m.me).kind == MeKind::Builtin && gc_params.is_none() {
+        let ar = me_arity(m.me);
         parts = if ar >= 0 { (0..ar).map(|_| "_".to_string()).collect() } else { vec!["*".to_string()] };
     }
     let mm = rme(m.me).meta();
@@ -355,7 +377,11 @@ fn m_parameters(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
         MeKind::Bmethod => Ok(params_list(rproc(m.extra).meta, true)),
         MeKind::AttrWriter => Ok(ary_new(vec![ary_new(vec![intern("req")])])),
         MeKind::AttrReader => Ok(ary_new(vec![])),
+        MeKind::Builtin if !method_implemented(me) => Ok(ary_new(vec![])),
         MeKind::Builtin => {
+            if let Some(params) = crate::misc::gc_parameters(m, true) {
+                return Ok(params);
+            }
             let out = ary_new(vec![]);
             // Kernel#warn is Ruby in CRuby (<internal:warning>): prism's polyfill/warn.rb
             // prepends anonymous modules unless its parameters show `category:`
@@ -381,40 +407,6 @@ fn m_parameters(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 
 // ---- Binding (runtime binding.rs payload: receiver, env chain, cref) -------------------------
 pub use jdruby_runtime::Bind;
-thread_local! {
-    /// Bindings of the `eval(str, binding)` calls in progress (innermost last).
-    pub static EVAL_BINDINGS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-pub fn make_binding(_th: &mut Thread, fr: *mut Frame) -> R {
-    let b = binding_of_frame(fr);
-    // inside eval code: the eval root's env continues into the binding it runs on, whose
-    // metas describe the outer envs (an eval meta has no lexical parent)
-    if let Some(p) = binding_payload(b) {
-        let is_eval = !p.meta.is_null() && unsafe { (*p.meta).kind } == jdruby_abi::FuncKind::Eval;
-        if is_eval && !p.env.is_heap() {
-            if let Some(q) = EVAL_BINDINGS.with(|s| s.borrow().last().copied()).and_then(binding_payload) {
-                p.env = q.env;
-                p.meta = q.meta;
-                p.metas = q.metas.clone();
-            }
-        } else if p.env.is_heap() && !p.meta.is_null() {
-            let parent = unsafe { (*(p.env.as_ptr() as *const jdruby_abi::EnvHead)).parent };
-            let top = EVAL_BINDINGS.with(|s| s.borrow().last().copied());
-            if let Some(q) = top.and_then(binding_payload) {
-                let extra = q.metas.clone();
-                if q.env == p.env {
-                    // the eval code has no env of its own: it runs in the binding's env
-                    p.metas = extra;
-                    p.meta = q.meta;
-                } else if q.env == parent && parent.is_heap() && unsafe { (*p.meta).parent.is_null() } {
-                    p.metas.truncate(1);
-                    p.metas.extend(extra);
-                }
-            }
-        }
-    }
-    Ok(b)
-}
 fn bpay(th: &mut Thread, s: Value) -> R<&'static mut Bind> {
     match binding_payload(s) {
         Some(b) => Ok(b),
@@ -534,7 +526,7 @@ fn sym_affix(s: Value, a: &[Value], start: bool) -> Option<Value> {
         return None;
     }
     let sb = sym_bytes(s);
-    if !sb.is_ascii() || !a.iter().all(|&p| is_string(p) && matches!(str_enc(p), ENC_UTF8 | ENC_ASCII | ENC_BINARY) && crate::string::bytes(p).is_ascii()) {
+    if !sb.is_ascii() || sym_enc(s).is_some() || !a.iter().all(|&p| is_string(p) && matches!(str_enc(p), ENC_UTF8 | ENC_ASCII | ENC_BINARY) && crate::string::bytes(p).is_ascii()) {
         return None;
     }
     Some(bool_v(a.iter().any(|&p| {
@@ -544,11 +536,7 @@ fn sym_affix(s: Value, a: &[Value], start: bool) -> Option<Value> {
 }
 fn sym_s(s: Value) -> Value {
     let v = str_new(sym_bytes(s));
-    if sym_bytes(s).is_ascii() {
-        set_kbits(v, ENC_ASCII);
-    } else if let Some(e) = sym_enc(s) {
-        set_kbits(v, e);
-    }
+    set_kbits(v, symbol_encoding(s));
     v
 }
 /// Symbol#to_proc with CRuby's sym_proc_cache: a small direct-mapped cache (Array of
@@ -598,7 +586,12 @@ pub fn init() {
             return Ok(Value::FALSE);
         }
         let (x, y) = (rproc(s), rproc(o));
-        let same = !x.meta.is_null() && x.meta == y.meta && x.code.map(|f| f as usize) == y.code.map(|f| f as usize) && x.env == y.env && x.self_ == y.self_ && x.lambda == y.lambda;
+        let same_env = if x.env.is_nil() {
+            y.env.is_nil() && x.extra.is_fixnum() && x.extra == y.extra
+        } else {
+            x.env == y.env
+        };
+        let same = !x.meta.is_null() && x.meta == y.meta && same_env && x.self_ == y.self_ && x.lambda == y.lambda;
         Ok(bool_v(same))
     }
     let c = &vm().c;
@@ -649,7 +642,7 @@ pub fn init() {
         ("to_proc", 0, |_, s, _, _| Ok(s)),
         ("lambda?", 0, |_, s, _, _| Ok(bool_v(rproc(s).lambda))),
         ("arity", 0, |_, s, _, _| Ok(Value::fixnum(proc_arity(s) as i64))),
-        ("parameters", -1, |th, s, a, _| { let (_, kw) = kwargs(th, a); let l = kw_get(th, kw, "lambda")?.map_or(rproc(s).lambda, |v| v.truthy()); if rproc(s).meta.is_null() && rproc(s).native.is_some() && rproc(s).arity == -2 { return Ok(ary_new(vec![ary_new(vec![intern("req")]), ary_new(vec![intern("rest")])])); } Ok(params_list(rproc(s).meta, l)) }), // compat11: Symbol#to_proc (arity -2): [[:req], [:rest]]
+        ("parameters", -1, p_parameters),
         // compat9: outer locals the block uses (lowering), for Ractor.new's isolation check
         ("__jd_outer_vars", 0, |_, s, _, _| Ok(ary_new(proc_outer_names(rproc(s).meta).iter().map(|n| intern(n)).collect()))),
         ("curry", -1, p_curry),
@@ -661,17 +654,31 @@ pub fn init() {
         // CRuby rb_proc_eq: same class, same block body, same captured env/self, same lambda-ness
         ("==", 1, p_eq),
         ("eql?", 1, p_eq),
-        ("binding", 0, |_, s, _, _| {
+        ("binding", 0, |th, s, _, _| {
+            if ivar_get(s, intern("__ractor_shareable")).truthy() {
+                return Err(th.arg_error("Can't create Binding from isolated Proc"));
+            }
             let p = rproc(s);
+            if p.native.is_some_and(|f| f as usize == curry_call as *const () as usize) {
+                return Err(th.arg_error("Can't create Binding from C level Proc"));
+            }
             // `p.env` is the env of the creating scope (the block's own env
             // exists only while it runs): describe it with the meta of the
-            // nearest env-owning ancestor, not the block's own meta.
+            // nearest environment owner or enclosing eval.
             let em = if p.meta.is_null() { p.meta } else { unsafe { (*p.meta).parent } };
             // compat12: a Method#to_proc proc binds the method's receiver
             let self_ = if p.native.is_some() && typed::<MethodObj>(p.extra).is_some() { mo(p.extra).recv } else { p.self_ };
             let b = binding_new(self_, p.env, em, p.cref);
-            // yj8: $~ of code evaluated on it = the block's home frame
-            binding_payload(b).unwrap().svar = p.home;
+            // A Proc's binding belongs to its home frame for $~, super
+            // and yield, including after the original method returned.
+            let blk = block_escape(p.outer_blk);
+            let binding = binding_payload(b).unwrap();
+            binding.svar = p.home;
+            binding.method = p.home_me;
+            binding.blk = blk;
+            binding.isolated_yield = p.isolated_yield;
+            wb(b, p.home_me);
+            wb(b, blk);
             if !p.meta.is_null() {
                 let f = str_from(meta_file(p.meta));
                 let sl = ary_new(vec![f, Value::fixnum(unsafe { (*p.meta).line } as i64)]);
@@ -689,7 +696,8 @@ pub fn init() {
         def(k, "arity", 0, |_, s, _, _| Ok(Value::fixnum(me_arity(mo(s).me) as i64)));
         def(k, "name", 0, |_, s, _, _| Ok(mo(s).name));
         def(k, "original_name", 0, |_, s, _, _| Ok(rme(mo(s).me).orig_name));
-        def(k, "owner", 0, |_, s, _, _| Ok(method_owner(s)));
+        def(k, "owner", 0, |_, s, _, _| Ok(mo(s).owner));
+        def(k, "super_method", 0, m_super_method);
         def(k, "parameters", 0, m_parameters);
         def(k, "inspect", 0, m_inspect);
         def(k, "to_s", 0, m_inspect);
@@ -712,40 +720,25 @@ pub fn init() {
     def(m, "===", -1, m_call);
     def(m, "to_proc", 0, m_to_proc);
     def(m, "receiver", 0, |_, s, _, _| Ok(mo(s).recv));
-    def(m, "unbind", 0, |_, s, _, _| { let o = mo(s); Ok(inline_new(vm().c.unbound_method, Kind::Method, MethodObj { recv: rme(o.me).owner, me: o.me, name: o.name, bound: false })) });
+    def(m, "unbind", 0, |_, s, _, _| {
+        let o = mo(s);
+        Ok(inline_new(vm().c.unbound_method, Kind::Method, MethodObj { recv: o.owner, bound: false, ..o.clone() }))
+    });
     def(m, "curry", -1, |th, s, a, b| { let p = m_to_proc(th, s, &[], b)?; p_curry(th, p, a, b) });
     def(m, ">>", 1, |th, s, a, b| { let p = m_to_proc(th, s, &[], b)?; p_compose(th, p, a, true) });
     def(m, "<<", 1, |th, s, a, b| { let p = m_to_proc(th, s, &[], b)?; p_compose(th, p, a, false) });
-    def(m, "super_method", 0, |th, s, _, _| {
-        let o = mo(s);
-        let _ = th;
-        Ok(match find_method_after(class_of(o.recv), rme(o.me).owner, o.name) {
-            Some(me) => inline_new(vm().c.method, Kind::Method, MethodObj { recv: o.recv, me, name: o.name, bound: true }),
-            None => Value::NIL,
-        })
-    });
     let u = c.unbound_method;
-    def(u, "super_method", 0, |_, s, _, _| {
-        let o = mo(s);
-        let start = if is_class_or_module(o.recv) { o.recv } else { rme(o.me).owner };
-        Ok(match find_method_after(start, rme(o.me).owner, o.name) {
-            Some(me) => inline_new(vm().c.unbound_method, Kind::Method, MethodObj { recv: start, me, name: o.name, bound: false }),
-            None => Value::NIL,
-        })
-    });
     def(u, "bind", 1, |th, s, a, _| {
+        check_bind(th, s, a[0])?;
         let o = mo(s);
-        let owner = real_class(rme(o.me).owner);
-        if !cdata(owner).is_module && !is_a(a[0], owner) {
-            return Err(th.type_error(format!("bind argument must be an instance of {}", class_name(owner))));
-        }
-        Ok(inline_new(vm().c.method, Kind::Method, MethodObj { recv: a[0], me: o.me, name: o.name, bound: true }))
+        Ok(inline_new(vm().c.method, Kind::Method, MethodObj { recv: a[0], bound: true, ..o.clone() }))
     });
     def(u, "bind_call", -1, |th, s, a, b| {
         let kw = th.take_kw();
         if a.is_empty() {
             return Err(raise_argc(th, 0, 1, -1));
         }
+        check_bind(th, s, a[0])?;
         let me = mo(s).me;
         invoke(th, a[0], me, &a[1..], b, kw)
     });
@@ -763,7 +756,19 @@ pub fn init() {
     def(bd, "implicit_parameters", 0, b_implicit_params);
     def(bd, "implicit_parameter_get", 1, b_implicit_get);
     def(bd, "implicit_parameter_defined?", 1, b_implicit_defined);
-    def(bd, "irb", 0, |_, _, _, _| Ok(Value::NIL));
+    // The IRB gem supplies Binding#irb. Resolve it on first use and
+    // forward to the actual method in the original binding.
+    def(bd, "irb", -1, |th, s, a, b| {
+        let kw = th.take_kw();
+        let name = intern("irb");
+        let before = find_method(vm().c.binding, name);
+        call_str(th, vm().main_obj, "require", &[str_from("irb")])?;
+        let after = find_method(vm().c.binding, name);
+        if after == before || after.is_none() {
+            return Err(th.raise(vm().c.load_error, "irb did not define Binding#irb"));
+        }
+        call_kw(th, s, name, a, b, kw)
+    });
     def(bd, "eval", -1, |th, s, a, _| { check_args(th, a, 1, 3)?; let me = bpay(th, s)?.self_; crate::kernel::eval_string(th, a[0], me, None, s, argo(a, 1), argo(a, 2)) });
     // Symbol
     let y = c.symbol;
@@ -791,9 +796,8 @@ pub fn init() {
         }),
         ("to_sym", 0, |_, s, _, _| Ok(s)),
         ("to_proc", 0, |_, s, _, _| Ok(sym_to_proc_cached(s))),
-        ("inspect", 0, |_, s, _, _| Ok(str_from(sym_inspect(s)))),
-        ("length", 0, |_, s, _, _| Ok(usz(String::from_utf8_lossy(sym_bytes(s)).chars().count()))),
-        ("size", 0, |_, s, _, _| Ok(usz(String::from_utf8_lossy(sym_bytes(s)).chars().count()))),
+        ("inspect", 0, |_, s, _, _| Ok(str_from_vec(sym_inspect(s).into_bytes(), inspect_encoding()))),
+        ("length", 0, |_, s, _, _| Ok(usz(crate::string::char_count(sym_s(s))))),
         ("<=>", 1, y_cmp),
         ("==", 1, |_, s, a, _| Ok(bool_v(s == a[0]))),
         ("===", 1, |_, s, a, _| Ok(bool_v(s == a[0]))),
@@ -814,10 +818,11 @@ pub fn init() {
         ("match", -1, |th, s, a, b| { let st = sym_s(s); call_blk(th, st, intern("match"), a, b) }),
         ("match?", -1, |th, s, a, b| { let st = sym_s(s); call_blk(th, st, intern("match?"), a, b) }),
         ("empty?", 0, |_, s, _, _| Ok(bool_v(sym_bytes(s).is_empty()))),
-        ("encoding", 0, |_, s, _, _| Ok(crate::string::enc_object(if sym_bytes(s).is_ascii() { ENC_ASCII } else { sym_enc(s).unwrap_or(ENC_UTF8) }))),
+        ("encoding", 0, |_, s, _, _| Ok(crate::string::enc_object(symbol_encoding(s)))),
     ] {
         def(y, n, ar, f);
     }
     def_alias(y, "===", "==");
+    def_alias(y, "size", "length");
     def_alias(y, "intern", "to_sym");
 }

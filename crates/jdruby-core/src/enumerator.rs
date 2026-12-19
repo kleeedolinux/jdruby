@@ -237,9 +237,10 @@ fn ext_advance(th: &mut Thread, s: Value) -> R {
     if co.is_nil() {
         // a real Fiber, as in CRuby: Fiber.current inside the block is the enumerator's
         let fc = const_get_own(vm().c.object, intern("Fiber")).filter(|v| v.is_heap()).unwrap_or(vm().c.object);
-        co = coro_new(fc, ext_body, s);
-        ivar_set_raw(s, intern("__coro"), co);
+        co = coro_alloc(fc);
+        coro_initialize(th, co, ext_body, s)?;
         crate::conc::fiber_inherit_storage(th, co, None)?;
+        ivar_set_raw(s, intern("__coro"), co);
     } else {
         // Enumerator#feed: the value the suspended yield returns
         let f = ivar_get(s, intern("__feed"));
@@ -303,6 +304,7 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     }
     let (r, m) = (e.recv, sym_str(e.meth));
     match m {
+        "each_char" | "each_codepoint" if is_a(r, vm().c.io) => Ok(Value::NIL),
         // range_enum_reverse_size (3.4+)
         "reverse_each" if is_range(r) => {
             let rg = rrange(r);
@@ -410,17 +412,27 @@ fn e_size(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     }
 }
 fn e_with_index(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
-    let off = if a.is_empty() || a[0].is_nil() { 0 } else { expect_int(th, a[0])? };
+    check_args(th, a, 0, 1)?;
+    let off = if a.is_empty() || a[0].is_nil() { fix(0) } else { expect_integer(th, a[0])? };
     if b.is_nil() {
-        return make_enum(th, s, intern("with_index"), a.to_vec(), Value::NIL);
+        let args = if a.is_empty() || a[0].is_nil() { a.to_vec() } else { vec![off] };
+        return make_enum(th, s, intern("with_index"), args, Value::NIL);
     }
-    let mut i = off;
+    // Some sources, e.g. Enumerable#chunk, retain the indexing block
+    // for a later iteration. Its counter must outlive this call.
+    let indexed = native_proc(
+        |th, p, xs, _| {
+            let state = rproc(p).extra;
+            let (block, i) = (ary_ref(state)[0], ary_ref(state)[1]);
+            ary_set(state, 1, int_binop(th, IntOp::Add, i, fix(1))?);
+            yield_(th, block, &[pack_args(xs), i])
+        },
+        ary_new(vec![b, off]),
+        -1,
+        false,
+    );
     let (r, m, args) = iter_src(s);
-    iterate(th, r, m, &args, &mut |th, xs| {
-        let v = yield_(th, b, &[pack_args(xs), fix(i)])?;
-        i += 1;
-        Ok(v)
-    })
+    call_blk(th, r, m, &args, indexed)
 }
 fn e_with_object(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "with_object", a);
@@ -724,14 +736,11 @@ fn list_inspect(th: &mut Thread, s: Value, name: &str) -> R {
     if !is_array(enums) {
         return Ok(str_from(format!("#<Enumerator::{}: uninitialized>", name)));
     }
-    let mut parts = Vec::new();
-    for e in ary_ref(enums).clone() {
-        parts.push(inspect_str(th, e)?);
-    }
     // compat12: the receiver's class path (a subclass shows its own name)
     let c = obj_class(s);
     let cn = if c == hidden_class(name) { format!("Enumerator::{}", name) } else { inspect_str(th, c)? };
-    Ok(str_from(format!("#<{}: [{}]>", cn, parts.join(", "))))
+    let body = crate::array::exec_recursive(s, Value::NIL, 6, None, || inspect_str(th, enums).map(Some))?;
+    Ok(str_from(format!("#<{}: {}>", cn, body.as_deref().unwrap_or("..."))))
 }
 
 // ---- Lazy ----------------------------------------------------------------------------------
@@ -986,8 +995,7 @@ fn lazy_each(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     // compat11: no stages: the source's yields reach the block unpacked (multi-value yields)
     if lz(s).ops.is_empty() && !lz(s).src.is_nil() && !b.is_nil() {
         let src = lz(s).src;
-        call_blk(th, src, sym::EACH, _a, b)?;
-        return Ok(s);
+        return call_blk(th, src, sym::EACH, _a, b);
     }
     lazy_run(th, s, &mut |th, v| {
         yield1(th, b, v)?;
@@ -1334,6 +1342,7 @@ pub fn init() {
     def(e, "with_index", -1, e_with_index);
     def(e, "each_with_index", 0, |th, s, _, b| e_with_index(th, s, &[], b));
     def(e, "with_object", 1, e_with_object);
+    def_alias(e, "each_with_object", "with_object");
     def(e, "inspect", 0, e_inspect);
     def(e, "to_s", 0, e_inspect);
     let g = define_class_under(e, "Generator", c.object);
@@ -1430,7 +1439,14 @@ pub fn init() {
     def(lzc, "chunk", -1, |th, s, a, b| { let e = crate::enumerable::slicer_for(th, s, a, b, 4)?; lazy_wrap(th, e) });
     let lte: fn(&mut Thread, Value, &[Value], Value) -> R = |th, s, a, b| {
         let (m, rest) = if a.is_empty() { (sym::EACH, a) } else { (to_sym_arg(th, a[0])?, &a[1..]) };
-        let e = make_enum(th, s, m, rest.to_vec(), b)?;
+        // Lazy#with_index builds a stage even with a block. The enumerator
+        // produced by to_enum must use Enumerator's yielding implementation.
+        let src = if m == intern("with_index") || m == intern("each_with_index") {
+            make_enum(th, s, sym::EACH, vec![], Value::NIL)?
+        } else {
+            s
+        };
+        let e = make_enum(th, src, m, rest.to_vec(), b)?;
         if b.is_nil() {
             // lazy_to_enum without a size block: #size is nil
             ivar_set_raw(e, intern("__size_nil"), Value::TRUE);

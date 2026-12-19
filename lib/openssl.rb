@@ -3,9 +3,9 @@
 # (crates/jdruby-core/src/openssl.rs): Digest (+ SHA1/SHA256/... subclasses),
 # HMAC, Random, PKCS5/KDF.pbkdf2_hmac, secure_compare, and a TLS client
 # (SSL::SSLSocket/SSLContext on rustls), Cipher (AES GCM/CBC/CTR/ECB, own pure-Rust
-# AES). No X509 parsing or PKey yet.
+# AES). The X509 and PKey wrappers live next to this file.
 require "digest"
-require "openssl.so"
+require "jdruby/openssl_native.so"
 
 module OpenSSL
   VERSION = "3.3.0"
@@ -290,9 +290,9 @@ module OpenSSL
   end
 end
 
-require "openssl/asn1"
-require "openssl/pkey"
-require "openssl/x509"
+require_relative "openssl/asn1"
+require_relative "openssl/pkey"
+require_relative "openssl/x509"
 
 module OpenSSL
   module KDF
@@ -600,10 +600,10 @@ module OpenSSL
       def __handle
         @handle ||= if @server
                       chain, key = @context.__server_credentials
-                      JDTLS.server(@io.fileno, chain, key, @context.alpn_protocols, @context.__proto_range)
+                      JDTLS.server(@io, chain, key, @context.alpn_protocols, @context.__proto_range)
                     else
                       verify = @context.verify_mode.to_i & VERIFY_PEER != 0
-                      JDTLS.new(@io.fileno, @hostname || (@io.remote_address.ip_address rescue nil), verify,
+                      JDTLS.new(@io, @hostname || (@io.remote_address.ip_address rescue nil), verify,
                                 verify ? @context.__roots : nil, @context.alpn_protocols,
                                 @context.verify_hostname ? true : false, @context.__proto_range,
                                 @context.cert && @context.key ? @context.__client_credentials : nil)
@@ -626,6 +626,7 @@ module OpenSSL
         r = JDTLS.handshake(__handle, true)
         return self if r == true
         return r unless exception
+        raise SSLErrorWaitWritable, "write would block" if r == :wait_writable
         raise SSLErrorWaitReadable, "read would block"
       end
 
@@ -694,6 +695,10 @@ module OpenSSL
         return (buf ? buf.replace(@rbuf.slice!(0, len)) : @rbuf.slice!(0, len)) unless @rbuf.empty? || len.zero?
         return (buf ? buf.replace("".b) : "".b) if len.zero?
         d = JDTLS.read(__handle, len, true)
+        if d == :wait_writable
+          return d unless exception
+          raise SSLErrorWaitWritable, "write would block"
+        end
         if d == :wait_readable
           return :wait_readable unless exception
           raise SSLErrorWaitReadable, "read would block"
@@ -749,8 +754,11 @@ module OpenSSL
       def sysclose
         return if @closed
         @closed = true
-        JDTLS.close(@handle) if @handle
-        @io.close if @sync_close && !@io.closed?
+        begin
+          JDTLS.close(@handle) if @handle
+        ensure
+          @io.close if @sync_close && !@io.closed? && (!@handle || JDTLS.attached?(@handle, @io))
+        end
         nil
       end
       alias close sysclose

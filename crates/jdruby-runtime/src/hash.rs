@@ -401,66 +401,59 @@ thread_local! {
     static REC_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REC_EQL: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-/// Hash#hash met a recursion while an Array hash is in progress: the outermost
-/// Array then hashes to the recursive constant (see key_hash).
-pub fn note_recursive_hash() {
-    if REC_HASH.with(|r| !r.borrow().is_empty()) {
+/// A cycle through arrays and hashes makes the *outer* container recursive.
+/// Unrolling the cycle any number of times must not change the hash of an
+/// eql? object. Keep a single stack for both collection types.
+pub fn recursive_hash(v: Value, f: impl FnOnce() -> R<u64>) -> R<u64> {
+    if REC_HASH.with(|r| r.borrow().contains(&v.0)) {
         REC_HIT.with(|c| c.set(true));
+        return Ok(mix(0x7265_6375_7273));
     }
+    REC_HASH.with(|r| r.borrow_mut().push(v.0));
+    let result = f();
+    let outer = REC_HASH.with(|r| {
+        let mut r = r.borrow_mut();
+        r.pop();
+        r.is_empty()
+    });
+    if outer && REC_HIT.with(|c| c.replace(false)) {
+        return result.map(|_| mix(0x7265_6375_7273));
+    }
+    result
 }
+
+pub fn array_hash(th: &mut Thread, k: Value) -> R<u64> {
+    recursive_hash(k, || {
+        let n = rary(k).v.len();
+        let mut h: u64 = 0x1234_5678 ^ n as u64;
+        for i in 0..n {
+            let Some(&e) = rary(k).v.get(i) else { break };
+            h = mix(h.rotate_left(7) ^ key_hash(th, e, false)?);
+        }
+        Ok(h)
+    })
+}
+
+/// Match the Integer exposed by #hash even on fast paths. A user-defined
+/// #hash returning (e.g.) 1.hash must contribute the same bits as 1.
 pub fn key_hash(th: &mut Thread, k: Value, cmp_id: bool) -> R<u64> {
     if cmp_id || k.is_fixnum() || k.is_static_sym() || !k.is_heap() && !k.is_flonum() {
         // hashed by address: it must never move
         jdruby_gc::pin_permanent(k);
-        return Ok(mix(k.0));
+        return Ok(mix(k.0) >> 2);
     }
     if is_float(k) {
         let f = float_val(k);
-        return Ok(mix(if f == 0.0 { 0 } else { f.to_bits() } ^ 0x55));
+        return Ok(mix(if f == 0.0 { 0 } else { f.to_bits() }) >> 2);
     }
     match kind_of_heap(k) {
-        x if x == Kind::String as u8 => Ok(hash_bytes(&rstr(k).s)),
-        x if x == Kind::Bignum as u8 => Ok(hash_bytes(&rbig(k).n.to_signed_bytes_le())),
-        x if x == Kind::Array as u8 && uses_identity_array(k) => {
-            // recursive arrays: an array already being hashed contributes a
-            // constant (CRuby exec_recursive semantics: stable hash)
-            if REC_HASH.with(|r| r.borrow().contains(&k.0)) {
-                REC_HIT.with(|c| c.set(true));
-                return Ok(mix(0x7265_6375_7273));
-            }
-            REC_HASH.with(|r| r.borrow_mut().push(k.0));
-            let mut h: u64 = 0x1234_5678 ^ rary(k).v.len() as u64;
-            let n = rary(k).v.len();
-            let mut res = Ok(());
-            for i in 0..n {
-                let e = match rary(k).v.get(i) {
-                    Some(e) => *e,
-                    None => break,
-                };
-                match key_hash(th, e, false) {
-                    Ok(x) => h = mix(h.rotate_left(7) ^ x),
-                    Err(e) => {
-                        res = Err(e);
-                        break;
-                    }
-                }
-            }
-            let outer = REC_HASH.with(|r| {
-                let mut r = r.borrow_mut();
-                r.pop();
-                r.is_empty()
-            });
-            // CRuby rb_exec_recursive_paired_outer: a recursive structure hashes as
-            // a whole to one constant, so eql? recursive arrays share a hash
-            if outer && REC_HIT.with(|c| c.replace(false)) {
-                return res.map(|_| mix(0x7265_6375_7273));
-            }
-            res.map(|_| h)
-        }
+        x if x == Kind::String as u8 => Ok(hash_bytes(&rstr(k).s) >> 2),
+        x if x == Kind::Bignum as u8 => Ok(mix(hash_bytes(&rbig(k).n.to_signed_bytes_le())) >> 2),
+        x if x == Kind::Array as u8 && uses_identity_array(k) => Ok(array_hash(th, k)? >> 2),
         _ => {
             if uses_identity(k, sym::HASH) {
                 jdruby_gc::pin_permanent(k);
-                return Ok(mix(k.0));
+                return Ok(mix(k.0) >> 2);
             }
             let mut r = call(th, k, sym::HASH, &[])?;
             if !r.is_fixnum() && !is_bignum(r) && r.is_heap() && !is_float(r) {
@@ -470,7 +463,7 @@ pub fn key_hash(th: &mut Thread, k: Value, cmp_id: bool) -> R<u64> {
                 }
             }
             if r.is_fixnum() {
-                Ok(mix(r.0))
+                Ok(r.as_fixnum() as u64)
             } else if is_bignum(r) {
                 Ok(hash_bytes(&rbig(r).n.to_signed_bytes_le()))
             } else {
@@ -481,7 +474,7 @@ pub fn key_hash(th: &mut Thread, k: Value, cmp_id: bool) -> R<u64> {
 }
 fn uses_identity_array(k: Value) -> bool {
     match find_method(class_of(k), sym::HASH) {
-        Some(m) => rme(m).owner == vm().c.array,
+        Some(m) => rme(m).owner == vm().c.array && rme(m).kind == MeKind::Builtin,
         None => true,
     }
 }
@@ -556,7 +549,7 @@ fn find(th: &mut Thread, h: Value, k: Value) -> R<(u64, Option<usize>)> {
     let mut i = rhash(h).h.chain_head(hc);
     while i != NONE {
         let e = rhash(h).h.entries()[i as usize];
-        if !e.key.is_undef() && e.hash == hc as u32 && (e.key == k || !cmp_id && key_eql(th, e.key, k)?) {
+        if !e.key.is_undef() && e.hash == hc as u32 && (e.key == k || !cmp_id && key_eql(th, k, e.key)?) {
             return Ok((hc, Some(i as usize)));
         }
         // key_eql may run Ruby code that mutates the table: re-read it
@@ -836,6 +829,36 @@ pub fn hash_copy_into(dst: Value, src: Value) {
     }
     if ix {
         d.build_index(nb.max((n * 2).next_power_of_two()));
+    }
+}
+/// Rewire a copied table for Ractor delivery without invoking Ruby
+/// #hash or #eql? on a partially copied graph. Only keys hashed by
+/// address need new hash bits and bucket links.
+pub fn hash_relocate_entries(h: Value, copies: &std::collections::HashMap<Value, Value>) {
+    let d = &mut rhash(h).h;
+    let mut reindex = false;
+    for i in 0..d.len() {
+        let old = d.entries()[i];
+        if old.key.is_undef() {
+            continue;
+        }
+        if let Some(&key) = copies.get(&old.key).filter(|&&key| key != old.key) {
+            let identity = d.cmp_id || (!is_string(key) && !is_array(key) && uses_identity(key, sym::HASH));
+            if identity {
+                jdruby_gc::pin_permanent(key);
+                d.entries_mut()[i].hash = (mix(key.0) >> 2) as u32;
+                reindex = true;
+            }
+            d.entries_mut()[i].key = key;
+            d.entry_barrier(i, 0, key);
+        }
+        if let Some(&value) = copies.get(&old.val).filter(|&&v| v != old.val) {
+            d.entries_mut()[i].val = value;
+            d.entry_barrier(i, 1, value);
+        }
+    }
+    if reindex && !d.idx.is_null() {
+        d.build_index(d.mask as usize + 1);
     }
 }
 /// `Hash#default=` (barriered).

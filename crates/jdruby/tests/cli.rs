@@ -42,6 +42,66 @@ fn version() {
 }
 
 #[test]
+fn bundled_openssl_uses_matching_primitives() {
+    let src = r#"
+# Simulate a require cache that resolves a conventional extension name
+# before the VM can dispatch it to the built-in implementation.
+module Kernel
+  alias before_cached_require require
+  def require(name)
+    raise "unexpected extension" if name == "openssl.so" && !$LOADED_FEATURES.include?(name)
+    before_cached_require(name)
+  end
+end
+require "openssl"
+raise if require("openssl.so")
+raise if require("openssl")
+cipher = OpenSSL::Cipher.new("aes-128-gcm")
+cipher.encrypt
+cipher.key = "\0" * 16
+cipher.iv = "\0" * 12
+cipher.auth_data = ""
+out = cipher.update("\0" * 16) + cipher.final
+raise unless out.unpack1("H*") == "0388dace60b6a392f328c2b971b2fe78"
+raise unless cipher.auth_tag.unpack1("H*") == "ab6e47d42cec13bdf53a67b21257bddf"
+"#;
+    for args in [vec!["-e", src], vec!["-ropenssl.so", "-e", src]] {
+        let o = Command::new(JD).args(args).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn etc_loads_from_the_native_library_directory() {
+    let src = r#"
+require "rbconfig"
+kind, file = $LOAD_PATH.resolve_feature_path("etc")
+raise unless kind == :so && File.identical?(file, File.join(RbConfig::CONFIG["archdir"], "etc.so"))
+require "etc.so"
+raise if require("etc")
+raise unless Etc.getpwuid.uid == Process.uid
+raise unless Etc::SC_PAGESIZE == Etc::SC_PAGE_SIZE && Etc.sysconf(Etc::SC_PAGE_SIZE) > 0
+raise unless Etc.confstr(Etc::CS_PATH).is_a?(String)
+IO.pipe { |r, _| raise unless r.pathconf(Etc::PC_PIPE_BUF) > 0 }
+"#;
+    let o = Command::new(JD).args(["-e", src]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn yaml_scalars_use_implicit_tags_for_the_final_style() {
+    let src = r#"
+require "yaml"
+raise unless nil.to_yaml == "--- \n"
+raise unless YAML.dump({ "a" => nil }) == "---\na: \n"
+raise unless YAML.unsafe_load(YAML.dump([nil, "", "null", "~", false])) == [nil, "", "null", "~", false]
+"#;
+    let o = Command::new(JD).args(["-e", src]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
 fn jit_runs_program() {
     let f = tmp("p.rb");
     std::fs::write(&f, PROGRAM).unwrap();

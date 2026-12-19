@@ -22,6 +22,7 @@
 pub const RE_STATIC: u32 = 1 << 30;
 
 pub mod blkesc;
+pub mod coverage;
 pub mod print;
 pub mod ser;
 pub mod verify;
@@ -52,6 +53,9 @@ pub struct Program {
     pub funcs: Vec<Function>,
     pub entry: Option<FuncId>,
     pub symbols: Vec<String>,
+    /// Non-ASCII identifiers in a non-UTF-8 source. Keep the original bytes
+    /// with the encoding for interning. `symbols` still holds display names.
+    pub encoded_symbols: Vec<(SymId, Vec<u8>, String)>,
     pub strings: Vec<Vec<u8>>,
     /// Source annotations of methods (docs/annotations.md, cg19): hints
     /// and declared parameter types. Small; looked up by function.
@@ -67,10 +71,18 @@ pub struct Program {
     /// `(def node start offset, function)` of every eagerly lowered `def`
     /// (only with `LowerOptions::record_defs`: the `JDRUBY_LAZY_CHECK` oracle).
     pub def_starts: Vec<(u32, u32)>,
-    /// compat9: per block/lambda that reads or writes locals of an enclosing
-    /// scope, (function, those names in first-use order): Ractor.new's
-    /// "can not isolate a Proc" check (Proc#__jd_outer_vars).
-    pub outer_names: Vec<(u32, Vec<String>)>,
+    /// Captures for Ractor isolation, by function in lexical slot order.
+    /// Entries are (name, written by this closure, assignments in owner).
+    /// Count the initial value of a parameter and saturate at two.
+    /// The reserved name "yield" stands for the implicit block.
+    pub outer_names: Vec<(u32, Vec<(String, bool, u8)>)>,
+    /// Static assignments per environment slot (0, 1, or 2+). A later
+    /// eval can capture any of them. The common all-ones case is omitted.
+    /// Sorted by function id, independent of the order of nested bodies.
+    pub env_writes: Vec<(u32, Vec<u8>)>,
+    /// Function id, register index and name of locals that do not live in
+    /// an environment. Used only to expose an interpreted TracePoint frame.
+    pub register_locals: Vec<(u32, Vec<(Reg, String)>)>,
 }
 
 /// A `def` whose body is lowered on the first call (`Program::lazy`): its
@@ -92,6 +104,33 @@ pub struct LazyDef {
 const _: () = assert!(std::mem::size_of::<LazyDef>() <= 32, "LazyDef grew (cg32)");
 
 impl Program {
+    /// Assignment table for the owner of a local captured from eval.
+    pub fn slot_writes(&self, fi: usize) -> &[u8] {
+        self.env_writes.binary_search_by_key(&(fi as u32), |(id, _)| *id)
+            .map_or(&[], |i| self.env_writes[i].1.as_slice())
+    }
+
+    /// Parent used by Binding and Proc metadata. An eval root links to
+    /// the caller's scope at load time, even if it declares no locals.
+    /// The syntactic parent of a method or class is outside its scope.
+    pub fn binding_parent(&self, f: &Function) -> Option<FuncId> {
+        if !matches!(f.kind, FuncKind::Block | FuncKind::Lambda) {
+            return None;
+        }
+        let mut cur = f.parent;
+        while let Some(id) = cur {
+            let parent = &self.funcs[id.0 as usize];
+            if !parent.env_slots.is_empty() || parent.kind == FuncKind::Eval {
+                return Some(id);
+            }
+            if !matches!(parent.kind, FuncKind::Block | FuncKind::Lambda) {
+                break;
+            }
+            cur = parent.parent;
+        }
+        None
+    }
+
     /// Function `fi` is a lazy-def stub (`Program::lazy`).
     pub fn is_lazy_stub(&self, fi: u32) -> bool {
         self.lazy.binary_search_by_key(&fi, |d| d.func.0).is_ok()
@@ -201,6 +240,23 @@ impl std::ops::Deref for ProgCell {
 }
 
 impl Program {
+    pub fn encoded_sym(&mut self, bytes: &[u8], enc: &str) -> SymId {
+        if let Some((id, _, _)) = self.encoded_symbols.iter().find(|(_, b, e)| b == bytes && e == enc) {
+            return *id;
+        }
+        let display = String::from_utf8_lossy(bytes);
+        let mut id = self.sym(&display);
+        // Invalid UTF-8 byte sequences may have the same display name.
+        if self.encoded_symbol(id.0 as usize).is_some() {
+            id = SymId(self.symbols.len() as u32);
+            self.symbols.push(display.into_owned());
+        }
+        self.encoded_symbols.push((id, bytes.to_vec(), enc.to_string()));
+        id
+    }
+    pub fn encoded_symbol(&self, i: usize) -> Option<(&[u8], &str)> {
+        self.encoded_symbols.iter().find(|(id, _, _)| id.0 as usize == i).map(|(_, b, e)| (b.as_slice(), e.as_str()))
+    }
     pub fn sym(&mut self, s: &str) -> SymId {
         if let Some(i) = self.symbols.iter().position(|x| x == s) {
             return SymId(i as u32);
@@ -310,6 +366,17 @@ pub struct Function {
     pub blocks: Vec<Block>,
 }
 
+impl Function {
+    // Class and module bodies are named <class:X> and <module:X>.
+    // The singleton body shares their calling convention, but a
+    // return inside it targets the surrounding method or lambda.
+    pub const SINGLETON_CLASS_NAME: &'static str = "singleton class";
+
+    pub fn is_singleton_class_body(&self) -> bool {
+        self.kind == FuncKind::ClassBody && self.name == Self::SINGLETON_CLASS_NAME
+    }
+}
+
 /// Parameter registers are assigned consecutively in this order: `req`,
 /// `opt`, `rest`, `post`, `kw`, `kwrest`, `block`.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
@@ -328,6 +395,11 @@ pub struct Params {
     pub forward_all: bool,
     /// Block with several declared params: one Array argument is spread.
     pub autosplat: bool,
+    /// A literal block passed to `lambda` has strict arity only if the
+    /// runtime resolves the call to Kernel#lambda.
+    pub dynamic_lambda: bool,
+    /// Method contains yield or super, possibly inside a nested closure.
+    pub uses_block: bool,
     /// One name per parameter slot in slot order ("" when anonymous or
     /// destructuring; `*`, `**`, `&` for anonymous rest/kwrest/block).
     pub names: Vec<String>,
@@ -345,7 +417,7 @@ impl Params {
     }
     /// Only required positionals: no binding helper needed.
     pub fn is_simple(&self) -> bool {
-        self.slot_count() == self.req && !self.no_kwargs && !self.forward_all && !self.autosplat
+        self.slot_count() == self.req && !self.no_kwargs && !self.forward_all && !self.autosplat && !self.dynamic_lambda
     }
 }
 
@@ -441,7 +513,8 @@ pub enum Inst {
     Float(Reg, f64),
     Sym(Reg, SymId),
     /// New String from a literal. `frozen` for `# frozen_string_literal: true`.
-    Str { dst: Reg, s: StrId, binary: bool, frozen: bool },
+    /// A mutable literal explicitly opts out of Ruby 3.4+ chilled strings.
+    Str { dst: Reg, s: StrId, binary: bool, frozen: bool, mutable: bool },
     Move { dst: Reg, src: Reg },
 
     // ---- variables --------------------------------------------------------
@@ -498,6 +571,12 @@ pub enum Inst {
     /// `site`: byte offset of the literal in its file (cg25: per-site identity of
     /// constant literals, `jd_rt_regexp_lit`).
     Regexp { dst: Reg, src: Reg, opts: u32, site: u32 },
+    /// Enter an interpolated /o before evaluating any part. A cached Regexp
+    /// skips the interpolation. nil owns the site, false is a recursive call.
+    RegexpOnceEnter { dst: Reg, site: u32 },
+    /// Only the owner publishes the Regexp or releases the site on unwind
+    /// (src = None). Cannot raise, even with a pending exception.
+    RegexpOnceFinish { state: Reg, site: u32, src: Option<Reg> },
 
     // ---- definitions ------------------------------------------------------
     DefMethod { dst: Reg, name: SymId, func: FuncId },
@@ -543,6 +622,9 @@ pub enum Inst {
     IsType { dst: Reg, src: Reg, ty: DeclTy },
     /// Source line marker for backtraces and `__LINE__`-sensitive tooling.
     Line(u32),
+    /// Update the source location within a statement, without a new
+    /// TracePoint line event (a continued method call).
+    Position(u32),
     /// Loop back-edge / method-entry safepoint (GC, signals, Thread#raise).
     Poll,
 
@@ -593,7 +675,7 @@ pub enum Term {
     Return(Reg),
     /// `raise`-style: make `exc` pending and go to the handler / leave.
     Raise(Reg),
-    /// Non-local exit out of a block function (break / return from a proc).
+    /// Non-local exit from a block, eval or singleton class body.
     /// `next` inside a block is a plain `Return`.
     Throw { kind: ThrowKind, val: Reg },
     /// Re-propagate: something is already pending (end of a handler that
@@ -642,7 +724,7 @@ impl Inst {
             Str { dst, .. } | EnvGet { dst, .. } | IvarGet { dst, .. } | GvarGet { dst, .. } | CvarGet { dst, .. } => {
                 *dst = m(*dst)
             }
-            SpecialGet { dst, .. } | DefMethod { dst, .. } => *dst = m(*dst),
+            SpecialGet { dst, .. } | DefMethod { dst, .. } | RegexpOnceEnter { dst, .. } => *dst = m(*dst),
             // cg26: the scoped base is read too (`module A::B`; yj5 25054)
             DefModule { dst, base, .. } => {
                 *dst = m(*dst);
@@ -655,6 +737,12 @@ impl Inst {
             Regexp { dst, src, .. } => {
                 *dst = m(*dst);
                 *src = m(*src)
+            }
+            RegexpOnceFinish { state, src, .. } => {
+                *state = m(*state);
+                if let Some(r) = src {
+                    *r = m(*r);
+                }
             }
             EnvSet { src, .. } | IvarSet { src, .. } | GvarSet { src, .. } | CvarSet { src, .. } | SpecialSet { src, .. } => {
                 *src = m(*src)
@@ -713,7 +801,7 @@ impl Inst {
                 *dst = m(*dst);
                 *obj = m(*obj)
             }
-            Alias { .. } | GvarAlias { .. } | Line(_) | Poll | FrameSet { .. } => {}
+            Alias { .. } | GvarAlias { .. } | Line(_) | Position(_) | Poll | FrameSet { .. } => {}
             AliasDyn { new, old } => {
                 *new = m(*new);
                 *old = m(*old)
@@ -827,7 +915,9 @@ impl Inst {
                 | Inst::BlockProc(_)
                 | Inst::ErrinfoSet { .. }
                 | Inst::PendingSave(_)
+                | Inst::RegexpOnceFinish { .. }
                 | Inst::Line(_)
+                | Inst::Position(_)
                 | Inst::GvarAlias { .. }
                 | Inst::IsNil { .. }
                 | Inst::IsType { .. }

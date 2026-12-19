@@ -27,7 +27,7 @@ impl Diagnostic {
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}: {}", self.file, self.line, self.message)
+        write!(f, "{}:{}: {}", self.file, self.line as i32, self.message)
     }
 }
 
@@ -141,6 +141,17 @@ pub fn parse<'a>(source: &'a [u8], file: &str) -> Result<ParseResult<'a>, Vec<Di
     parse_with(source, file, &ParseOpts { line: 1, ..Default::default() })
 }
 
+/// Ripper listeners consume each parser diagnostic at its own source location.
+/// This path uses Prism directly so it doesn't lower or run the inspected code.
+pub fn parse_errors(source: &[u8], file: &str, line: i32) -> Vec<(i32, u32, String)> {
+    let opts = prism::Options::default().filepath(file).version(prism::Version::CRuby4_0).line(line).main_script(true).build();
+    let result = prism::parse_with_options(source, &opts);
+    result.errors().map(|e| {
+        let loc = e.location();
+        (loc.start_line(), loc.start_column(), String::from_utf8_lossy(e.message()).into_owned())
+    }).collect()
+}
+
 pub fn parse_with<'a>(source: &'a [u8], file: &str, o: &ParseOpts) -> Result<ParseResult<'a>, Vec<Diagnostic>> {
     let mut options = prism::Options::default()
         .filepath(file)
@@ -212,7 +223,7 @@ pub fn parse_with<'a>(source: &'a [u8], file: &str, o: &ParseOpts) -> Result<Par
     if !errs.is_empty() {
         let base = o.line;
         let (line, col, msg) = format_prism_errors(source, base, errs);
-        return Err(vec![Diagnostic::new(file, line.max(1) as u32, col, msg)]);
+        return Err(vec![Diagnostic::new(file, line as u32, col, msg)]);
     }
     Ok(ParseResult { result, _opts: opts, file: file.to_string() })
 }

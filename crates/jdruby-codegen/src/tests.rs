@@ -172,6 +172,96 @@ fn prog(funcs: Vec<Function>, syms: &[&str]) -> Program {
     }
 }
 
+/// The mask changes after code generation, both before entering the
+/// function and during its execution. Position is not a line event.
+#[test]
+fn trace_mask_changes_in_compiled_code() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static MASK: AtomicU32 = AtomicU32::new(0);
+    static EVENTS: AtomicU32 = AtomicU32::new(0);
+    static RETURNS: AtomicU32 = AtomicU32::new(0);
+    static FAIL_AT: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn mask(metas: *const *const FuncMeta, n: usize) -> *const u32 {
+        if n != 1 || metas.is_null() || (*metas).is_null() {
+            return std::ptr::null();
+        }
+        MASK.as_ptr()
+    }
+    unsafe extern "C" fn enable(_th: *mut ThreadHead, _name: Value) -> Value {
+        MASK.store(jdruby_abi::trace_ev::LINE | jdruby_abi::trace_ev::RETURN, Relaxed);
+        Value::NIL
+    }
+    unsafe extern "C" fn enter(
+        _th: *mut ThreadHead, self_: Value, _argc: usize, _argv: *const Value,
+        _blk: Value, _data: Value, _meta: *const FuncMeta, _fi: usize,
+    ) -> Value {
+        self_
+    }
+    unsafe extern "C" fn event(
+        th: *mut ThreadHead, fr: *mut Frame, event: u64, value: Value, fi: usize,
+        regs: *mut Value, count: usize, _binding: *mut Value,
+    ) -> Value {
+        if (*th).frame != fr || (*fr).line != 3 || fi != 0 || count != 1 {
+            return Value::UNDEF;
+        }
+        let event = event as u32;
+        if event == jdruby_abi::trace_ev::LINE {
+            EVENTS.fetch_add(1, Relaxed);
+            *regs = Value::fixnum((*regs).as_fixnum() + 1);
+        } else if event == jdruby_abi::trace_ev::RETURN {
+            let expected = if (*th).pending.is_nil() { Value::fixnum(7) } else { Value::NIL };
+            if value == expected && *regs == Value::fixnum(7) {
+                RETURNS.fetch_add(1, Relaxed);
+            }
+        }
+        if FAIL_AT.load(Relaxed) == event {
+            (*th).pending = Value::fixnum(event as i64);
+            return Value::UNDEF;
+        }
+        Value::NIL
+    }
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = resolver();
+    let mut jit = Jit::new(2, Box::new(move |symbol| match symbol {
+        "jd_interp_trace_mask" => Some(mask as *const () as usize),
+        "jd_interp_trace_enter" => Some(enter as *const () as usize),
+        "jd_interp_trace_event" => Some(event as *const () as usize),
+        "jd_rt_gvar_get" => Some(enable as *const () as usize),
+        _ => base(symbol),
+    })).unwrap();
+    jit.trace_eager = true;
+    let f = func(2, vec![blk(vec![
+        Inst::Int(0, 6),
+        Inst::GvarGet { dst: 1, name: SymId(0) },
+        Inst::Position(2),
+        Inst::Line(3),
+    ], Term::Return(0))]);
+    let mut p = prog(vec![f], &["$enable"]);
+    p.funcs[0].kind = FuncKind::Method;
+    p.register_locals.push((0, vec![(0, "n".into())]));
+    let c = jit.compile_owned(p, 2).unwrap();
+    let mut th = ThreadHead { frame: std::ptr::null_mut(), pending: Value::NIL, interrupt: 0 };
+    for expected in [7, 23, 7] {
+        if expected == 7 {
+            MASK.store(0, Relaxed);
+        }
+        let v = unsafe { call_entry(&c, &mut th, Value::fixnum(23)) };
+        assert_eq!(v, Value::fixnum(expected));
+        assert!(th.frame.is_null());
+    }
+    for ev in [jdruby_abi::trace_ev::LINE, jdruby_abi::trace_ev::RETURN] {
+        MASK.store(0, Relaxed);
+        FAIL_AT.store(ev, Relaxed);
+        th.pending = Value::NIL;
+        let v = unsafe { call_entry(&c, &mut th, Value::fixnum(23)) };
+        assert_eq!(v, Value::UNDEF);
+        assert_eq!(th.pending, Value::fixnum(ev as i64));
+        assert!(th.frame.is_null());
+    }
+    assert_eq!(EVENTS.load(Relaxed), 4);
+    assert_eq!(RETURNS.load(Relaxed), 4);
+}
+
 /// sum = 0; i = 0; while i < n; sum = sum + i; i = i + 1; end; sum
 #[test]
 fn loop_fixnum() {

@@ -34,10 +34,13 @@ fn yv(th: &mut Thread, b: Value, v: Value) -> R {
 fn e_map(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "map", &[]);
     let out = ary_new(vec![]);
-    iterate(th, s, sym::EACH, &[], &mut |th, args| {
+    with_block(th, &mut |th, args| {
         let r = yield_(th, b, args)?;
         ary_push(out, r);
         Ok(Value::NIL)
+    }, |th, proc| {
+        rproc(proc).arity = proc_arity(b);
+        call_blk(th, s, sym::EACH, &[], proc)
     })?;
     Ok(out)
 }
@@ -197,16 +200,17 @@ fn e_sum(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     call_blk(th, arr, intern("sum"), a, b)
 }
 fn e_count(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    check_args(th, a, 0, 1)?;
     if !a.is_empty() && b.truthy() {
         crate::kernel::warn_at_caller(th, "given block not used", false)?;
     }
     let mut n = 0;
-    each_val(th, s, &mut |th, v| {
-        let hit = if !a.is_empty() { rb_eq(th, v, a[0])? } else if b.truthy() { yv(th, b, v)?.truthy() } else { true };
+    iterate(th, s, sym::EACH, &[], &mut |th, args| {
+        let hit = if !a.is_empty() { rb_eq(th, pack_args(args), a[0])? } else if b.truthy() { yield_(th, b, args)?.truthy() } else { true };
         if hit {
             n += 1;
         }
-        Ok(())
+        Ok(Value::NIL)
     })?;
     Ok(fix(n))
 }
@@ -268,21 +272,24 @@ fn minmax_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, want_max: bool,
         }
     }
 }
-pub fn sort_by_vec(th: &mut Thread, vals: Vec<Value>, b: Value) -> R<Vec<Value>> {
-    let keys_ary = ary_new(vec![]);
-    for &v in &vals {
+pub fn sort_by_vec(th: &mut Thread, s: Value, b: Value) -> R<Vec<Value>> {
+    // Compute the key during each, so a block mutating the collection can
+    // affect the remaining elements. Keep both keys and original values alive.
+    let vals = ary_new(vec![]);
+    let keys = ary_new(vec![]);
+    each_val(th, s, &mut |th, v| {
         let k = yv(th, b, v)?;
-        ary_push(keys_ary, k);
-    }
-    let keys = ary(keys_ary).clone();
-    let mut idx: Vec<Value> = (0..vals.len()).map(|i| Value::fixnum(i as i64)).collect();
-    sort_by_fn(th, &mut idx, &mut |th, x, y| compare(th, keys[x.as_fixnum() as usize], keys[y.as_fixnum() as usize]))?;
-    Ok(idx.into_iter().map(|i| vals[i.as_fixnum() as usize]).collect())
+        ary_push(vals, v);
+        ary_push(keys, k);
+        Ok(())
+    })?;
+    let mut idx: Vec<Value> = (0..ary_ref(vals).len()).map(|i| Value::fixnum(i as i64)).collect();
+    sort_by_fn(th, &mut idx, &mut |th, x, y| compare(th, ary_ref(keys)[x.as_fixnum() as usize], ary_ref(keys)[y.as_fixnum() as usize]))?;
+    Ok(idx.into_iter().map(|i| ary_ref(vals)[i.as_fixnum() as usize]).collect())
 }
 fn e_sort_by(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "sort_by", &[]);
-    let v = to_vec(th, s)?;
-    Ok(ary_new(sort_by_vec(th, v, b)?))
+    Ok(ary_new(sort_by_vec(th, s, b)?))
 }
 fn e_sort(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     let mut v = to_vec(th, s)?;
@@ -363,12 +370,12 @@ fn e_first(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 fn e_take_while(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "take_while", &[]);
     let out = ary_new(vec![]);
-    each_val(th, s, &mut |th, v| {
-        if !yv(th, b, v)?.truthy() {
+    iterate(th, s, sym::EACH, &[], &mut |th, args| {
+        if !yield_(th, b, args)?.truthy() {
             return Err(iter_break(th, Value::NIL));
         }
-        ary_push(out, v);
-        Ok(())
+        ary_push(out, pack_args(args));
+        Ok(Value::NIL)
     })?;
     Ok(out)
 }

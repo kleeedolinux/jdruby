@@ -41,6 +41,7 @@ measure() {
     sleep 0.05
   done
   wait $pid; rc=$?
+  if [ "$rc" -ne 0 ]; then FAILS=$((FAILS+1)); fi
   printf 'measure %s wall %.2fs peak_rss %d MB rc=%d\n' "$n" "$(echo "$(date +%s.%N) - $t0" | bc)" $((hwm / 1024)) $rc
 }
 
@@ -190,52 +191,7 @@ step "server up + CSS asset" "$CLIENT" -e '
   c = Net::HTTP.get_response(URI("http://127.0.0.1:#{port}#{css}"))
   raise "css #{c.code}" unless c.code == "200" && c.body.include?("#123456")
   puts "css ok #{css} #{c["content-type"]}"' "$PORT"
-cat > "$L/load.rb" <<'RUBY'
-# 30 s mixed keep-alive load: 6 client threads, each on one persistent connection, 4 GETs
-# (index, show, new, json) per POST (create post through the HTML form with its CSRF token)
-require "net/http"
-port, secs = ARGV[0].to_i, ARGV[1].to_f
-stop = Time.now + secs
-stats = Queue.new
-author_id = nil
-Net::HTTP.start("127.0.0.1", port) do |h|
-  r = h.get("/authors/new"); ck = r["set-cookie"].to_s.split(";").first
-  tok = r.body[/name="authenticity_token" value="([^"]+)"/, 1]
-  r = h.post("/authors", URI.encode_www_form("authenticity_token" => tok, "author[name]" => "Load #{Process.pid}"), { "Cookie" => ck })
-  author_id = r["location"][%r{/authors/(\d+)}, 1]
-end
-ths = 6.times.map do |i|
-  Thread.new do
-    n = { get: 0, post: 0, bad: 0 }
-    Net::HTTP.start("127.0.0.1", port) do |h|
-      r = h.get("/posts/new"); ck = r["set-cookie"].to_s.split(";").first
-      tok = r.body[/name="authenticity_token" value="([^"]+)"/, 1]
-      last = nil
-      k = 0
-      while Time.now < stop
-        k += 1
-        if k % 5 == 0
-          r = h.post("/posts", URI.encode_www_form("authenticity_token" => tok, "post[title]" => "t#{i}-#{k}", "post[body]" => "b", "post[author_id]" => author_id), { "Cookie" => ck })
-          r.code == "302" ? (n[:post] += 1; last = r["location"]) : n[:bad] += 1
-          ck = (r["set-cookie"] || ck).split(";").first
-        else
-          path = [ "/posts", last ? URI(last).path : "/posts", "/posts/new", "/posts.json" ][k % 4]
-          r = h.get(path, { "Cookie" => ck })
-          r.code == "200" ? n[:get] += 1 : n[:bad] += 1
-        end
-      end
-    end
-    stats << n
-  rescue => e
-    stats << { get: 0, post: 0, bad: 1, err: e.inspect }
-  end
-end
-ths.each(&:join)
-all = Array.new(stats.size) { stats.pop }
-g, p, b = %i[get post bad].map { |s| all.sum { |x| x[s] } }
-puts "load #{secs}s: GET #{g} POST #{p} bad #{b} -> #{format("%.1f", (g + p) / secs)} req/s #{all.map { |x| x[:err] }.compact.first}"
-exit(b == 0 ? 0 : 1)
-RUBY
+cp "$ROOT/tools/rails_load.rb" "$L/load.rb" || exit 1
 hwm0=$(awk '/VmHWM/ {print $2}' /proc/$SP/status 2>/dev/null)
 t0=$(date +%s.%N)
 step "load ${LOAD_SECS}s mixed GET/POST keep-alive" "$CLIENT" "$L/load.rb" "$PORT" "$LOAD_SECS"
@@ -246,3 +202,4 @@ printf 'measure load_run wall %.2fs server_peak_rss %d MB (before load %d MB, rs
 kill $SP 2>/dev/null; sleep 2; kill -9 $SP 2>/dev/null
 rm -rf "$BIN"
 echo "fails: $FAILS"
+exit "$((FAILS != 0))"

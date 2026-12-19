@@ -79,7 +79,9 @@ fn exivars() -> std::sync::MutexGuard<'static, Option<crate::fx::FxHashMap<usize
 /// Does `v` store its ivar buffer in its own word (offset 16)?
 #[inline(always)]
 pub fn has_ivar_word(v: Value) -> bool {
-    let k = kind_of_heap(v);
+    // GC and ivar storage follow the allocation's physical layout,
+    // including an invalidated Ractor sender.
+    let k = hdr(v).kind_bits();
     k == Kind::Object as u8 || k == Kind::Exception as u8 || k == Kind::Class as u8 || k == Kind::Module as u8 || k == Kind::IClass as u8
 }
 /// Current spill buffer of `v` (a non-heap value when none).
@@ -225,6 +227,11 @@ pub struct RProc {
     pub depth: u32,
     pub lambda: bool,
     pub from_method: bool,
+    /// Proc supplied through an explicit `&expr` block pass.
+    pub forwarded: bool,
+    /// A yield in a nested eval cannot cross an isolated Proc boundary.
+    /// This survives even when the Proc has no captured environment.
+    pub isolated_yield: bool,
     pub native: Option<NativeProcFn>,
     /// Native procs: captured datum (symbol for `Symbol#to_proc`, Method, ...).
     pub extra: Value,
@@ -308,6 +315,8 @@ pub enum MeKind {
     AttrWriter,
     Bmethod,
     Undef,
+    /// An inherited method whose visibility was changed in this class.
+    ZSuper,
 }
 pub type RFn = fn(&mut Thread, Value, &[Value], Value) -> R;
 
@@ -323,6 +332,8 @@ pub struct RMe {
     /// yj4 (stack procs): a builtin that only yields to its block / passes it
     /// to calls (never stores it): may receive a frame-allocated block.
     pub blk_ok: bool,
+    /// Warning[:strict_unused_block] is reported once per method definition.
+    pub warned_unused_block: bool,
     pub arity: i32,
     pub func: JdFn,
     pub rfn: Option<RFn>,
@@ -334,6 +345,11 @@ pub struct RMe {
     /// Bmethod: the lambda; Attr*: the ivar symbol.
     pub extra: Value,
     /// Attr*: ivar slot cache (key, idx+1) for the last receiver class.
+    /// Other kinds: ic[0] holds the leaf trampoline (Builtin) or the
+    /// Coverage counter index (Compiled). Copies start at zero.
+    /// Bmethod entries use ic[0] for the defining Ractor number, or
+    /// zero for a shareable Proc. Aliases preserve that restriction.
+    /// ic[1] records the repeated owner occurrence for super.
     pub ic: [u64; 2],
 }
 
@@ -391,6 +407,9 @@ pub struct RCref {
     /// (block form, not a string eval): constant definition and lexical
     /// lookup skip it (CRuby CREF_PUSHED_BY_EVAL). Zero-initialised = false.
     pub eval_block: bool,
+    /// String instance_eval also searches the receiver's immediate class
+    /// before the lexical scopes of its caller.
+    pub eval_receiver: bool,
 }
 /// Pending non-local exit (`break`/`return`/`throw`...).
 #[repr(C)]
@@ -411,11 +430,20 @@ pub fn hdr(v: Value) -> &'static mut Header {
 }
 #[inline(always)]
 pub fn kind_of_heap(v: Value) -> u8 {
-    hdr(v).kind_bits()
+    let h = hdr(v);
+    if h.flags & FL_MOVED != 0 { Kind::Object as u8 } else { h.kind_bits() }
+}
+#[inline(always)]
+pub fn is_moved(v: Value) -> bool {
+    v.is_heap() && hdr(v).flags & FL_MOVED != 0
 }
 #[inline(always)]
 pub fn is_kind(v: Value, k: Kind) -> bool {
-    v.is_heap() && kind_of_heap(v) == k as u8
+    if k == Kind::Object {
+        v.is_heap() && kind_of_heap(v) == k as u8
+    } else {
+        v.is_heap() && hdr(v).flags & (KIND_MASK | FL_MOVED) == k as u64
+    }
 }
 #[inline(always)]
 pub fn kbits(v: Value) -> u64 {

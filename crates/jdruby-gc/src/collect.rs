@@ -153,6 +153,7 @@ pub struct YoungState {
     stack: Vec<*mut Header>,
     ranges: Vec<(usize, usize)>,
     aging: Vec<*mut Header>,
+    large_aging: Vec<usize>,
     rem: Vec<*mut Header>,
     new_large: HashSet<usize>,
     /// remembered-set entries not processed yet
@@ -224,6 +225,8 @@ pub struct Visitor {
     idx: *const Index,
     /// young collection: age first-time survivors instead of promoting them
     young: bool,
+    /// Disabling automatic majors also disables nursery promotion.
+    keep_young: bool,
     /// young collection that promotes first-time survivors too (adaptive
     /// tenuring, `Heap::tenure_all`)
     tenure: bool,
@@ -231,6 +234,9 @@ pub struct Visitor {
     cur: *mut Header,
     /// objects aged in this collection (marks dropped after the pause)
     aging: Vec<*mut Header>,
+    /// Positions in `aging` that must be handled before a large allocation
+    /// can be returned to the OS. Recorded in increasing order.
+    large_aging: Vec<usize>,
     /// staying-old objects that refer to aging ones (remembered afterwards)
     rem: Vec<*mut Header>,
     /// objects pinned in this collection (unpinned at the next one)
@@ -281,7 +287,14 @@ pub struct Visitor {
     scanned: std::collections::HashMap<usize, u64>,
     /// gcx5: granule (address >> 20) -> block chunk holding it, for
     /// conservative words in young collections (`visit_conservative_ptr`).
+    /// usize::MAX means the entire granule was absent for this pause.
     ck: [(usize, usize); CK_N],
+    /// Large object that contains the last hit, or the unmapped gap
+    /// between large objects that contained a miss. Consulted only after
+    /// excluding small-object chunks. INDEX is read locked for the pause.
+    large_interval: (usize, usize, usize),
+    fast_chunks: bool,
+    skip_old_blocks: bool,
     /// Old-block words skipped since the last flush to `OLD_BLOCK_SKIPS`.
     old_skips: u64,
     /// frame-allocated objects (`FL_STACK`) traced in this root scan
@@ -400,6 +413,9 @@ impl Visitor {
             marked_extra: 0,
             scanned: Default::default(),
             ck: [(0, 0); CK_N],
+            large_interval: (0, 0, 0),
+            fast_chunks: young && chunk_cache_on(),
+            skip_old_blocks: young && old_block_skip_on(),
             old_skips: 0,
             stack_objs: HashSet::new(),
             escapes: Vec::new(),
@@ -410,9 +426,11 @@ impl Visitor {
             stack,
             idx,
             young,
+            keep_young: false,
             tenure: false,
             cur: core::ptr::null_mut(),
             aging: Vec::new(),
+            large_aging: Vec::new(),
             rem: Vec::new(),
             pinned: Vec::new(),
             verify: None,
@@ -572,7 +590,7 @@ impl Visitor {
                         if !self.defer_rem {
                             (*c).flags |= GC_REM;
                             self.rem.push(c);
-                        } else if self.rem.last() != Some(&c) && !(self.aging.len() >= AGING_CAP_N.load(Ordering::Relaxed) && cap_promote()) {
+                        } else if self.rem.last() != Some(&c) && (self.keep_young || !(self.aging.len() >= AGING_CAP_N.load(Ordering::Relaxed) && cap_promote())) {
                             // (past the aging cap the collection promotes
                             // every aging object and drops `rem`: growing it
                             // here only cost reallocations of a huge Vec,
@@ -823,7 +841,7 @@ impl Visitor {
             return core::ptr::null_mut();
         }
         unsafe {
-            if self.young && self.verify.is_none() && !self.evac && !self.conc && chunk_cache_on() {
+            if self.fast_chunks && self.verify.is_none() && !self.evac && !self.conc {
                 // gcx5: the general path below costs a candidate word three
                 // page-set probes and two binary searches over the chunk
                 // list (`old_block_word`, `Index::find`) before it reads
@@ -835,10 +853,16 @@ impl Visitor {
                 let slot = key & (CK_N - 1);
                 let e = *self.ck.get_unchecked(slot);
                 let mut c = 0;
+                if e == (key, usize::MAX) {
+                    return core::ptr::null_mut();
+                }
                 if e.0 == key && a.wrapping_sub(e.1) < CHUNK_SIZE {
                     c = e.1;
                 } else {
                     if !(*self.idx).pages.contains(key) {
+                        // Cache only a page-set miss. A gap inside a
+                        // registered granule can border a large allocation.
+                        *self.ck.get_unchecked_mut(slot) = (key, usize::MAX);
                         return core::ptr::null_mut();
                     }
                     if let Some(x) = (*self.idx).chunk_of(a) {
@@ -852,7 +876,7 @@ impl Visitor {
                     }
                     let b = block_of(a);
                     // (see `old_block_word`)
-                    if *young(b) == 0 && old_block_skip_on() {
+                    if self.skip_old_blocks && *young(b) == 0 {
                         self.old_skips += 1;
                         return core::ptr::null_mut();
                     }
@@ -860,19 +884,43 @@ impl Visitor {
                         return core::ptr::null_mut();
                     }
                     let g = granule(a);
-                    let Some(s) = find_start_before(b, g) else { return core::ptr::null_mut() };
-                    if find_end(b, s) < g {
-                        return core::ptr::null_mut();
-                    }
+                    // A pointer to the header (including its first word)
+                    // needs neither the backwards nor the end bitmap walk.
+                    let s = if bm_get(b, OFF_START_BM, g) {
+                        g
+                    } else {
+                        let Some(s) = find_start_before(b, g) else { return core::ptr::null_mut() };
+                        if find_end(b, s) < g {
+                            return core::ptr::null_mut();
+                        }
+                        s
+                    };
                     let p = (b + s * GRANULE) as *mut Header;
-                    if (*p).flags & GC_PINNED == 0 {
-                        (*p).flags |= GC_PINNED;
-                        self.pinned.push(p);
+                    // No block is evacuated in a young cycle. Retired
+                    // buffers (which do need pins) are large allocations
+                    // and still take the general path below.
+                    if (*p).flags & GC_MARK == 0 {
+                        self.mark(p);
                     }
-                    self.mark(p);
                     return p;
                 }
-                // a large object, or a granule shared with one: general path
+                // Only large objects are possible here. Repeating the page
+                // probe and binary search through Index::find is unnecessary.
+                if PAUSE_LIMIT_NS.load(Ordering::Relaxed) != 0 {
+                    STACK_DIAG[4].fetch_add(1, Ordering::Relaxed);
+                }
+                let (lo, hi, obj) = self.large_interval;
+                let addr = if a >= lo && a < hi { obj } else { self.lookup_large(a) };
+                if addr == 0 {
+                    return core::ptr::null_mut();
+                }
+                let p = addr as *mut Header;
+                if (*p).flags & GC_PINNED == 0 {
+                    (*p).flags |= GC_PINNED;
+                    self.pinned.push(p);
+                }
+                self.mark(p);
+                return p;
             }
             // inline prefilter: most stack words are not in any heap granule
             if !(*self.idx).pages.contains(word as usize >> crate::heap::PAGE_SHIFT) {
@@ -901,6 +949,21 @@ impl Visitor {
             }
         }
         core::ptr::null_mut()
+    }
+    #[inline(never)]
+    unsafe fn lookup_large(&mut self, a: usize) -> usize {
+        let large = &(*self.idx).large;
+        let mut lo = 0;
+        if let Some((&p, &size)) = large.range(..=a).next_back() {
+            lo = p + size;
+            if a < lo {
+                self.large_interval = (p, lo, p);
+                return p;
+            }
+        }
+        let hi = large.range(a..).next().map_or(usize::MAX, |(&p, _)| p);
+        self.large_interval = (lo, hi, 0);
+        0
     }
     /// A precise reference to a frame-allocated object (`FL_STACK`: lives in
     /// a native frame or a fiber stack): never marked, swept, moved or
@@ -957,7 +1020,12 @@ impl Visitor {
             // survivals so far: 0 (no GC_AGED), else 1 + the age bits
             // (`GC_AGE_MASK`); promoted once they reach `young_age` + 1
             let s = if f & GC_AGED == 0 { 0 } else { 1 + ((f & GC_AGE_MASK) >> GC_AGE_SHIFT) as u32 };
-            let age = if self.young && !self.tenure && s < YOUNG_AGE.load(Ordering::Relaxed) && self.aging.len() < AGING_CAP_N.load(Ordering::Relaxed) {
+            let age = if self.keep_young {
+                // Preserve the age while promotion is suspended. Incrementing
+                // on every survival would overflow the two age bits.
+                self.aging.push(p);
+                GC_AGING | (f & (GC_AGED | GC_AGE_MASK))
+            } else if self.young && !self.tenure && s < YOUNG_AGE.load(Ordering::Relaxed) && self.aging.len() < AGING_CAP_N.load(Ordering::Relaxed) {
                 self.aging.push(p);
                 GC_AGED | GC_AGING | if s == 0 { 0 } else { (s as u64) << GC_AGE_SHIFT }
             } else {
@@ -972,6 +1040,9 @@ impl Visitor {
                 bm_set(block_of(p as usize), OFF_MARK_BM, granule(p as usize));
             } else if self.young {
                 self.new_large.insert(p as usize);
+                if age & GC_AGING != 0 {
+                    self.large_aging.push(self.aging.len() - 1);
+                }
             }
             self.stack.push(p);
         }
@@ -1404,13 +1475,13 @@ static SELF_SNAP: Mutex<(usize, usize, Vec<u64>)> = Mutex::new((0, 0, Vec::new()
 unsafe fn snapshot_own_stack(me: *mut ThreadRec, sp: usize) {
     let base = (*me).stack_base & !7;
     let lo = sp & !7;
-    let hi = (lo + SNAP_BYTES).min(base).max(lo);
+    let hi = lo.saturating_add(SNAP_BYTES).min(base).max(lo);
     let mut g = lock(&SELF_SNAP);
-    g.2.clear();
-    let mut a = lo;
-    while a < hi {
-        g.2.push(core::ptr::read_volatile(a as *const u64));
-        a += 8;
+    // Keep the allocation and copy straight into the initialized slots.
+    // Reading the source word by word remains volatile as for a live scan.
+    g.2.resize((hi - lo) / 8, 0);
+    for (i, slot) in g.2.iter_mut().enumerate() {
+        *slot = core::ptr::read_volatile((lo + i * 8) as *const u64);
     }
     g.0 = me as usize;
     g.1 = hi;
@@ -1504,9 +1575,8 @@ unsafe fn scan_thread(r: *mut ThreadRec, v: &mut Visitor) {
     {
         let g = lock(&SELF_SNAP);
         if g.0 == r as usize {
-            for &w in g.2.iter() {
-                v.visit_conservative(w);
-            }
+            let copy = g.2.as_ptr_range();
+            scan_words(v, copy.start as usize, copy.end as usize);
             a = g.1;
         }
     }
@@ -1658,7 +1728,7 @@ unsafe fn prefetch_fin_dead(b: usize, wi: usize) {
 /// Runs with the world running: it writes only this block's bitmaps and
 /// metadata (no mutator touches a block that is pending sweep) and reads
 /// survivor headers.
-unsafe fn sweep_block(b: usize, hdr: bool) -> (usize, u64, u64, bool) {
+unsafe fn sweep_block(b: usize, hdr: bool, forwarded: bool) -> (usize, u64, u64, bool) {
     let lm = line_marks(b);
     // recomputed from the live objects below (old ones keep their mark bits)
     core::ptr::write_bytes(lm.add(META_LINES), 0, USABLE_LINES);
@@ -1667,6 +1737,7 @@ unsafe fn sweep_block(b: usize, hdr: bool) -> (usize, u64, u64, bool) {
     let mut any_live = false;
     let mut young_live = false;
     let mut live_g = 0usize;
+    let mut counts = [0u16; SIZE_CLASSES];
     for wi in (DATA_START / GRANULE / 64)..(BLOCK_SIZE / GRANULE / 64) {
         let sp = (b + OFF_START_BM + wi * 8) as *mut u64;
         let s = *sp;
@@ -1678,6 +1749,17 @@ unsafe fn sweep_block(b: usize, hdr: bool) -> (usize, u64, u64, bool) {
         let dead = s & !m;
         if dead != 0 {
             freed += dead.count_ones() as u64;
+            if forwarded {
+                // Evacuation leaves the source start for slot fixups and
+                // weak processing. The destination is the same logical
+                // allocation, so reclaiming its old copy is not a death.
+                let mut w = dead;
+                while w != 0 {
+                    let g = wi * 64 + w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    freed -= u64::from(is_fwd((b + g * GRANULE) as *mut Header));
+                }
+            }
             if has_fin {
                 // only dead objects starting in finalizable lines (rt24)
                 prefetch_fin_dead(b, wi + 1);
@@ -1706,6 +1788,7 @@ unsafe fn sweep_block(b: usize, hdr: bool) -> (usize, u64, u64, bool) {
                 young_live = true;
             }
             let e = find_end(b, g);
+            counts[size_class(e + 1 - g)] += 1;
             live_g += e + 1 - g;
             for l in (g * GRANULE / LINE_SIZE)..=(e * GRANULE / LINE_SIZE) {
                 *lm.add(l) = 1;
@@ -1716,6 +1799,7 @@ unsafe fn sweep_block(b: usize, hdr: bool) -> (usize, u64, u64, bool) {
         *fin_flag(b) = 0;
     }
     *live_bytes(b) = (live_g * GRANULE) as u32;
+    *size_counts(b) = counts;
     let mut free = 0;
     for l in META_LINES..LINES {
         if *lm.add(l) == 0 {
@@ -1801,6 +1885,12 @@ unsafe fn sweep_block_young(b: usize) -> (usize, u64, u64, bool) {
         let dead = s & !m;
         if dead != 0 {
             freed += dead.count_ones() as u64;
+            let mut w = dead;
+            while w != 0 {
+                let g = wi * 64 + w.trailing_zeros() as usize;
+                w &= w - 1;
+                (*size_counts(b))[size_class(find_end(b, g) + 1 - g)] -= 1;
+            }
             if has_fin {
                 prefetch_fin_dead(b, wi + 1);
                 let mut w = if fin_lines_on() { dead & fin_granule_mask(b, wi) } else { dead };
@@ -1917,20 +2007,24 @@ unsafe fn sweep_block_young(b: usize) -> (usize, u64, u64, bool) {
 /// Sweep one pending block and put it on the right list.
 unsafe fn sweep_one(h: &mut Heap, b: usize) {
     let old_fl = *free_lines(b) as isize;
+    let before = *size_counts(b);
     let prev_live = *live_bytes(b) as usize;
     // rt24: an aging sweep reads survivor headers only in blocks that got an
     // aging survivor (`aged_flag`, set by young_finish); kill
     // JDRUBY_GC_AGED_FLAG=0
-    let hdr = h.sweep_full || (h.sweep_aged && (*aged_flag(b) != 0 || !aged_flag_on()));
-    if hdr {
+    // A non-moving full mark promotes every survivor. Its bitmap already
+    // records all the information the sweep needs. Avoid touching live
+    // headers again while the program is writing to them.
+    let hdr = h.sweep_aged && (h.sweep_full || *aged_flag(b) != 0 || !aged_flag_on());
+    if h.sweep_full || hdr {
         *aged_flag(b) = 0;
     }
-    let (fl, fr, fi, young_live) = if !hdr && ysweep_mode() != 0 && h.cfg.young_age <= 1 {
+    let (fl, fr, fi, young_live) = if !h.sweep_full && !hdr && ysweep_mode() != 0 && h.cfg.young_age <= 1 {
         YSWEEP_FAST.fetch_add(1, Ordering::Relaxed);
         sweep_block_young(b)
     } else {
         YSWEEP_FULL.fetch_add(1, Ordering::Relaxed);
-        sweep_block(b, hdr)
+        sweep_block(b, hdr, h.sweep_full && h.sweep_aged)
     };
     if h.sweep_full {
         // bytes this full sweep freed in the block (live at its previous
@@ -1945,6 +2039,12 @@ unsafe fn sweep_one(h: &mut Heap, b: usize) {
         h.young_blocks.push(b);
     }
     h.stats.freed_objects += fr;
+    if fr != 0 {
+        let after = *size_counts(b);
+        for i in 0..SIZE_CLASSES {
+            h.freed_by_size[i] += u64::from(before[i] - after[i]);
+        }
+    }
     h.stats.finalized_objects += fi;
     h.sweep_live_lines += USABLE_LINES - fl;
     if fl == USABLE_LINES {
@@ -1969,6 +2069,7 @@ unsafe fn sweep_large_one(h: &mut Heap, p: usize) {
             h.stats.finalized_objects += 1;
         }
         h.stats.freed_objects += 1;
+        h.freed_by_size[SIZE_CLASSES - 1] += 1;
         let mut idx = crate::heap::index_write();
         let sz = idx.remove_large(p).unwrap_or(0);
         drop(idx);
@@ -1994,7 +2095,7 @@ pub unsafe fn sweep_some(h: &mut Heap, budget: &mut Budget) -> bool {
             break;
         }
     }
-    h.stats.phase_ns[PH_LAZY_SWEEP] += t.elapsed().as_nanos() as u64;
+    crate::profile::sweep(h, PH_LAZY_SWEEP, t.elapsed().as_nanos() as u64);
     let done = h.sweep.is_empty() && h.sweep_large.is_empty();
     if done {
         sweep_done(h);
@@ -2062,6 +2163,7 @@ extern "C" fn fork_parent() {
 #[cfg(unix)]
 extern "C" fn fork_child() {
     SWEEPERS.store(0, Ordering::SeqCst);
+    crate::heap::MUTATOR_WAITERS.store(0, Ordering::Release);
     SWEEP_BUSY.store(0, Ordering::SeqCst);
     FORKING.store(false, Ordering::SeqCst);
 }
@@ -2198,8 +2300,13 @@ fn sweeper_loop() {
             if n == 0 {
                 break;
             }
-            // let a waiting mutator take the lock
-            std::thread::yield_now();
+            // Mutex handoff is not guaranteed. A busy helper used to get
+            // the lock back for thousands of blocks before the mutator ran.
+            if crate::heap::MUTATOR_WAITERS.load(Ordering::Acquire) != 0 {
+                std::thread::sleep(std::time::Duration::from_micros(20));
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 }
@@ -2248,8 +2355,15 @@ pub(crate) unsafe fn sweep_batch_bg(h: &mut Heap) -> usize {
         h.sweep.swap_remove(i);
         sweep_one(h, b);
         n += 1;
+        if crate::heap::MUTATOR_WAITERS.load(Ordering::Acquire) != 0 || (n % 4 == 0 && t.elapsed().as_micros() >= 40) {
+            break;
+        }
     }
-    h.stats.phase_ns[PH_BG_SWEEP] += t.elapsed().as_nanos() as u64;
+    if n != 0 {
+        // An idle helper can wake after a synchronous sweep has completed.
+        // Never charge a subsequent empty poll to that collection.
+        crate::profile::sweep(h, PH_BG_SWEEP, t.elapsed().as_nanos() as u64);
+    }
     BG_SWEPT.fetch_add(n as u64, Ordering::Relaxed);
     if n != 0 && h.sweep.is_empty() && h.sweep_large.is_empty() {
         sweep_done(h);
@@ -2261,7 +2375,7 @@ pub(crate) unsafe fn sweep_batch_bg(h: &mut Heap) -> usize {
 pub unsafe fn sweep_block_now(h: &mut Heap, b: usize) {
     let t = Instant::now();
     sweep_one(h, b);
-    h.stats.phase_ns[PH_LAZY_SWEEP] += t.elapsed().as_nanos() as u64;
+    crate::profile::sweep(h, PH_LAZY_SWEEP, t.elapsed().as_nanos() as u64);
     if h.sweep.is_empty() && h.sweep_large.is_empty() {
         sweep_done(h);
     }
@@ -2365,18 +2479,25 @@ pub(crate) unsafe fn unage_headers(h: &mut Heap, max: usize) {
 /// Runs on a mutator thread with the heap lock (the mark bitmap is written
 /// only under that lock outside pauses), before any collection starts.
 pub(crate) unsafe fn unage_pending(h: &mut Heap) {
+    unage_bitmaps(h, usize::MAX);
+}
+
+/// Ordinary allocation slow paths finish a bounded suffix at a time. A
+/// synchronous drain (including every path into another collection) must
+/// still finish both passes. No bitmap changes until the sweep is done.
+unsafe fn unage_bitmaps(h: &mut Heap, max: usize) {
     if h.aged_pending.is_empty() || !h.sweep.is_empty() || !h.sweep_large.is_empty() || current().is_null() {
+        return;
+    }
+    if max != usize::MAX && h.aged_hdr < h.aged_pending.len() {
         return;
     }
     UNAGED_FORCED[0].fetch_add(h.aged_pending.len().saturating_sub(h.aged_hdr) as u64, Ordering::Relaxed);
     unage_headers(h, usize::MAX);
-    h.aged_hdr = 0;
-    let list = core::mem::take(&mut h.aged_pending);
-    UNAGED.fetch_add(list.len() as u64, Ordering::Relaxed);
-    for p in list {
-        // made old meanwhile (`adopt_buffer`): stays marked
-        // (gcx5: or a large survivor, unaged in the pause and listed here
-        // only because the whole aging list is handed over)
+    let keep = h.aged_pending.len().saturating_sub(max);
+    UNAGED.fetch_add((h.aged_pending.len() - keep) as u64, Ordering::Relaxed);
+    for &p in &h.aged_pending[keep..] {
+        // Objects made old in the meantime stay marked.
         if (*(p as *mut Header)).flags & (GC_MARK | GC_LARGE) != 0 {
             continue;
         }
@@ -2389,14 +2510,18 @@ pub(crate) unsafe fn unage_pending(h: &mut Heap) {
             h.young_blocks.push(b);
         }
     }
+    h.aged_hdr = keep;
+    if keep == 0 {
+        h.aged_pending = Vec::new();
+    } else {
+        h.aged_pending.truncate(keep);
+    }
 }
 
 unsafe fn sweep_done(h: &mut Heap) {
     // (with `unage_lazy_on` the header pass may still be in progress: the
     // allocation slow path finishes it in chunks, then runs this)
-    if h.aged_hdr >= h.aged_pending.len() {
-        unage_pending(h);
-    }
+    unage_bitmaps(h, 1024);
     if h.sweep_full {
         sweep_done_full(h);
     }
@@ -2404,8 +2529,9 @@ unsafe fn sweep_done(h: &mut Heap) {
         h.trim_pending = false;
         let t = Instant::now();
         trim_free(h);
-        h.stats.phase_ns[PH_LAZY_SWEEP] += t.elapsed().as_nanos() as u64;
+        crate::profile::sweep(h, PH_LAZY_SWEEP, t.elapsed().as_nanos() as u64);
     }
+    crate::profile::update_space(h);
 }
 
 // (Lazy unaging, rt17: deferring the unmarking of long aging lists to later
@@ -2444,22 +2570,30 @@ fn small_policy() -> (usize, usize) {
     static P: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     *P.get_or_init(|| {
         let g = std::env::var("JDRUBY_GC_SMALL_GROWTH").ok().and_then(|s| s.parse().ok()).unwrap_or(SMALL_GROWTH_PCT);
-        let m = std::env::var("JDRUBY_GC_SMALL_HEADROOM_MB").ok().and_then(|s| s.parse::<usize>().ok()).map_or(SMALL_HEADROOM, |m| m << 20);
+        let m = std::env::var("JDRUBY_GC_SMALL_HEADROOM_MB").ok().and_then(|s| s.parse::<usize>().ok()?.checked_mul(1 << 20)).unwrap_or(SMALL_HEADROOM);
         (g, m)
     })
 }
 
 unsafe fn sweep_done_full(h: &mut Heap) {
+    h.stats.old_objects = h.full_allocated.saturating_sub(h.stats.freed_objects);
     h.sweep_full = false;
     let live = h.sweep_live_lines * LINE_SIZE + if live_large_exact() { h.cycle_live_large.min(h.large_bytes) } else { h.large_bytes };
     let ext = EXTERNAL.load(Ordering::Relaxed);
-    let total = live + ext.max(0) as usize;
+    let total = live.saturating_add(ext.max(0) as usize);
     h.stats.live_bytes = live as u64;
     // old-space garbage this cycle found: bytes freed by the full sweep
     // (`old_at_cycle - live` was 0 on the first cycle: objects allocated
     // during the cycle are black and count as live)
     let garbage = std::mem::take(&mut h.full_freed);
     h.promoted_garbage.push(garbage);
+    // Avoid repeated, low-yield scans while building a large live graph.
+    // Recompute after every major. Keep the tighter free-page retention
+    // policy and respect both hard and soft memory limits.
+    h.high_survival = h.tenure_all
+        && live >= 16 << 20
+        && live > h.old_at_cycle.saturating_add(h.old_at_cycle / 4)
+        && garbage <= live / 50;
     // promotion gate (`adapt_tenure`): old garbage over a quarter of the
     // live size blocks tenuring everything; under a tenth releases it
     if garbage > live / 4 {
@@ -2473,9 +2607,9 @@ unsafe fn sweep_done_full(h: &mut Heap) {
         let pct = h.full_gc_ns.saturating_mul(100) / span;
         let target = h.cfg.gc_cpu_pct as u64;
         if pct > target {
-            h.growth_pct = h.growth_pct * 5 / 4;
-        } else if pct * 2 < target {
-            h.growth_pct = h.growth_pct * 4 / 5;
+            h.growth_pct = h.growth_pct.saturating_add(h.growth_pct / 4);
+        } else if pct.saturating_mul(2) < target {
+            h.growth_pct -= h.growth_pct.div_ceil(5);
         }
     }
     h.growth_pct = h.growth_pct.clamp(h.cfg.min_growth_pct.max(110), h.cfg.max_growth_pct.max(h.cfg.min_growth_pct).max(110));
@@ -2486,10 +2620,10 @@ unsafe fn sweep_done_full(h: &mut Heap) {
     // the goal is at least live x SMALL_GROWTH_PCT and live + SMALL_HEADROOM
     // there (absolute memory is small anyway); the controller above governs
     // big heaps. An explicit JDRUBY_GC_OLD_GROWTH (min == max) is honoured.
-    let mut goal = total / 100 * h.growth_pct;
+    let mut goal = (total / 100).saturating_mul(h.growth_pct);
     if total < SMALL_LIVE && h.cfg.min_growth_pct != h.cfg.max_growth_pct {
         let (pct, headroom) = small_policy();
-        goal = goal.max(total / 100 * pct).max(total + headroom);
+        goal = goal.max((total / 100).saturating_mul(pct)).max(total.saturating_add(headroom));
     }
     h.full_threshold = h.cfg.initial_heap.max(goal);
     let headroom = h.full_threshold.saturating_sub(total);
@@ -2517,10 +2651,10 @@ fn retain_blocks(h: &Heap, free: usize) -> usize {
     // small heaps (live x 400%): retaining up to that goal kept ~4x the live
     // size resident (Rails server: 94 MB GC heap for 23 MB live).
     let mut thr = h.full_threshold;
-    let f = old_factor();
+    let f = old_factor(false);
     if f != 0 && h.stats.full_collections > 0 {
         let live = (h.stats.live_bytes as usize).max(h.cfg.initial_heap / 4);
-        thr = thr.min(live / 100 * f);
+        thr = thr.min((live / 100).saturating_mul(f));
     }
     let goal = thr.saturating_sub(h.large_bytes) / BLOCK_SIZE * 11 / 10;
     let by_goal = h.young_limit / BLOCK_SIZE + 2 + goal.saturating_sub(used);
@@ -2584,6 +2718,7 @@ unsafe fn trim_free(h: &mut Heap) {
 
 struct Pause {
     t0: Instant,
+    collections: u64,
     tg: MutexGuard<'static, Threads>,
     kind: u8,
     ph0: [u64; NPHASES],
@@ -2698,6 +2833,10 @@ static PAUSE_REMSET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 
 unsafe fn pause_begin(h: &mut Heap, kind: u8) -> Pause {
     let t0 = Instant::now();
+    let collections = h.stats.full_collections + h.stats.young_collections;
+    if kind != P_WALK {
+        h.profile.begin(t0, h.stats.moved_objects, kind != P_YOUNG);
+    }
     let me = current();
     let mut regs = [0u64; NREGS];
     let sp = capture(&mut regs);
@@ -2731,7 +2870,7 @@ unsafe fn pause_begin(h: &mut Heap, kind: u8) -> Pause {
         }
     }
     let ru0 = if trace { rusage_thread() } else { (0, 0) };
-    Pause { t0, tg, kind, ph0: h.stats.phase_ns, ru0, cpu0: thread_cpu_ns(), stop_ns: t0.elapsed().as_nanos() as u64 }
+    Pause { t0, tg, kind, collections, ph0: h.stats.phase_ns, ru0, cpu0: thread_cpu_ns(), stop_ns: t0.elapsed().as_nanos() as u64 }
 }
 
 unsafe fn pause_end(h: &mut Heap, p: Pause) {
@@ -2742,6 +2881,7 @@ unsafe fn pause_end(h: &mut Heap, p: Pause) {
     let pause = p.t0.elapsed().as_nanos() as u64;
     let s = &mut h.stats;
     s.last_pause_ns = pause;
+    s.pause_count += 1;
     s.max_pause_ns = s.max_pause_ns.max(pause);
     s.total_pause_ns += pause;
     crate::heap::STAT_PAUSE_NS.store(s.total_pause_ns, Ordering::Relaxed);
@@ -2752,9 +2892,13 @@ unsafe fn pause_end(h: &mut Heap, p: Pause) {
     } else {
         h.young_gc_acc_ns += pause;
     }
-    h.pauses.push((p.kind, pause));
     let cpu = thread_cpu_ns().saturating_sub(p.cpu0);
-    h.pauses_cpu.push(cpu);
+    h.pauses.push((p.kind, pause, cpu));
+    if p.kind != P_WALK {
+        let done = h.stats.full_collections + h.stats.young_collections != p.collections;
+        let sweep = h.stats.phase_ns[PH_SWEEP] - p.ph0[PH_SWEEP];
+        crate::profile::pause(h, pause, sweep, done);
+    }
     let tr = TRACE_NS.load(Ordering::Relaxed);
     let lim = PAUSE_LIMIT_NS.load(Ordering::Relaxed);
     let over = lim != 0 && pause > lim;
@@ -2827,7 +2971,7 @@ unsafe fn take_remsets(h: &mut Heap, tg: &Threads, retire_tlabs: bool) -> Vec<us
     let mut remset: Vec<usize> = core::mem::take(&mut *lock(&GLOBAL_REMSET));
     for &r in tg.list.iter() {
         if retire_tlabs {
-            retire(h, &mut (*r).tlab);
+            retire(h, tg, &mut (*r).tlab);
         }
         remset.extend((*r).remset.drain(..).map(|p| p as usize));
     }
@@ -2927,13 +3071,38 @@ struct PrevScan {
     fulls: u64,
     pgen: u64,
     hi: usize,
-    /// Entry `i` describes the word at `hi - 8 * (i + 1)` (indexed from the
-    /// stack base, so a moving `sp` keeps the indices): the word, and the
-    /// object it hit with the class in the low 3 bits: 0 = outside the heap
-    /// span, 1 = hit an object, 2 = in a heap granule but no object (or an
-    /// old-block word skipped), 4 = inside the span but not a heap granule.
-    ents: Vec<(u64, usize)>,
+    n: usize,
+    batches: Vec<StackBatch>,
 }
+
+// Keep words contiguous. An unchanged group in a parked stack can skip
+// reading most of the tags, but it must still recheck every slot where a
+// new object could have appeared, even in the same collection.
+const STACK_BATCH: usize = u32::BITS as usize;
+#[derive(Default)]
+struct StackBatch {
+    words: [u64; STACK_BATCH],
+    // 0 outside the span, 1 object pointer with tag, 2 possible allocation,
+    // 3 old block, 4 no heap page. Indices count down from the stack base.
+    tags: [usize; STACK_BATCH],
+    retry: u32,   // classes 2 and 3
+    objects: u32, // class 1
+}
+
+impl StackBatch {
+    /// Compare every word, including slots writable from another context.
+    /// The caller has checked that this whole batch is inside both ranges.
+    #[inline]
+    unsafe fn unchanged(&self, top: usize) -> bool {
+        let mut diff = 0;
+        for j in 0..STACK_BATCH {
+            let w = core::ptr::read_volatile((top - (j + 1) * 8) as *const u64);
+            diff |= self.words[j] ^ w;
+        }
+        diff == 0
+    }
+}
+
 static STACK_PREV: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, PrevScan>>> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 /// Full cycles started / ended: a `PrevScan`'s object pointers from before
 /// are not reused (a full cycle frees objects a young scan had found).
@@ -2997,72 +3166,83 @@ unsafe fn scan_words_delta(v: &mut Visitor, key: usize, lo: usize, hi: usize, se
     let pgen = crate::heap::PAGES_GEN.load(Ordering::Relaxed);
     let n = hi.saturating_sub(lo) / 8;
     let mut c = lock(&STACK_PREV);
-    let p = c.entry(key).or_insert_with(|| PrevScan { seq, epoch: 0, fulls: 0, pgen: 0, hi: 0, ents: Vec::new() });
+    let p = c.entry(key).or_insert_with(|| PrevScan { seq, epoch: 0, fulls: 0, pgen: 0, hi: 0, n: 0, batches: Vec::new() });
     let same = p.fulls == fulls && p.epoch == v.epoch;
     let objs_ok = p.fulls == fulls && p.epoch + 1 == v.epoch;
     let reuse_parked = if same { young_scan_skip_on() } else { range_cache_on() };
     let reuse = seq.is_none() || (reuse_parked && (p.seq == seq || range_delta_on()));
-    let valid = if reuse && p.hi == hi { p.ents.len().min(n) } else { 0 };
-    // No page entered the heap since this scan, so every non-heap
-    // classification remains valid. A miss *within* a heap page (2) still
-    // needs a lookup: a new object could have been allocated there.
+    let valid = if reuse && p.hi == hi { p.n.min(n) } else { 0 };
     let pages_unchanged = p.pgen == pgen;
-    if p.ents.len() < n {
-        p.ents.resize(n, (0, 3));
-    }
-    let ents = p.ents.as_mut_ptr();
     let (mut skipped, mut visited) = (0u64, 0u64);
-    let mut i = n;
-    let mut a = lo;
-    while a < hi {
-        i -= 1;
-        let w = core::ptr::read_volatile(a as *const u64);
-        a += 8;
-        let e = &mut *ents.add(i);
-        if i < valid && e.0 == w {
-            let cl = e.1 & 7;
-            let k = (w as usize) >> crate::heap::PAGE_SHIFT;
-            // still outside the span / still not a heap granule?
-            let still = match cl {
-                0 | 4 if pages_unchanged => true,
-                0 => k < plo || k > phi,
-                4 => !(*v.idx).pages.contains(k),
-                _ => false,
-            };
-            if still || (cl == 1 && same) {
-                skipped += 1;
-                continue;
-            }
-            if cl == 1 && objs_ok {
-                // previous young collection: same object, no lookup
-                let o = (e.1 & !7) as *mut Header;
-                if (*o).flags & GC_PINNED == 0 {
-                    (*o).flags |= GC_PINNED;
-                    v.pinned.push(o);
-                }
-                v.mark(o);
-                skipped += 1;
-                continue;
-            }
-        }
-        let k = (w as usize) >> crate::heap::PAGE_SHIFT;
-        let tag = if k < plo || k > phi {
-            0
-        } else if !(*v.idx).pages.contains(k) {
-            4
+    p.batches.resize_with(n.div_ceil(STACK_BATCH), StackBatch::default);
+    for (index, batch) in p.batches.iter_mut().enumerate().rev() {
+        let base = index * STACK_BATCH;
+        let len = (n - base).min(STACK_BATCH);
+        let top = hi - base * 8;
+        let unchanged = pages_unchanged && base + STACK_BATCH <= valid && batch.unchanged(top);
+        let mut todo = if unchanged {
+            let mask = batch.retry | if same { 0 } else { batch.objects };
+            skipped += (STACK_BATCH - mask.count_ones() as usize) as u64;
+            mask
         } else {
-            visited += 1;
-            let o = v.visit_conservative_ptr(w);
-            if o.is_null() {
-                2
-            } else {
-                o as usize | 1
-            }
+            u32::MAX >> (STACK_BATCH - len)
         };
-        *e = (w, tag);
+        while todo != 0 {
+            let j = todo.trailing_zeros() as usize;
+            let bit = 1 << j;
+            todo &= todo - 1;
+            let w = if unchanged { batch.words[j] } else { core::ptr::read_volatile((top - (j + 1) * 8) as *const u64) };
+            let k = (w as usize) >> crate::heap::PAGE_SHIFT;
+            if base + j < valid && batch.words[j] == w {
+                let tag = batch.tags[j];
+                let still = match tag & 7 {
+                    0 | 4 if pages_unchanged => true,
+                    0 => k < plo || k > phi,
+                    1 if same => true,
+                    1 if objs_ok => {
+                        // The previous young collection pinned and marked
+                        // this object. Repeat both actions in this epoch.
+                        let o = (tag & !7) as *mut Header;
+                        if (*o).flags & (GC_LARGE | GC_PINNED) == GC_LARGE {
+                            (*o).flags |= GC_PINNED;
+                            v.pinned.push(o);
+                        }
+                        v.mark(o);
+                        true
+                    }
+                    // Chunks stay mapped. A mutator can acquire an old
+                    // block between slices, so always re-read its flag.
+                    3 if p.fulls == fulls => *young(block_of(w as usize)) == 0,
+                    4 => !(*v.idx).pages.contains(k),
+                    _ => false,
+                };
+                if still {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            let tag = if k < plo || k > phi {
+                0
+            } else if !(*v.idx).pages.contains(k) {
+                4
+            } else {
+                visited += 1;
+                let old_skips = v.old_skips;
+                let o = v.visit_conservative_ptr(w);
+                if o.is_null() {
+                    if old_skips == v.old_skips { 2 } else { 3 }
+                } else {
+                    o as usize | 1
+                }
+            };
+            batch.words[j] = w;
+            batch.tags[j] = tag;
+            batch.retry = (batch.retry & !bit) | (u32::from(tag & 2 != 0) << j);
+            batch.objects = (batch.objects & !bit) | (u32::from(tag & 7 == 1) << j);
+        }
     }
-    // entries below the current `sp` are stale
-    p.ents.truncate(n);
+    // No cached word below the current stack pointer can be reused.
+    p.n = n;
     p.epoch = v.epoch;
     p.fulls = fulls;
     p.pgen = pgen;
@@ -3237,25 +3417,35 @@ unsafe fn report_escapes(v: &Visitor, what: &str) {
 /// registration order ([1..]; the last entry collects the rest).
 pub(crate) static WEAK_NS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 unsafe fn process_weak(h: &mut Heap, young: bool) {
-    timed(h, PH_WEAK, |_| {
+    use core::cell::Cell;
+    timed(h, PH_WEAK, |h| {
         let t_w = Instant::now();
         let slots: Vec<usize> = lock(&WEAK_SLOTS).iter().copied().collect();
+        let (mut checked, mut kept) = (0, 0);
         for s in slots {
             let slot = s as *mut Value;
             let val = *slot;
             if val.is_heap() {
+                checked += 1;
                 if is_fwd(val.as_ptr()) {
                     *slot = (*val.as_ptr()).class;
                 } else if (*val.as_ptr()).flags & (GC_MARK | crate::FL_STACK) == 0 {
                     *slot = Value::NIL;
                 }
+                kept += u64::from(slot.read().is_heap());
             }
         }
+        h.profile.weak(checked, kept, false);
         WEAK_NS[0].fetch_add(t_w.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let cbs: Vec<WeakFn> = lock(&WEAK_CBS).clone();
         for (i, cb) in cbs.into_iter().enumerate() {
             let t = Instant::now();
-            cb(&WeakCtx { young, saw_young: core::cell::Cell::new(false) });
+            let ctx = WeakCtx {
+                young, saw_young: Cell::new(false), checked: Cell::new(0),
+                kept: Cell::new(0), finalizers: Cell::new(false),
+            };
+            cb(&ctx);
+            h.profile.weak(ctx.checked.get(), ctx.kept.get(), ctx.finalizers.get());
             WEAK_NS[(i + 1).min(WEAK_NS.len() - 1)].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
     });
@@ -3310,7 +3500,10 @@ const RUNAWAY_CAP_NS: u64 = 380_000;
 /// slices: with 2 us slices a heavily mutated cycle never caught up
 /// (tests::incremental_cycle_multi_thread "too few cycles ran").
 pub(crate) fn runaway_ns(base: u64, k: usize) -> u64 {
-    let cap = RUNAWAY_CAP_NS.max(base);
+    let cap = RUNAWAY_CAP_NS;
+    if base >= cap {
+        return base;
+    }
     let span = (RUNAWAY_HARD / 4 - 4) as u64;
     let step = (k.saturating_sub(4) as u64).min(span);
     (base + (cap - base) * step / span).max(base + base * step / 4).min(cap)
@@ -3318,7 +3511,7 @@ pub(crate) fn runaway_ns(base: u64, k: usize) -> u64 {
 
 fn young_budget_ns(h: &Heap) -> u64 {
     let ns = if h.cfg.young_pause_ns != 0 { h.cfg.young_pause_ns } else { h.cfg.slice_ns }.max(1);
-    ns * 3 / 4
+    ns - ns.div_ceil(4)
 }
 
 /// Budget of one young pause.
@@ -3330,9 +3523,8 @@ fn young_budget(h: &Heap) -> Budget {
         // many tiny slices: exercises the incremental path
         return Budget::new(u64::MAX / 4, 200);
     }
-    let ns = if h.cfg.young_pause_ns != 0 { h.cfg.young_pause_ns } else { h.cfg.slice_ns }.max(1);
     // stopping the world, roots and finishing take part of the pause
-    Budget::new(ns * 3 / 4, usize::MAX)
+    Budget::new(young_budget_ns(h), usize::MAX)
 }
 
 /// Process pending remembered-set entries under the budget. False when the
@@ -3422,6 +3614,7 @@ pub unsafe fn collect_young(h: &mut Heap) {
         stack: Vec::with_capacity(4096),
         ranges: Vec::new(),
         aging: Vec::new(),
+        large_aging: Vec::new(),
         rem: Vec::new(),
         new_large: HashSet::new(),
         pend: remset,
@@ -3607,12 +3800,14 @@ unsafe fn young_mark(h: &mut Heap, pz: Pause, mut st: Box<YoungState>, b: &mut B
     let idx_guard = INDEX.read().unwrap_or_else(|e| e.into_inner());
     let mut v = Visitor::new(&*idx_guard, true, core::mem::take(&mut st.stack));
     v.tenure = st.tenure;
+    v.keep_young = !h.allow_full_mark;
     v.card_tag = st.card_tag;
     // big slices inside large objects are scanned in budgeted chunks
     v.split = young_incremental();
     v.defer_rem = young_incremental();
     v.ranges = core::mem::take(&mut st.ranges);
     v.aging = core::mem::take(&mut st.aging);
+    v.large_aging = core::mem::take(&mut st.large_aging);
     v.rem = core::mem::take(&mut st.rem);
     v.new_large = core::mem::take(&mut st.new_large);
     v.scanned = core::mem::take(&mut st.scanned);
@@ -3646,18 +3841,17 @@ unsafe fn young_mark(h: &mut Heap, pz: Pause, mut st: Box<YoungState>, b: &mut B
         st.roots_pending = core::mem::take(&mut v.roots_incomplete);
         done &= !st.roots_pending;
         st.attempts += 1;
-    } else if done && !st.roots_pending && st.term_defers < 6 && term_defer() && b.remaining_ns() < finish_cost_ns(v.aging.len()).max(young_budget_ns(h) / 2) {
-        // Too little budget left for a termination attempt (rescanning
-        // roots and marking what was allocated meanwhile) plus the
-        // end-of-collection work on the aging objects: attempts started
-        // with 0-70 us left failed eight times in a row and then forced an
-        // unbounded one (binary_trees 0.5-0.8 ms pauses). Attempt it at the
-        // start of the next pause instead (at most 6 times per collection;
-        // that pause's budget is shrunk by the aging estimate).
+    } else if done && !st.roots_pending && !st.term_deferred && st.term_defers < 6 && term_defer()
+        && b.remaining_ns() < young_finish_reserve(h, v.aging.len()).max(young_budget_ns(h) / 2)
+    {
+        // Reserve one fresh slice for termination. The lazy header pass is
+        // paid by future allocations. Reserving it again here used to defer
+        // six times even when there was no marking left to do.
         st.term_defers += 1;
         st.term_deferred = true;
         done = false;
     } else if done && !st.roots_pending {
+        st.term_deferred = false;
         // termination attempt: everything allocated so far becomes part of
         // this collection; all roots are rescanned in this pause
         let force = st.attempts >= 8;
@@ -3679,7 +3873,7 @@ unsafe fn young_mark(h: &mut Heap, pz: Pause, mut st: Box<YoungState>, b: &mut B
     } else {
         done = false;
     }
-    if done && first && st.term_defers == 0 && term_defer() && b.remaining_ns() < finish_cost_ns(v.aging.len()) {
+    if done && first && st.term_defers == 0 && term_defer() && b.remaining_ns() < young_finish_reserve(h, v.aging.len()) {
         st.term_defers += 1;
         // a one-pause collection whose aging work no longer fits: finish
         // in the next pause (a termination attempt, as for any slice)
@@ -3691,6 +3885,7 @@ unsafe fn young_mark(h: &mut Heap, pz: Pause, mut st: Box<YoungState>, b: &mut B
         st.stack = core::mem::take(&mut v.stack);
         st.ranges = core::mem::take(&mut v.ranges);
         st.aging = core::mem::take(&mut v.aging);
+        st.large_aging = core::mem::take(&mut v.large_aging);
         st.rem = core::mem::take(&mut v.rem);
         st.new_large = core::mem::take(&mut v.new_large);
         st.scanned = core::mem::take(&mut v.scanned);
@@ -3705,7 +3900,7 @@ unsafe fn young_mark(h: &mut Heap, pz: Pause, mut st: Box<YoungState>, b: &mut B
         // since this collection started, the closer the next pause
         let during = h.young_alloc.saturating_sub(h.young_limit);
         let quarter = (h.young_limit / 4).max(1);
-        h.next_slice = h.young_alloc + (h.cfg.slice_bytes >> (during / quarter).min(6));
+        h.next_slice = h.young_alloc.saturating_add(h.cfg.slice_bytes >> (during / quarter).min(6));
         pause_end(h, pz);
         return;
     }
@@ -3713,13 +3908,13 @@ unsafe fn young_mark(h: &mut Heap, pz: Pause, mut st: Box<YoungState>, b: &mut B
     let tm = Instant::now();
     let mut aging = core::mem::take(&mut v.aging);
     let mut rem = core::mem::take(&mut v.rem);
-    let new_large = core::mem::take(&mut v.new_large);
+    let mut large_aging = core::mem::take(&mut v.large_aging);
     drop(v);
     drop(idx_guard);
     if WATCH.load(Ordering::Relaxed) != 0 {
         wlog(format!("JDGC watch young end aging={} rem={} cap_promote={}", aging.len(), rem.len(), aging.len() >= AGING_CAP_N.load(Ordering::Relaxed) && young_incremental() && cap_promote()));
     }
-    if aging.len() >= AGING_CAP_N.load(Ordering::Relaxed) && young_incremental() && cap_promote() {
+    if h.allow_full_mark && aging.len() >= AGING_CAP_N.load(Ordering::Relaxed) && young_incremental() && cap_promote() {
         // Aging cap reached (high survival): survivors past the cap were
         // promoted and many point to aging ones, so `rem` holds about one
         // entry per promoted object (binary_trees with a 16 MB young space:
@@ -3735,17 +3930,31 @@ unsafe fn young_mark(h: &mut Heap, pz: Pause, mut st: Box<YoungState>, b: &mut B
             }
         }
         aging.clear();
+        large_aging.clear();
         rem.clear();
     }
     if young_incremental() {
-        // deferred remembered bits (see `collect_young`); duplicates are
-        // possible because the bits were not set while marking
-        rem.sort_unstable();
-        rem.dedup();
+        // A bit is set exactly once per holder and entry type below. It is
+        // also the duplicate test. Sorting the entire set first made this
+        // stop grow as n log n under heavy mutation of old objects.
         let dbg = check_large_on();
-        rem.retain(|&e| {
+        let mut kept = 0;
+        for i in 0..rem.len() {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&q) = rem.get(i + 16) {
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>((q as usize & !1) as *const i8);
+            }
+            let e = rem[i];
             let bit = if e as usize & 1 != 0 { GC_CREM } else { GC_REM };
             let o = (e as usize & !1) as *mut Header;
+            if bit == GC_CREM && (*o).flags & GC_MARK == 0 {
+                // The holder itself aged last time. Its card may have
+                // reached another aging value even if nothing reached the
+                // holder. The young sweep is about to unmap that buffer.
+                // Decide here, after the last root scan, not when scanning
+                // the card (the holder can still turn black after that).
+                continue;
+            }
             if watched(o as usize) {
                 wlog(format!("JDGC watch young end rem entry cards={} flags={:#x} kept={}", e as usize & 1, (*o).flags & 0xffff, (*o).flags & bit == 0));
             }
@@ -3753,21 +3962,31 @@ unsafe fn young_mark(h: &mut Heap, pz: Pause, mut st: Box<YoungState>, b: &mut B
                 if dbg {
                     lock(&DBG_REM).1.insert(e as usize);
                 }
-                return false;
+                continue;
             }
             if dbg {
                 lock(&DBG_REM).0.insert(e as usize);
             }
             (*o).flags |= bit;
-            true
-        });
+            rem[kept] = e;
+            kept += 1;
+        }
+        rem.truncate(kept);
+    } else {
+        // The one-pause path sets bits eagerly. Drop dead card holders
+        // before publishing its remembered set for the same reason.
+        rem.retain(|&p| p as usize & 1 == 0 || (*((p as usize & !1) as *mut Header)).flags & GC_MARK != 0);
     }
     let misc = tm.elapsed().as_nanos() as u64;
     h.stats.phase_ns[PH_MISC] += misc;
     if TRACE_NS.load(Ordering::Relaxed) != 0 && misc > TRACE_NS.load(Ordering::Relaxed) / 4 {
         eprintln!("JDGC trace   young end rem_ms={:.3} rem={} aging={} marked={}", misc as f64 / 1e6, rem.len(), aging.len(), marked);
     }
-    young_finish(h, pz, aging, rem, marked, new_large);
+    young_finish(h, pz, aging, rem, marked, large_aging);
+}
+
+fn young_finish_reserve(h: &Heap, n: usize) -> u64 {
+    if unage_lazy_on() && !h.cfg.verify { 0 } else { finish_cost_ns(n) }
 }
 
 /// Marking of a young collection is complete (world stopped): weak
@@ -3781,7 +4000,7 @@ fn verify_young_now() -> bool {
     n == 1 || K.fetch_add(1, Ordering::Relaxed) % n == 0
 }
 
-unsafe fn young_finish(h: &mut Heap, pz: Pause, mut aging: Vec<*mut Header>, rem: Vec<*mut Header>, marked: u64, new_large: HashSet<usize>) {
+unsafe fn young_finish(h: &mut Heap, pz: Pause, mut aging: Vec<*mut Header>, rem: Vec<*mut Header>, marked: u64, large_aging: Vec<usize>) {
     let n_aging = aging.len();
     let lazy = unage_lazy_on();
     if h.cfg.verify && verify_young_now() {
@@ -3807,6 +4026,7 @@ unsafe fn young_finish(h: &mut Heap, pz: Pause, mut aging: Vec<*mut Header>, rem
                     h.stats.finalized_objects += 1;
                 }
                 h.stats.freed_objects += 1;
+                h.freed_by_size[SIZE_CLASSES - 1] += 1;
                 let sz = crate::heap::index_write().remove_large(p).unwrap_or(0);
                 h.large_bytes -= sz;
                 free_large(p, sz);
@@ -3818,12 +4038,18 @@ unsafe fn young_finish(h: &mut Heap, pz: Pause, mut aging: Vec<*mut Header>, rem
             // gcx5 (`unage_lazy_on`): large aging survivors here (few; the
             // large-object lists need them now), the small ones are only
             // handed to `unage_headers`
-            for &p in new_large.iter() {
-                let o = p as *mut Header;
+            // A buffer found on the stack can be adopted and then retired
+            // in this very cycle. No address in the deferred header or
+            // bitmap pass may point into a released mapping. Swap from the
+            // end so earlier positions stay valid, without walking all
+            // small survivors while the world is stopped.
+            for &i in large_aging.iter().rev() {
+                let o = aging.swap_remove(i);
                 let f = (*o).flags;
+                debug_assert_ne!(f & GC_LARGE, 0);
                 if f & GC_AGING != 0 {
                     (*o).flags = f & !(GC_MARK | GC_AGING);
-                    h.young_large.push(p);
+                    h.young_large.push(o as usize);
                 }
             }
             debug_assert!(h.aged_hdr >= h.aged_pending.len());
@@ -3867,7 +4093,7 @@ unsafe fn young_finish(h: &mut Heap, pz: Pause, mut aging: Vec<*mut Header>, rem
         // sets were drained at pause start; `rem` entries carry GC_CREM).
         for p in core::mem::take(&mut h.retired) {
             let o = p as *mut Header;
-            if (*o).flags & (GC_PINNED | GC_CREM) != 0 {
+            if (*o).flags & (GC_PINNED | GC_REM | GC_CREM) != 0 {
                 h.retired.push(p);
                 continue;
             }
@@ -3875,6 +4101,7 @@ unsafe fn young_finish(h: &mut Heap, pz: Pause, mut aging: Vec<*mut Header>, rem
                 h.stats.finalized_objects += 1;
             }
             h.stats.freed_objects += 1;
+            h.freed_by_size[SIZE_CLASSES - 1] += 1;
             let sz = crate::heap::index_write().remove_large(p).unwrap_or(0);
             h.large_bytes -= sz;
             free_large(p, sz);
@@ -3895,7 +4122,15 @@ unsafe fn young_finish(h: &mut Heap, pz: Pause, mut aging: Vec<*mut Header>, rem
         eprintln!("JDGC trace   young sweep-setup {:.3}ms young_large={n_large} retired={n_ret} young_blocks={n_yb} aging={n_aging}", sw as f64 / 1e6);
     }
     if !rem.is_empty() {
-        timed(h, PH_MISC, |_| lock(&GLOBAL_REMSET).extend(rem.iter().map(|&p| p as usize)));
+        timed(h, PH_MISC, |_| {
+            let mut global = lock(&GLOBAL_REMSET);
+            let entries = rem.into_iter().map(|p| p as usize);
+            if global.is_empty() {
+                *global = entries.collect();
+            } else {
+                global.extend(entries);
+            }
+        });
     }
     h.young_alloc = 0;
     h.young_large_alloc = 0;
@@ -3906,6 +4141,8 @@ unsafe fn young_finish(h: &mut Heap, pz: Pause, mut aging: Vec<*mut Header>, rem
     h.stats.last_marked = marked;
     // traced young objects that were not aged were promoted
     h.promoted_objs += marked.saturating_sub(n_aging as u64);
+    h.stats.old_objects += marked.saturating_sub(n_aging as u64);
+    h.stats.old_objects = h.stats.old_objects.saturating_sub(n_ret.saturating_sub(h.retired.len()) as u64);
     adapt_tenure(h, marked);
     pause_end(h, pz);
     if std::env::var_os("JDRUBY_GC_UNAGE_NOW").is_some() {
@@ -3917,15 +4154,16 @@ unsafe fn young_finish(h: &mut Heap, pz: Pause, mut aging: Vec<*mut Header>, rem
     // blocks of this collection are counted as before their sweep)
     let ext = EXTERNAL.load(Ordering::Relaxed).max(0) as usize;
     let used = h.used_lines.max(0) as usize * LINE_SIZE + h.large_bytes;
-    if !h.need_full && used + ext > h.full_trigger.min(h.full_threshold) {
+    if !h.need_full && used.saturating_add(ext) > h.full_trigger.min(h.full_threshold) {
         h.need_full = true;
     }
-    // old-space growth trigger (`JDRUBY_GC_OLD_FACTOR=<pct>`, default 200):
+    // old-space growth trigger (`JDRUBY_GC_OLD_FACTOR=<pct>`):
     // old space past pct% of the last cycle's live size starts a cycle
-    let f = old_factor();
+    let growing = h.high_survival && h.cfg.max_heap == usize::MAX && memlimit().is_none();
+    let f = old_factor(growing);
     if f != 0 && !h.need_full && h.stats.full_collections > 0 {
         let live = (h.stats.live_bytes as usize).max(h.cfg.initial_heap / 4);
-        if used > live / 100 * f {
+        if used > (live / 100).saturating_mul(f) {
             h.need_full = true;
         }
     }
@@ -3959,7 +4197,7 @@ fn assist_ns_per_mb() -> u64 {
         if !mem_switch("ASSIST", true) {
             return 0;
         }
-        std::env::var("JDRUBY_GC_ASSIST_US_PER_MB").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(125) * 1000
+        crate::env_ns("JDRUBY_GC_ASSIST_US_PER_MB").unwrap_or(125_000)
     })
 }
 /// gcx4: `JDRUBY_GC_RANGE_FAST=0` turns off the heap-word pre-pass of
@@ -3979,7 +4217,7 @@ fn young_assist_ns_per_mb() -> u64 {
         if std::env::var("JDRUBY_GC_YASSIST").as_deref() == Ok("0") {
             return 0;
         }
-        std::env::var("JDRUBY_GC_YASSIST_US_PER_MB").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1000) * 1000
+        crate::env_ns("JDRUBY_GC_YASSIST_US_PER_MB").unwrap_or(1_000_000)
     })
 }
 /// Large bytes allocated since the previous slice from which the assist
@@ -3989,15 +4227,15 @@ fn young_assist_ns_per_mb() -> u64 {
 /// 5.3 ms (lane, gcx4 b4), so the default stays above those.
 fn young_assist_min() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("JDRUBY_GC_YASSIST_MIN_KB").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(2048) << 10)
+    *N.get_or_init(|| crate::env_kib("JDRUBY_GC_YASSIST_MIN_KB").unwrap_or(2048 << 10))
 }
 fn young_assist_cap_ns() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("JDRUBY_GC_YASSIST_CAP_US").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(8000) * 1000)
+    *N.get_or_init(|| crate::env_ns("JDRUBY_GC_YASSIST_CAP_US").unwrap_or(8_000_000))
 }
 fn assist_cap_ns() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("JDRUBY_GC_ASSIST_CAP_US").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(450) * 1000)
+    *N.get_or_init(|| crate::env_ns("JDRUBY_GC_ASSIST_CAP_US").unwrap_or(450_000))
 }
 
 /// `JDRUBY_GC_MEMLOG=1`: one stderr line per young collection and per end
@@ -4046,8 +4284,8 @@ pub(crate) unsafe fn memlog(h: &Heap, kind: &str, extra: &str) {
     );
 }
 
-fn old_factor() -> usize {
-    static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn old_factor(growing: bool) -> usize {
+    static F: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     // default 200 (rt16 A/B, 12 interleaved runs, load ~40: binary_trees
     // CPU +1.8%, RSS 163 -> 142 MB, heap 119 -> 97 MB; 150 cost +5.4% CPU,
     // 250 saved only 12 MB); `JDRUBY_GC_OLD_FACTOR=0` disables.
@@ -4056,10 +4294,10 @@ fn old_factor() -> usize {
     // 83-87 MB, peak RSS 270-282 vs 301-306 MB, GC time +7..9% (1604/1703
     // vs 1501/1557 ms per 20 s window), req/s unchanged. 200 restores the
     // old trade (`JDRUBY_GC_OLD_FACTOR=200`; `JDRUBY_GC_MEM2=0` too).
-    *F.get_or_init(|| {
-        let d = if mem_switch("OLD150", true) { 150 } else { 200 };
-        std::env::var("JDRUBY_GC_OLD_FACTOR").ok().and_then(|s| s.parse().ok()).unwrap_or(d)
-    })
+    F.get_or_init(|| {
+        std::env::var("JDRUBY_GC_OLD_FACTOR").ok().and_then(|s| s.parse().ok())
+            .or_else(|| (!mem_switch("OLD150", true)).then_some(200))
+    }).unwrap_or(if growing { 250 } else { 150 })
 }
 
 /// Adaptive tenuring. Aging keeps a first-time survivor young for one more
@@ -4072,8 +4310,9 @@ fn old_factor() -> usize {
 fn adapt_tenure(h: &mut Heap, marked: u64) {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let off = *OFF.get_or_init(|| std::env::var("JDRUBY_GC_TENURE").map_or(false, |s| s == "0"));
-    let objs = h.stats.allocated_objects.saturating_sub(h.young_objs0);
-    h.young_objs0 = h.stats.allocated_objects;
+    let allocated = h.stats.allocated_objects + crate::heap::FLUSHED_OBJECTS.load(Ordering::Relaxed);
+    let objs = allocated.saturating_sub(h.young_objs0);
+    h.young_objs0 = allocated;
     if off || h.cfg.stress || objs < 1024 {
         h.tenure_all = false;
         return;
@@ -4130,7 +4369,7 @@ fn adapt_young_limit(h: &mut Heap) {
             if over && !h.need_full && h.stats.full_collections > 0 {
                 let live = (h.stats.live_bytes as usize).max(h.cfg.initial_heap / 4);
                 let used = h.used_lines.max(0) as usize * LINE_SIZE + h.large_bytes;
-                if used > live / 100 * 115 {
+                if used > (live / 100).saturating_mul(115) {
                     h.need_full = true;
                 }
             }
@@ -4179,7 +4418,7 @@ fn adapt_young_limit(h: &mut Heap) {
 /// 32 MB; 0 = off, the fixed 8 MB maximum).
 fn young_scale_cap() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("JDRUBY_GC_YOUNG_SCALE_KB").ok().and_then(|s| s.parse::<usize>().ok()).map_or(32 << 20, |k| k << 10))
+    *N.get_or_init(|| crate::env_kib("JDRUBY_GC_YOUNG_SCALE_KB").unwrap_or(32 << 20))
 }
 
 /// gcx5 `JDRUBY_GC_MEMLIMIT=<n>[k|m|g]` (plain number: MiB; unset or 0: no
@@ -4243,7 +4482,7 @@ fn rss_bytes() -> usize {
 /// Smallest adaptive young space (`JDRUBY_GC_YOUNG_MIN_KB`, default 2 MB).
 fn young_min() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("JDRUBY_GC_YOUNG_MIN_KB").ok().and_then(|s| s.parse::<usize>().ok()).map_or(2 << 20, |k| k << 10))
+    *N.get_or_init(|| crate::env_kib("JDRUBY_GC_YOUNG_MIN_KB").unwrap_or(2 << 20))
 }
 /// Young-collection CPU share the young space is sized for
 /// (`JDRUBY_GC_YOUNG_CPU_PCT`, default 2%).
@@ -4500,6 +4739,7 @@ unsafe fn stw_filter(v: &mut Visitor, b: &mut Budget, marked: &mut u64) -> Vec<u
 /// Start a full cycle (world stopped by the caller's pause).
 unsafe fn cycle_begin(h: &mut Heap) {
     timed(h, PH_LAZY_SWEEP, |h| finish_sweep(h));
+    h.stats.last_marked = 0;
     // the cycle sweeps replaced buffers like any unreachable object
     h.retired.clear();
     h.retired_cycle.clear();
@@ -4528,6 +4768,18 @@ unsafe fn cycle_begin(h: &mut Heap) {
 #[inline]
 fn runaway_bytes(alloc: usize, large: usize) -> usize {
     alloc.saturating_sub(large) + large / 8
+}
+
+/// A stream of small objects can publish more references per block
+/// than marking drains in one slice. After a whole heap goal of new
+/// allocations, schedule slices within a block. Keep the normal budget
+/// and discount large buffers just as the runaway detector does.
+pub(crate) fn short_refills(h: &Heap) -> bool {
+    matches!(h.cycle, Cycle::Marking { .. })
+        && runaway_bytes(
+            h.young_alloc.saturating_sub(h.cycle_start_alloc),
+            h.young_large_alloc.saturating_sub(h.cycle_start_large),
+        ) >= h.full_threshold.max(h.young_limit.saturating_mul(4)).max(1)
 }
 
 /// One bounded step of the full cycle. Returns true when the cycle ended.
@@ -4577,9 +4829,26 @@ unsafe fn cycle_step(h: &mut Heap, tg: &Threads, b: &mut Budget, pz_kind: &mut u
         // marker cleared the object (its barrier read the old GC_MARK): the
         // entries are dropped here, so their bits must go too, or the object
         // is never remembered again once it is marked.
-        for e in take_remsets(h, tg, false) {
-            let p = (e & !1) as *mut Header;
-            (*p).flags &= !(if e & 1 == 0 { GC_REM } else { GC_CREM });
+        {
+            let entries = take_remsets(h, tg, false);
+            let idx = INDEX.read().unwrap_or_else(|err| err.into_inner());
+            for e in entries {
+                // Never write through a remembered address without checking
+                // it still names an allocation. A tagged entry must be a
+                // large object's start, even if the address has been reused.
+                let addr = e & !1;
+                let valid = if e & 1 != 0 {
+                    idx.large.contains_key(&addr)
+                } else {
+                    idx.find(addr, false).is_some()
+                };
+                if valid {
+                    (*(addr as *mut Header)).flags &= !(if e & 1 == 0 { GC_REM } else { GC_CREM });
+                } else if h.cfg.verify || CHECK.load(Ordering::Relaxed) {
+                    eprintln!("JDGC verify: stale remembered entry {e:#x} at full mark");
+                    std::process::abort();
+                }
+            }
         }
         unpin(h);
         select_candidates(h, tg);
@@ -4759,7 +5028,7 @@ unsafe fn select_candidates(h: &mut Heap, tg: &Threads) {
     }
     c.sort_unstable();
     for &r in tg.list.iter() {
-        retire(h, &mut (*r).tlab);
+        retire(h, tg, &mut (*r).tlab);
     }
     let mut sum = 0usize;
     for (live, b) in c {
@@ -4802,7 +5071,7 @@ unsafe fn evac_alloc(h: &mut Heap, t: &mut crate::thread::Tlab, size: usize) -> 
         close_tlab(t);
         t.cursor = 0;
         t.limit = 0;
-        if next_hole(t, size, false) {
+        if next_hole(t, size, LINES) {
             continue;
         }
         let b = match pop_list(&mut h.recyclable, LS_RECYCLABLE).or_else(|| pop_list(&mut h.dense, LS_DENSE)).or_else(|| pop_list(&mut h.free, LS_FREE)) {
@@ -4898,6 +5167,9 @@ unsafe fn evacuate(h: &mut Heap) {
             if mv != 0 {
                 core::mem::transmute::<usize, MoveFn>(mv)(p, nh);
             }
+            // close_tlab records the destination. Drop the old copy from
+            // occupancy now, without charging it as a freed allocation.
+            (*size_counts(b))[size_class(size / GRANULE)] -= 1;
             (*p).flags = FWD;
             (*p).class = Value(d as u64);
             bm_clear(b, OFF_MARK_BM, g);
@@ -4991,22 +5263,24 @@ unsafe fn check_header_marks(h: &Heap) {
 
 /// Marking is complete (world stopped): weak processing and lazy full sweep.
 unsafe fn cycle_finish(h: &mut Heap, tg: &Threads) {
-    if h.cfg.verify && crate::conc::on() {
-        check_header_marks(h);
-    }
     crate::conc::fresh_end();
     if conc_check_on() {
         lock(&CONC_SEEN).clear();
     }
     for &r in tg.list.iter() {
-        retire(h, &mut (*r).tlab);
+        retire(h, tg, &mut (*r).tlab);
     }
     let _ = lock(&GLOBAL_REMSET).drain(..).count();
-    if !h.evac_blocks.is_empty() {
+    let moving = !h.evac_blocks.is_empty();
+    if moving {
+        h.stats.compact_count += 1;
         timed(h, PH_EVAC, |h| evacuate(h));
     }
     h.evac_stw = false;
     if h.cfg.verify {
+        // Evacuation candidates carry only bitmap marks until evacuate()
+        // has updated both moved objects and survivors that stayed behind.
+        check_header_marks(h);
         verify(h, tg, "full");
     }
     process_weak(h, false);
@@ -5033,6 +5307,7 @@ unsafe fn cycle_finish(h: &mut Heap, tg: &Threads) {
         h.cycle_live_large = idx.large.iter().filter(|(&p, _)| (*(p as *mut Header)).flags & GC_MARK != 0).map(|(_, &s)| s).sum();
         drop(idx);
         h.sweep_full = true;
+        h.sweep_aged = moving || crate::conc::on();
         h.sweep_live_lines = 0;
         h.trim_pending = true;
     });
@@ -5043,13 +5318,19 @@ unsafe fn cycle_finish(h: &mut Heap, tg: &Threads) {
     h.ext_at_gc = EXTERNAL.load(Ordering::Relaxed);
     h.need_full = false;
     h.gc_count += 1;
+    h.ext_at_full = h.ext_at_gc;
+    h.full_allocated = h.stats.allocated_objects + crate::heap::FLUSHED_OBJECTS.load(Ordering::Relaxed);
+    // A full mark retires all TLABs. Counting those same allocations
+    // against the next young survival ratio can switch tenuring off
+    // mid-build and force a mass promotion in the next terminal pause.
+    h.young_objs0 = h.full_allocated;
     h.stats.full_collections += 1;
     FULL_STARTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Allocation-driven GC work (caller holds the heap lock, from the slow path).
 pub unsafe fn on_slow_path(h: &mut Heap) {
-    if h.in_gc {
+    if h.in_gc || h.disabled {
         return;
     }
     let ext = (EXTERNAL.load(Ordering::Relaxed) - h.ext_at_gc).max(0) as usize;
@@ -5058,7 +5339,7 @@ pub unsafe fn on_slow_path(h: &mut Heap) {
         let _guard = InGc(h as *mut Heap);
         if !matches!(h.cycle, Cycle::Idle) {
             slice(h, Budget::new(u64::MAX / 4, 200));
-        } else if h.gc_count % 4 == 3 {
+        } else if h.allow_full_mark && h.gc_count % 4 == 3 {
             finish_sweep(h);
             let pz = pause_begin(h, P_CLEAR);
             cycle_begin(h);
@@ -5072,26 +5353,30 @@ pub unsafe fn on_slow_path(h: &mut Heap) {
     }
     // a little lazy sweeping on every slow path
     if !h.sweep.is_empty() || !h.sweep_large.is_empty() {
-        sweep_some(h, &mut Budget::new(50_000, 256));
+        // A long full sweep must keep up even on a thread receiving
+        // whole blocks. Keep the deadline and allow up to 16 blocks
+        // when the queue is large, with a clock check every four.
+        let work = if h.sweep_full && h.sweep.len() >= 4096 { 1024 } else { 256 };
+        sweep_some(h, &mut Budget::new(50_000, work));
         unage_headers(h, 1024);
     } else if !h.aged_pending.is_empty() {
-        // a helper thread swept the last block
+        // A helper may have swept the last block. Header writes and
+        // bitmap updates both run in batches on allocating threads.
         unage_headers(h, 1024);
-        if h.aged_hdr >= h.aged_pending.len() {
-            unage_pending(h);
-        }
+        unage_bitmaps(h, 1024);
     }
     match h.cycle {
         Cycle::Idle => {
-            if h.young_alloc + ext < h.young_limit {
+            if h.young_alloc.saturating_add(ext) < h.young_limit {
                 return;
             }
             if !h.sweep.is_empty() || !h.sweep_large.is_empty() {
                 // collections wait for the sweep; sweep harder meanwhile
-                if h.young_alloc < 4 * h.young_limit {
+                if h.young_alloc < h.young_limit.saturating_mul(4) {
                     sweep_some(h, &mut Budget::new(h.cfg.slice_ns, usize::MAX));
                     return;
                 }
+                h.stats.forced_sweeps += 1;
                 finish_sweep(h);
             }
             if !h.aged_pending.is_empty() {
@@ -5102,14 +5387,14 @@ pub unsafe fn on_slow_path(h: &mut Heap) {
             }
             h.in_gc = true;
             let _guard = InGc(h as *mut Heap);
-            if h.need_full {
+            if h.need_full && h.allow_full_mark {
                 let pz = pause_begin(h, P_CLEAR);
                 cycle_begin(h);
                 let mut k = P_CLEAR;
                 let mut b = Budget::new(h.cfg.slice_ns, usize::MAX);
                 cycle_step(h, &pz.tg, &mut b, &mut k);
                 pause_end(h, pz);
-                h.next_slice = h.young_alloc + h.cfg.slice_bytes;
+                h.next_slice = h.young_alloc.saturating_add(h.cfg.slice_bytes);
             } else {
                 // the assist counts large buffers allocated DURING the
                 // collection, not everything since the previous one (that
@@ -5132,9 +5417,9 @@ pub unsafe fn on_slow_path(h: &mut Heap) {
             // one unbounded pause. (Before: unbounded at 4x.)
             let run = runaway_bytes(h.young_alloc, h.young_large_alloc);
             let lim = h.young_limit.max(1);
-            let mut b = if run > RUNAWAY_HARD * lim {
+            let mut b = if run > lim.saturating_mul(RUNAWAY_HARD) {
                 Budget::unlimited()
-            } else if run > 4 * lim && young_incremental() && !h.cfg.stress {
+            } else if run > lim.saturating_mul(4) && young_incremental() && !h.cfg.stress {
                 Budget::new(runaway_ns(young_budget_ns(h), run / lim), usize::MAX)
             } else {
                 young_budget(h)
@@ -5152,14 +5437,14 @@ pub unsafe fn on_slow_path(h: &mut Heap) {
             h.assist_large_y0 = h.young_large_alloc;
             let per_mb = young_assist_ns_per_mb();
             if per_mb != 0 && large_new >= young_assist_min() && young_incremental() && !h.cfg.stress && b.deadline.is_some() {
-                let extra = (large_new as u64 >> 10) * per_mb / 1024;
-                let ns = (young_budget_ns(h) + extra).min(young_assist_cap_ns());
+                let extra = (large_new as u64 >> 10).saturating_mul(per_mb) / 1024;
+                let ns = young_budget_ns(h).saturating_add(extra).min(young_assist_cap_ns());
                 if ns > young_budget_ns(h) {
                     b = Budget::new(ns.max(runaway_ns(young_budget_ns(h), run / lim)), usize::MAX);
                 }
             }
-            if TRACE_NS.load(Ordering::Relaxed) != 0 && run > 4 * lim {
-                eprintln!("JDGC trace   young runaway run_kb={} lim_kb={} hard={}", run >> 10, lim >> 10, run > RUNAWAY_HARD * lim);
+            if TRACE_NS.load(Ordering::Relaxed) != 0 && run > lim.saturating_mul(4) {
+                eprintln!("JDGC trace   young runaway run_kb={} lim_kb={} hard={}", run >> 10, lim >> 10, run > lim.saturating_mul(RUNAWAY_HARD));
             }
             young_slice(h, b);
         }
@@ -5176,7 +5461,7 @@ pub unsafe fn on_slow_path(h: &mut Heap) {
                 let during = h.young_alloc - h.cycle_start_alloc;
                 let quarter = (h.full_threshold / 4).max(h.young_limit).max(1);
                 let run = runaway_bytes(during, h.young_large_alloc - h.cycle_start_large);
-                let runaway = run > 8 * quarter;
+                let runaway = run > quarter.saturating_mul(8);
                 if !runaway && crate::conc::working() {
                     return;
                 }
@@ -5194,9 +5479,9 @@ pub unsafe fn on_slow_path(h: &mut Heap) {
             let quarter = (h.full_threshold / 4).max(h.young_limit).max(1);
             let run = runaway_bytes(during, h.young_large_alloc - h.cycle_start_large);
             // runaway: longer capped slices first, unbounded only far out
-            let mut ns = if run > RUNAWAY_HARD * 2 * quarter {
+            let mut ns = if run > quarter.saturating_mul(RUNAWAY_HARD * 2) {
                 u64::MAX / 4
-            } else if run > 8 * quarter {
+            } else if run > quarter.saturating_mul(8) {
                 runaway_ns(h.cfg.slice_ns, run / quarter / 2)
             } else {
                 h.cfg.slice_ns
@@ -5211,23 +5496,29 @@ pub unsafe fn on_slow_path(h: &mut Heap) {
             let large_new = h.young_large_alloc.saturating_sub(h.assist_large0);
             h.assist_large0 = h.young_large_alloc;
             if per_mb != 0 && large_new != 0 && ns < u64::MAX / 4 {
-                let extra = (large_new as u64 >> 10) * per_mb / 1024;
-                ns = ns.max((h.cfg.slice_ns + extra).min(assist_cap_ns()));
+                let extra = (large_new as u64 >> 10).saturating_mul(per_mb) / 1024;
+                ns = ns.max(h.cfg.slice_ns.saturating_add(extra).min(assist_cap_ns()));
                 // gcx4: multi-MB allocations since the last slice get the
                 // young-slice assist rate and cap too (a cycle chased by
                 // 4-8 MB buffers never ended at 450 us per buffer:
                 // array_sparse, 41 slices, nothing freed)
                 let ypm = young_assist_ns_per_mb();
                 if ypm != 0 && large_new >= young_assist_min() {
-                    let extra = (large_new as u64 >> 10) * ypm / 1024;
-                    ns = ns.max((h.cfg.slice_ns + extra).min(young_assist_cap_ns()));
+                    let extra = (large_new as u64 >> 10).saturating_mul(ypm) / 1024;
+                    ns = ns.max(h.cfg.slice_ns.saturating_add(extra).min(young_assist_cap_ns()));
                 }
             }
-            if TRACE_NS.load(Ordering::Relaxed) != 0 && run > 8 * quarter {
+            if TRACE_NS.load(Ordering::Relaxed) != 0 && run > quarter.saturating_mul(8) {
                 eprintln!("JDGC trace   runaway slice during_kb={} quarter_kb={} large_kb={}", during >> 10, quarter >> 10, h.large_bytes >> 10);
             }
             slice(h, Budget::new(ns, usize::MAX));
-            h.next_slice = h.young_alloc + (h.cfg.slice_bytes >> (during / quarter).min(6));
+            // A block's free bytes are charged once, when acquired. A
+            // refill in that same block does not advance young_alloc.
+            h.next_slice = if short_refills(h) {
+                h.young_alloc
+            } else {
+                h.young_alloc.saturating_add(h.cfg.slice_bytes >> (during / quarter).min(6))
+            };
         }
     }
 }
@@ -5264,11 +5555,139 @@ pub unsafe fn finish_young(h: &mut Heap) {
     }
 }
 
-/// Stop-the-world walk over every allocated object (lib.rs `heap_objects`).
+/// Inspect allocation boundaries after closing all open TLAB regions.
+/// An incremental marker can temporarily have marks in only one of the
+/// two representations, so compare them only between collections.
+pub(crate) unsafe fn verify_metadata(h: &mut Heap) -> Result<(), &'static str> {
+    let pz = pause_begin(h, P_WALK);
+    finish_sweep(h);
+    let result = check_metadata(h);
+    pause_end(h, pz);
+    result
+}
+
+/// Close open allocation regions while their owners are stopped. Reading
+/// 11 bytes of metadata per block avoids a scan of every object, especially
+/// on large heaps. Include unswept allocations just like GC.stat.
+pub(crate) unsafe fn stats_by_size(h: &mut Heap) -> [SizeStats; SIZE_CLASSES] {
+    let pz = pause_begin(h, P_WALK);
+    let mut out: [SizeStats; SIZE_CLASSES] = std::array::from_fn(|i| SizeStats {
+        freed: h.freed_by_size[i],
+        ..SizeStats::default()
+    });
+    for &b in &h.blocks {
+        let seen = *sizes_seen(b);
+        let counts = *size_counts(b);
+        for i in 0..SIZE_CLASSES {
+            out[i].live += u64::from(counts[i]);
+            out[i].blocks += u64::from(counts[i] != 0);
+            out[i].total_blocks += u64::from(seen & (1 << i) != 0);
+        }
+    }
+    out[SIZE_CLASSES - 1].live += INDEX.read().unwrap_or_else(|e| e.into_inner()).large.len() as u64;
+    pause_end(h, pz);
+    out
+}
+
+unsafe fn check_metadata(h: &Heap) -> Result<(), &'static str> {
+    let idx = INDEX.read().unwrap_or_else(|e| e.into_inner());
+    let idle = matches!(h.cycle, Cycle::Idle);
+    let mut blocks = HashSet::with_capacity(h.blocks.len());
+    for &b in &h.blocks {
+        if block_of(b) != b || idx.chunk_of(b).is_none() || !blocks.insert(b) {
+            return Err("JDGC: invalid or duplicate heap block");
+        }
+        let mut next = DATA_START / GRANULE;
+        let mut counts = [0u16; SIZE_CLASSES];
+        for wi in (DATA_START / GRANULE / 64)..(BLOCK_SIZE / GRANULE / 64) {
+            let mut starts = *((b + OFF_START_BM + wi * 8) as *const u64);
+            let marks = *((b + OFF_MARK_BM + wi * 8) as *const u64);
+            if idle && marks & !starts != 0 {
+                return Err("JDGC: mark without an allocated object");
+            }
+            while starts != 0 {
+                let g = wi * 64 + starts.trailing_zeros() as usize;
+                starts &= starts - 1;
+                let end = find_end(b, g);
+                if g < next || end <= g || !bm_get(b, OFF_END_BM, end) {
+                    return Err("JDGC: invalid or overlapping object extent");
+                }
+                next = end + 1;
+                counts[size_class(end + 1 - g)] += 1;
+                if idle {
+                    let p = (b + g * GRANULE) as *const Header;
+                    if ((*p).flags & GC_MARK != 0) != bm_get(b, OFF_MARK_BM, g) {
+                        return Err("JDGC: inconsistent mark and header");
+                    }
+                }
+            }
+        }
+        if counts != *size_counts(b) || counts.iter().enumerate().any(|(i, &n)| n != 0 && *sizes_seen(b) & (1 << i) == 0) {
+            return Err("JDGC: inconsistent size class counts");
+        }
+    }
+    let mut bytes = 0usize;
+    let mut end = 0;
+    for (&ptr, &size) in &idx.large {
+        if ptr < end || size < core::mem::size_of::<Header>() || ptr % GRANULE != 0 {
+            return Err("JDGC: invalid large object extent");
+        }
+        end = ptr.checked_add(size).ok_or("JDGC: large object extent overflow")?;
+        bytes = bytes.checked_add(size).ok_or("JDGC: large object size overflow")?;
+    }
+    if bytes != h.large_bytes {
+        return Err("JDGC: inconsistent large object accounting");
+    }
+    Ok(())
+}
+
+/// Occupancy at the time of the diagnostic snapshot. Line marks describe
+/// the *last sweep*, while start bits also include unswept allocations.
+/// Close open regions and count the union of actual object spans instead.
+#[derive(Default)]
+pub(crate) struct Occupancy {
+    pub free: usize,
+    pub partial: usize,
+    pub full: usize,
+    pub lines: usize,
+    pub bytes: usize,
+}
+
+pub(crate) unsafe fn occupancy(h: &mut Heap) -> Occupancy {
+    let pz = pause_begin(h, P_WALK);
+    let mut out = Occupancy::default();
+    for &b in &h.blocks {
+        let mut lines = 0;
+        let mut next_line = META_LINES;
+        for wi in (DATA_START / GRANULE / 64)..(BLOCK_SIZE / GRANULE / 64) {
+            let mut starts = *((b + OFF_START_BM + wi * 8) as *const u64);
+            while starts != 0 {
+                let g = wi * 64 + starts.trailing_zeros() as usize;
+                starts &= starts - 1;
+                let end = find_end(b, g);
+                out.bytes += (end + 1 - g) * GRANULE;
+                let first = (g * GRANULE / LINE_SIZE).max(next_line);
+                next_line = end * GRANULE / LINE_SIZE + 1;
+                lines += next_line - first;
+            }
+        }
+        out.lines += lines;
+        match lines {
+            0 => out.free += 1,
+            USABLE_LINES => out.full += 1,
+            _ => out.partial += 1,
+        }
+    }
+    pause_end(h, pz);
+    out
+}
+
+/// Stop-the-world walk over every allocated object. Specialize the callback
+/// so a histogram can read the header and update a counter in the same loop.
 /// The world is stopped first, then the pending sweep is finished, so `f`
 /// sees exactly the objects that are not known dead; open TLAB regions are
 /// closed by `pause_begin`. Forwarded old copies are skipped.
-pub unsafe fn walk_heap(h: &mut Heap, f: &mut dyn FnMut(*mut Header)) {
+pub unsafe fn walk_heap(h: &mut Heap, mut f: impl FnMut(*mut Header)) {
     let pz = pause_begin(h, P_WALK);
     finish_sweep(h);
     for &b in h.blocks.iter() {
@@ -5326,6 +5745,24 @@ pub unsafe fn step_cycle(h: &mut Heap, work: usize) -> bool {
 /// (or the completion of a running cycle). The sweep is finished too, so
 /// finalizers of the dead have run when this returns.
 pub unsafe fn collect_locked(h: &mut Heap, want_full: bool) {
+    start_locked(h, want_full, true, true);
+}
+
+/// Join only work already in progress. Called with the heap lock before
+/// changing collection policy. A paused marker can otherwise outlive GC.disable.
+pub unsafe fn finish_active(h: &mut Heap) {
+    if h.in_gc {
+        return;
+    }
+    h.in_gc = true;
+    let _guard = InGc(h as *mut Heap);
+    while !matches!(h.cycle, Cycle::Idle) {
+        slice(h, Budget::unlimited());
+    }
+    finish_sweep(h);
+}
+
+pub unsafe fn start_locked(h: &mut Heap, want_full: bool, immediate_mark: bool, immediate_sweep: bool) {
     if h.in_gc {
         return;
     }
@@ -5333,24 +5770,31 @@ pub unsafe fn collect_locked(h: &mut Heap, want_full: bool) {
     let _guard = InGc(h as *mut Heap);
     finish_young(h);
     finish_sweep(h);
-    if want_full || h.need_full || !matches!(h.cycle, Cycle::Idle) {
+    let full = want_full || (h.need_full && h.allow_full_mark) || !matches!(h.cycle, Cycle::Idle);
+    h.profile.begin(Instant::now(), h.stats.moved_objects, full);
+    h.profile.manual(want_full, immediate_sweep);
+    if full {
         let mut pz = pause_begin(h, P_SYNC);
+        let immediate = immediate_mark || h.disabled || h.cfg.stress;
         if matches!(h.cycle, Cycle::Idle) {
             cycle_begin(h);
-            // the whole cycle runs in this pause (see "Evacuation")
-            h.evac_stw = true;
+            h.evac_stw = immediate;
         }
         let mut k = P_SYNC;
-        while !cycle_step(h, &pz.tg, &mut Budget::unlimited(), &mut k) {}
+        if immediate {
+            while !cycle_step(h, &pz.tg, &mut Budget::unlimited(), &mut k) {}
+        } else {
+            cycle_step(h, &pz.tg, &mut Budget::new(h.cfg.slice_ns, usize::MAX), &mut k);
+            h.next_slice = h.young_alloc.saturating_add(h.cfg.slice_bytes);
+        }
         pz.kind = P_SYNC;
         pause_end(h, pz);
     } else {
         collect_young(h);
-        // an explicit collection that only put off its end for lack of
-        // budget (`term_deferred`) completes now, as it did before
-        if matches!(&h.cycle, Cycle::Young(st) if st.term_deferred) {
-            finish_young(h);
-        }
+        // A requested minor collection always finishes marking.
+        finish_young(h);
     }
-    finish_sweep(h);
+    if immediate_sweep || h.disabled {
+        finish_sweep(h);
+    }
 }

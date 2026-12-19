@@ -1,8 +1,6 @@
 # frozen_string_literal: false
 # zlib for jdruby: the Ruby API of CRuby's ext/zlib (zlib 3.2.x) on top of the
-# native one-shot primitives in jdruby-core (zlib.so -> Zlib::Native, system libz).
-# Streams are buffered: Deflate/Inflate compress or expand at #finish (or per
-# call in one shot); GzipReader reads the whole member from its IO first.
+# native streams in jdruby-core (zlib.so -> Zlib::Native, system libz).
 require "zlib.so"
 require "stringio"
 
@@ -48,252 +46,318 @@ module Zlib
   OS_UNKNOWN = 255
 
   class ZStream
-    attr_reader :total_in, :total_out
+    CHUNK = 16_384
+    private_constant :CHUNK
 
     def initialize
       @in = "".b
       @out = "".b
-      @total_in = 0
-      @total_out = 0
+      @avail_out = 0
       @finished = false
       @closed = false
     end
 
-    def finished?; @finished; end
-    alias stream_end? finished?
-    def closed?; @closed; end
+    def closed? = @closed
     alias ended? closed?
-    def close; @closed = true; nil; end
-    alias end close
-    def reset; @in = "".b; @out = "".b; @finished = false; nil; end
-    def data_type; BINARY; end
-    def adler; 1; end
-    def avail_in; @in.bytesize; end
-    def avail_out; 0; end
 
-    def flush_next_out
-      o = @out
-      @out = "".b
-      o
+    def check_open
+      raise Error, "stream is not ready" if @closed || !@h
     end
+    private :check_open
+
+    def finished?
+      check_open
+      @finished
+    end
+    alias stream_end? finished?
+
+    def close
+      check_open
+      Native.close(@h)
+      @h = nil
+      @in = "".b
+      @closed = true
+      nil
+    end
+    alias end close
+
+    def reset
+      check_open
+      Native.close(@h)
+      @h = new_stream
+      @in.clear
+      @out.clear
+      @avail_out = 0
+      @finished = false
+      nil
+    end
+
+    def stats
+      check_open
+      Native.stats(@h)
+    end
+    private :stats
+
+    def total_in = stats[0]
+    def total_out = stats[1]
+    def adler = stats[2]
+    def data_type = stats[3]
+    def avail_in = @in.bytesize
+    attr_reader :avail_out
+
+    def avail_out=(value)
+      check_open
+      size = Integer.try_convert(value) || raise(TypeError, "no implicit conversion into Integer")
+      raise RangeError, "out of range of int" unless size.between?(0, 0x7fff_ffff)
+      @avail_out = size
+      value
+    end
+
+    # libz writes to a temporary native buffer. Track Ruby's buffer space
+    # separately, using the same growth increments as ext/zlib.
+    def append_output(bytes)
+      available = @avail_out
+      available = 1024 if available.zero? && @out.empty?
+      while bytes.bytesize > available
+        capacity = @out.bytesize + available
+        available += [[capacity / 2, 2048].max, CHUNK].min
+      end
+      @avail_out = available - bytes.bytesize
+      @out << bytes
+    end
+    private :append_output
+
+    def flush_next_in
+      input = @in
+      @in = "".b
+      input
+    end
+
+    def flush_next_out(&blk)
+      return output_chunks(@finished, &blk) if blk
+      output = @out
+      @out = "".b
+      @avail_out = 0
+      output
+    end
+
+    def set_dictionary(dict)
+      check_open
+      Native.set_dictionary(@h, dict)
+    end
+
+    # Remove bytes before yielding them. A non-local exit from the block
+    # leaves the unconsumed suffix available for the next read.
+    def output_chunks(flush, buffer = nil)
+      index = 0
+      data = flush_next_out
+      begin
+        while data.bytesize - index >= CHUNK || (flush && index < data.bytesize)
+          chunk = data.byteslice(index, CHUNK)
+          index += chunk.bytesize
+          yield(buffer ? buffer.replace(chunk) : chunk)
+        end
+      ensure
+        @out = data.byteslice(index..) + @out if index < data.bytesize
+      end
+      nil
+    end
+    private :output_chunks
   end
 
   class Deflate < ZStream
-    # with a block, the output is yielded in 16 KB chunks (zlib.c's output buffer) -> nil
     def self.deflate(src, level = DEFAULT_COMPRESSION, &blk)
-      out = Native.deflate(src.to_s, level, MAX_WBITS, DEFAULT_STRATEGY)
-      return out unless blk
-      i = 0
-      while i < out.bytesize
-        blk.call(out.byteslice(i, 16384))
-        i += 16384
+      src = String.try_convert(src) || raise(TypeError, "no implicit conversion into String")
+      z = new(level)
+      begin
+        z.deflate(src, FINISH, &blk)
+      ensure
+        z.close
       end
-      nil
     end
 
     def initialize(level = DEFAULT_COMPRESSION, wbits = MAX_WBITS, memlevel = DEF_MEM_LEVEL, strategy = DEFAULT_STRATEGY)
       super()
       @level = level || DEFAULT_COMPRESSION
       @wbits = wbits || MAX_WBITS
+      @memlevel = memlevel || DEF_MEM_LEVEL
       @strategy = strategy || DEFAULT_STRATEGY
+      @h = new_stream
     end
 
-    # A real libz stream (Native.deflate_*): output comes out as zlib produces it, so
-    # #flush(SYNC_FLUSH) returns everything compressed so far (rack Deflater streams parts).
-    def deflate(src, flush = NO_FLUSH, &blk)
-      s = src.nil? ? "".b : src.to_s.b
-      return flush_next_out if @finished && s.empty?
-      @total_in += s.bytesize
-      out = flush_next_out + __step(s, flush)
-      @finished = true if flush == FINISH
-      return out unless blk
-      # block form: every full 16 KB of output is yielded (taken out first, so a `break`
-      # leaves the rest buffered for #finish); a FINISH yields the tail too
-      @out = out
-      while @out.bytesize >= 16384 || (flush == FINISH && !@out.empty?)
-        c = @out.byteslice(0, 16384)
-        @out = @out.byteslice(c.bytesize..)
-        blk.call(c)
+    def new_stream
+      Native.deflate_new(@level, @wbits, @memlevel, @strategy)
+    end
+    private :new_stream
+
+    def initialize_copy(other)
+      super
+      other.__send__(:check_open)
+      @h = Native.deflate_copy(@h)
+      @in = @in.dup
+      @out = @out.dup
+    end
+
+    def step(src, flush)
+      check_open
+      unless src.nil?
+        src = String.try_convert(src) || raise(TypeError, "no implicit conversion into String")
+        return if src.empty? && (flush.nil? || flush == NO_FLUSH)
       end
-      nil
+      return if @finished && (src.nil? || (src.empty? && flush == FINISH))
+      raise StreamError, "stream error" if @finished
+      flush = FINISH if src.nil?
+      append_output(Native.deflate_step(@h, src || "".b, flush || NO_FLUSH))
+      @finished = true if flush == FINISH
+    end
+    private :step
+
+    def deflate(src, flush = NO_FLUSH, &blk)
+      step(src, flush)
+      return output_chunks(@finished, &blk) if blk
+      flush_next_out
     end
 
-    # output of << stays buffered until the next #deflate / #flush / #finish (as zlib's)
     def <<(src)
-      s = src.to_s.b
-      @total_in += s.bytesize
-      @out << __step(s, NO_FLUSH)
+      step(src, NO_FLUSH)
       self
     end
 
-    def finish
-      return flush_next_out if @finished
-      out = flush_next_out + __step("".b, FINISH)
-      @finished = true
-      out
+    def finish(&blk)
+      deflate(nil, FINISH, &blk)
     end
 
-    def flush(flush = SYNC_FLUSH)
-      return "".b if flush == NO_FLUSH
-      flush_next_out + __step("".b, flush)
+    def flush(flush = SYNC_FLUSH, &blk)
+      check_open
+      deflate("".b, flush || SYNC_FLUSH, &blk)
     end
-
-    def close
-      Native.deflate_end(@h) if @h
-      @h = nil
-      super
-    end
-    alias end close
-
-    def reset
-      Native.deflate_end(@h) if @h
-      @h = nil
-      super
-    end
-
-    def __step(s, flush)
-      @h ||= Native.deflate_new(@level, @wbits, @strategy)
-      o = Native.deflate_step(@h, s, flush)
-      if flush == FINISH
-        Native.deflate_end(@h)
-        @h = nil
-      end
-      @total_out += o.bytesize
-      o
-    end
-    private :__step
 
     def params(level, strategy)
+      check_open
+      append_output(Native.deflate_params(@h, level, strategy))
       @level = level
       @strategy = strategy
       nil
     end
-
-    def set_dictionary(dict)
-      raise StreamError, "stream error" unless dict
-      dict
-    end
   end
 
   class Inflate < ZStream
-    def self.inflate(src)
+    def self.inflate(src, &blk)
+      src = String.try_convert(src) || raise(TypeError, "no implicit conversion into String")
       z = new
       begin
-        o = z.inflate(src)
-        o << z.finish
+        result = z.inflate(src, &blk)
+        z.finish unless z.finished?
+        result
       ensure
         z.close
       end
     end
 
-    CHUNK = 16_384
-    private_constant :CHUNK
-
     def initialize(wbits = MAX_WBITS)
       super()
       @wbits = wbits || MAX_WBITS
+      @h = new_stream
     end
 
-    def inflate(src, buffer: nil, &blk)
-      if blk
-        # zlib 3.x: with a block, output is yielded in output-buffer chunks (16 KiB) instead
-        # of returned; what a break leaves unyielded comes out of the next finish
-        __yield_chunks(inflate(src), &blk)
-        return nil
+    def new_stream = Native.inflate_new(@wbits)
+    private :new_stream
+
+    def step(src)
+      check_open
+      @in << src.b if src.is_a?(String)
+      if !src.nil? && !src.is_a?(String)
+        @in << (String.try_convert(src) || raise(TypeError, "no implicit conversion into String")).b
       end
-      # a real libz stream (Native.inflate_*): every call returns what the input so far
-      # decompresses to (rack's tests inflate a streamed gzip body part by part)
-      s = src.nil? ? "".b : src.to_s.b
-      out = "".b
-      if @finished
-        # after the end of the stream the input passes through (zstream_append_buffer2)
-        out = s.dup
-      elsif !s.empty? || @h
-        @h ||= Native.inflate_new(@wbits)
-        out, ended, rest = Native.inflate_step(@h, s)
-        @total_in += s.bytesize - rest
-        @total_out += out.bytesize
-        if ended
+      return if @finished
+      loop do
+        output, code, rest, msg = Native.inflate_step(@h, @in)
+        @in = rest.zero? ? "".b : @in.byteslice(-rest, rest)
+        append_output(output)
+        case code
+        when 0
+          raise BufError, "buffer error" if src.nil?
+        when 1
           @finished = true
-          @unused = rest > 0 ? s.byteslice(s.bytesize - rest, rest) : nil
-          Native.inflate_end(@h)
-          @h = nil
+        when 2
+          dict = @dicts && @dicts[adler]
+          raise NeedDict, "need dictionary" unless dict
+          set_dictionary(dict)
+          next
+        when -2 then raise StreamError, msg
+        when -3 then raise DataError, msg
+        when -4 then raise MemError, msg
+        else raise Error, msg
         end
+        break
       end
-      if buffer
-        buffer.replace(out)
-        return buffer
+    end
+    private :step
+
+    def inflate(src, buffer: nil, &blk)
+      check_open
+      unless buffer.nil?
+        buffer = String.try_convert(buffer) || raise(TypeError, "no implicit conversion into String")
+        buffer.clear
       end
-      out
+      if @finished && !src.nil?
+        self << src
+        return buffer || "".b
+      end
+      step(src)
+      begin
+        return output_chunks(@finished, buffer, &blk) if blk
+        output = flush_next_out
+        buffer ? buffer.replace(output) : output
+      ensure
+        @out << flush_next_in if @finished && !@in.empty?
+      end
     end
 
     def <<(src)
-      @pending ||= "".b
-      @pending << inflate(src)
+      step(src)
+      @out << flush_next_in if @finished && !@in.empty?
       self
     end
 
-    def __yield_chunks(o)
-      @yq = (0...o.bytesize).step(CHUNK).map { |i| o.byteslice(i, CHUNK) }
-      while (c = @yq.shift)
-        yield c
-      end
-      @yq = nil
-    end
-    private :__yield_chunks
-
     def finish(&blk)
-      left = @yq ? @yq.join : "".b
-      @yq = nil
-      o = left + (@pending || "".b) + inflate(nil)
-      @pending = nil
-      # the end of the stream not reached: the input was cut short
-      raise BufError, "buffer error" if !@finished && @total_in > 0
-      # input that followed the end of the stream comes out with the rest (rb_inflate_finish)
-      o << @unused if @unused && !@unused_out
-      @unused_out = true if @unused
-      if blk
-        __yield_chunks(o, &blk)
-        return nil
-      end
-      o
+      step(nil)
+      @out << flush_next_in
+      return output_chunks(true, &blk) if blk
+      flush_next_out
     end
 
-    def unused
-      u = @unused
-      u.nil? || u.empty? ? nil : u
+    def sync(src)
+      check_open
+      @in << src.b
+      found, rest = Native.inflate_sync(@h, @in)
+      @in = rest.zero? ? "".b : @in.byteslice(-rest, rest)
+      found
     end
 
-    def sync(_src); false; end
-    def sync_point?; false; end
-    def set_dictionary(dict); dict; end
-
-    def close
-      Native.inflate_end(@h) if @h
-      @h = nil
-      super
+    def sync_point?
+      check_open
+      Native.inflate_sync_point(@h)
     end
-    alias end close
 
-    def reset
-      Native.inflate_end(@h) if @h
-      @h = nil
-      @unused = nil
-      @unused_out = nil
-      @yq = nil
-      super
+    def add_dictionary(dict)
+      check_open
+      @dicts ||= {}
+      @dicts[Zlib.adler32(dict)] = dict
+      self
     end
   end
 
-  def self.deflate(src, level = DEFAULT_COMPRESSION)
-    Deflate.deflate(src, level)
+  def self.deflate(src, level = DEFAULT_COMPRESSION, &blk)
+    Deflate.deflate(src, level, &blk)
   end
 
-  def self.inflate(src)
-    Inflate.inflate(src)
+  def self.inflate(src, &blk)
+    Inflate.inflate(src, &blk)
   end
 
   def self.gzip(src, level: nil, strategy: nil)
+    src = String.try_convert(src) || raise(TypeError, "no implicit conversion into String")
     io = StringIO.new("".b)
     gz = GzipWriter.new(io, level, strategy)
     gz.write(src)
@@ -302,10 +366,8 @@ module Zlib
   end
 
   def self.gunzip(src)
-    data, _used = Native.inflate(src.to_s.b, MAX_WBITS + 16)
-    data
-  rescue DataError, BufError => e
-    raise GzipFile.trailer_error(e)
+    src = String.try_convert(src) || raise(TypeError, "no implicit conversion into String")
+    GzipReader.__send__(:decode_string, src)
   end
 
   def self.crc_table
@@ -319,19 +381,50 @@ module Zlib
   class GzipFile
     class Error < Zlib::Error
       attr_reader :input
+
+      def inspect
+        return super if @input.nil?
+        "#{super.chop}, input=#{@input.inspect}>"
+      end
     end
     class NoFooter < Error; end
     class CRCError < Error; end
     class LengthError < Error; end
 
-    # inflate's gzip-trailer messages -> CRuby's GzipFile error classes
-    def self.trailer_error(e)
-      case e.message
-      when /incorrect data check/ then CRCError.new("invalid compressed data -- crc error")
-      when /incorrect length check/ then LengthError.new("invalid compressed data -- length error")
-      else Error.new(e.message)
+    def setup_io(io, opts)
+      @io = io
+      @closed = false
+      ext = opts[:external_encoding]
+      int = opts[:internal_encoding]
+      if !ext && !int && (mode = opts[:encoding])
+        ext, int = mode.is_a?(String) ? mode.split(":", 2) : [mode, nil]
+      end
+      @source = ext ? Encoding.find(ext) : Encoding.default_external
+      @encoding = int && int != "-" ? Encoding.find(int) : @source
+      @ecopts = opts.select { |key, _| [:invalid, :undef, :replace, :newline].include?(key) }
+      if io.respond_to?(:path)
+        begin
+          @path = io.path
+          def self.path = @path
+        rescue IOError
+          # An anonymous File need not have a path.
+        end
       end
     end
+    private :setup_io
+
+    def encode_for_io(str)
+      return str if @source == @encoding || @source == Encoding::BINARY
+      str.encode(@source, **@ecopts)
+    end
+    private :encode_for_io
+
+    def single_byte(value)
+      return value.byteslice(0, 1).b if value.is_a?(String) && !value.empty?
+      n = Integer.try_convert(value) || raise(TypeError, "no implicit conversion into Integer")
+      (n & 255).chr(Encoding::BINARY)
+    end
+    private :single_byte
 
     def self.wrap(*args, **kw)
       gz = new(*args, **kw)
@@ -343,150 +436,540 @@ module Zlib
       end
     end
 
-    attr_reader :mtime, :orig_name, :comment, :os_code, :level
-    def closed?; @closed; end
-    def to_io; @io; end
-    def sync; false; end
-    def sync=(v); v; end
-    def crc; Zlib.crc32(@data || ""); end
+    def check_open
+      raise Error, "closed gzip stream" if @closed
+    end
+    private :check_open
+
+    def closed? = @closed
+    def to_io
+      check_open
+      @io
+    end
+    def sync
+      check_open
+      !!@sync
+    end
+
+    def sync=(value)
+      check_open
+      @sync = !!value
+      value
+    end
+
+    def mtime
+      check_open
+      @mtime || Time.at(0)
+    end
+
+    def os_code
+      check_open
+      @os_code
+    end
+
+    def level
+      check_open
+      @level
+    end
+
+    def orig_name
+      check_open
+      @orig_name&.dup
+    end
+
+    def comment
+      check_open
+      @comment&.dup
+    end
+
+    def crc
+      check_open
+      @crc
+    end
+
+    def close
+      return if @closed
+      io = finish
+      io.close if io.respond_to?(:close)
+      io
+    end
   end
 
   class GzipReader < GzipFile
     include Enumerable
 
     def self.open(path, *args, **kw, &blk)
-      wrap(File.open(path, "rb"), *args, **kw, &blk)
+      io = File.open(path, "rb")
+      wrap(io, *args, **kw, &blk)
+    rescue Exception
+      io.close if io && !io.closed?
+      raise
     end
 
     def self.zcat(io, **kw)
-      out = +""
+      output = "".b unless block_given?
       loop do
-        gz = new(io, **kw)
-        out << gz.read
-        rest = gz.unused
-        gz.finish
-        break unless rest
-        io = StringIO.new(rest)
+        reader = new(io, **kw)
+        begin
+          if block_given?
+            reader.each { |line| yield line }
+          else
+            output << reader.read.b
+          end
+          unused = reader.unused
+        ensure
+          reader.finish
+        end
+        io.pos -= unused.bytesize if unused
+        break if io.pos >= io.size
       end
-      out
+      output
     end
 
-    attr_reader :lineno
+    def initialize(io, **opts)
+      setup_io(io, opts)
+      @stream = Inflate.new(-MAX_WBITS)
+      @max_char_size = Native.max_char_size(@source)
+      reset_buffers
+      @raw = @single || "".b
+      read_header
+      @read_bytes = @raw.bytesize
+      inflate_raw unless @raw.empty?
+    rescue Exception
+      @stream.close if @stream && !@stream.closed?
+      raise
+    end
 
-    def initialize(io, opts = {}, **kw)
-      @io = io
-      @closed = false
-      @lineno = 0
-      raw = io.read || "".b
-      raw = raw.b
-      raise GzipFile::Error, "not in gzip format" if raw.bytesize < 10 || raw.getbyte(0) != 0x1f || raw.getbyte(1) != 0x8b
-      parse_header(raw)
+    # Zlib.gunzip has all the input up front and distinguishes a short
+    # string from a truncated file. It returns binary data from one member.
+    def self.decode_string(src)
+      reader = allocate
+      reader.instance_variable_set(:@single, src.b)
+      reader.__send__(:initialize, nil, external_encoding: Encoding::BINARY)
       begin
-        @data, used = Native.inflate(raw, MAX_WBITS + 16)
-      rescue Zlib::Error => e
-        raise GzipFile.trailer_error(e)
+        reader.read
+      ensure
+        reader.finish
       end
-      @unused = raw.bytesize > used ? raw.byteslice(used..) : nil
-      enc = kw[:external_encoding] || kw[:encoding] || (opts.is_a?(Hash) && (opts[:external_encoding] || opts[:encoding]))
-      @data.force_encoding(enc || Encoding.default_external)
-      @sio = StringIO.new(@data)
     end
+    private_class_method :decode_string
 
-    def parse_header(raw)
-      flg = raw.getbyte(3)
-      @mtime = Time.at(raw.byteslice(4, 4).unpack1("V"))
-      xfl = raw.getbyte(8)
-      @level = xfl == 2 ? BEST_COMPRESSION : (xfl == 4 ? BEST_SPEED : DEFAULT_COMPRESSION)
-      @os_code = raw.getbyte(9)
-      pos = 10
-      if flg & 4 != 0
-        xlen = raw.byteslice(pos, 2).unpack1("v")
-        pos += 2 + xlen
+    def reset_buffers
+      @lineno = @crc = @unget = @read_bytes = @offset = 0
+      @footer = false
+      @raw = "".b
+      @data = "".b
+    end
+    private :reset_buffers
+
+    # Keep compressed bytes after Z_STREAM_END for the trailer and #unused.
+    # The uncompressed buffer holds just the unread part and the current
+    # chunk. A short read never drains the underlying file or socket.
+    def read_raw
+      return false if @single
+      str = if @io.respond_to?(:readpartial)
+        @io.readpartial(2048)
+      else
+        @io.read(2048)
       end
-      if flg & 8 != 0
-        e = raw.index("\0", pos)
-        @orig_name = raw.byteslice(pos...e)
-        pos = e + 1
-      end
-      if flg & 16 != 0
-        e = raw.index("\0", pos)
-        @comment = raw.byteslice(pos...e)
+      return false if str.nil?
+      raise TypeError, "expected String" unless str.is_a?(String)
+      return false if str.empty?
+      @read_bytes += str.bytesize
+      @raw << str.b
+      true
+    rescue EOFError
+      false
+    end
+    private :read_raw
+
+    def require_raw(size, message = "unexpected end of file", error = GzipFile::Error)
+      while @raw.bytesize < size
+        next if read_raw
+        if @single && !(error == NoFooter && @raw.empty?)
+          raise GzipFile::Error, "unexpected end of string"
+        end
+        input_error(error, message)
       end
     end
-    private :parse_header
+    private :require_raw
+
+    def input_error(klass, message)
+      e = klass.new(message)
+      e.instance_variable_set(:@input, @raw.dup) unless @raw.empty?
+      raise e
+    end
+    private :input_error
+
+    def header_field
+      offset = 0
+      loop do
+        if (end_at = @raw.byteindex("\0", offset))
+          field = @raw.byteslice(0, end_at)
+          @raw = @raw.byteslice(end_at + 1..)
+          return field
+        end
+        offset = @raw.bytesize
+        raise GzipFile::Error, "unexpected end of file" unless read_raw
+      end
+    end
+    private :header_field
+
+    def read_header
+      require_raw(10, "not in gzip format")
+      unless @raw.start_with?("\x1f\x8b".b)
+        input_error(GzipFile::Error, "not in gzip format")
+      end
+      method = @raw.getbyte(2)
+      raise GzipFile::Error, "unsupported compression method #{method}" unless method == 8
+      flags = @raw.getbyte(3)
+      raise GzipFile::Error, "multi-part gzip file is not supported" if flags & 2 != 0
+      raise GzipFile::Error, "encrypted gzip file is not supported" if flags & 32 != 0
+      raise GzipFile::Error, format("unknown flags 0x%02x", flags) if flags & 192 != 0
+      @mtime = Time.at(@raw.byteslice(4, 4).unpack1("V"))
+      xfl = @raw.getbyte(8)
+      @level = xfl & 4 != 0 ? BEST_SPEED : (xfl & 2 != 0 ? BEST_COMPRESSION : DEFAULT_COMPRESSION)
+      @os_code = @raw.getbyte(9)
+      @raw = @raw.byteslice(10..)
+      if flags & 4 != 0
+        require_raw(2)
+        length = 2 + @raw.unpack1("v")
+        require_raw(length)
+        @raw = @raw.byteslice(length..)
+      end
+      @orig_name = header_field if flags & 8 != 0
+      @comment = header_field if flags & 16 != 0
+    end
+    private :read_header
+
+    def inflate_raw
+      if @offset > 0
+        @data = @data.byteslice(@offset..)
+        @offset = 0
+      end
+      @data << @stream.inflate(@raw)
+      @raw = @stream.finished? ? @stream.flush_next_out : "".b
+    end
+    private :inflate_raw
+
+    def remaining = @data.bytesize - @offset
+    private :remaining
+
+    def fill(size)
+      until @stream.finished? || (size && remaining >= size)
+        raise GzipFile::Error, "unexpected end of file" unless read_raw
+        inflate_raw
+      end
+    end
+    private :fill
+
+    # Validate on the first read past EOF, #unused or #finish, after the
+    # consumer has received all the bytes. #eof? only checks availability.
+    def check_footer
+      return if @footer
+      @footer = true
+      require_raw(8, "footer is not found", NoFooter)
+      crc, size = @raw.unpack("VV")
+      @raw = @raw.byteslice(8..)
+      raise CRCError, "invalid compressed data -- crc error" if @crc != crc
+      raise LengthError, "invalid compressed data -- length error" if @stream.total_out & 0xffff_ffff != size
+    end
+    private :check_footer
+
+    # Bytes inserted by ungetc are visible to readers but not part of the
+    # gzip member's CRC. Skip them even when split over several calls.
+    def consume(count)
+      data = @data.byteslice(@offset, count)
+      @offset += count
+      skip = [count, @unget].min
+      @unget -= skip
+      if count > skip
+        @crc = Zlib.crc32(skip.zero? ? data : data.byteslice(skip..), @crc)
+      end
+      data
+    end
+    private :consume
+
+    def text(data)
+      data.force_encoding(@source)
+      @encoding == @source ? data : data.encode(@encoding, **@ecopts)
+    end
+    private :text
+
+    def read_bytes(len, outbuf, partial)
+      n = Integer.try_convert(len) || raise(TypeError, "no implicit conversion into Integer")
+      raise RangeError, "out of range of int" unless n.between?(-0x8000_0000, 0x7fff_ffff)
+      raise ArgumentError, "negative length #{n} given" if n < 0
+      raise TypeError, "expected String" unless outbuf.nil? || outbuf.is_a?(String)
+      return outbuf ? outbuf.clear : "".b if n.zero?
+      fill(partial ? 1 : n)
+      if remaining.zero?
+        check_footer
+        outbuf&.clear
+        raise EOFError, "end of file reached" if partial
+        return nil
+      end
+      data = consume([remaining, n].min)
+      outbuf ? outbuf.replace(data.force_encoding(outbuf.encoding)) : data
+    end
+    private :read_bytes
 
     def read(len = nil, outbuf = nil)
-      r = @sio.read(len, outbuf)
-      r
+      check_open
+      return read_bytes(len, outbuf, false) unless len.nil?
+      fill(nil)
+      if remaining.zero?
+        check_footer
+        return outbuf ? outbuf.clear : "".b
+      end
+      text(consume(remaining))
     end
 
     def readpartial(len, outbuf = nil)
-      @sio.readpartial(len, outbuf)
+      check_open
+      read_bytes(len, outbuf, true)
     end
 
-    def gets(*args, **kw)
-      l = @sio.gets(*args, **kw)
-      @lineno += 1 if l
-      l
+    def skip_newlines
+      loop do
+        fill(1)
+        n = 0
+        n += 1 while @data.getbyte(@offset + n) == 10
+        return if n.zero?
+        consume(n)
+        return unless remaining.zero?
+      end
     end
+    private :skip_newlines
 
-    def readline(*args, **kw)
-      gets(*args, **kw) or raise EOFError, "end of file reached"
+    def line_length(sep, limit)
+      scan = 0
+      loop do
+        if sep && (index = @data.byteindex(sep, @offset + scan))
+          length = index - @offset + sep.bytesize
+          return length unless limit && length > limit
+        end
+        if limit && remaining >= limit
+          return limit if @max_char_size == 1
+          fill(limit + @max_char_size - 1)
+          return Native.char_boundary(@data, @offset, limit, @source)
+        end
+        return remaining if @stream.finished?
+        scan = [remaining + 1 - sep.bytesize, 0].max if sep
+        fill(remaining + 1)
+      end
     end
+    private :line_length
 
-    def each_line(*args, **kw)
-      return enum_for(:each_line, *args, **kw) unless block_given?
-      while (l = gets(*args, **kw))
-        yield l
+    def read_next_line(sep = $/, limit = nil)
+      check_open
+      unless sep.nil? || sep.is_a?(String)
+        str = String.try_convert(sep)
+        if str
+          sep = str
+        elsif limit.nil?
+          limit = sep
+          sep = $/
+        else
+          raise TypeError, "no implicit conversion into String"
+        end
+      end
+      unless limit.nil?
+        limit = Integer.try_convert(limit) || raise(TypeError, "no implicit conversion into Integer")
+        return "".b if limit.zero?
+        limit = nil if limit < 0
+      end
+      paragraph = sep == ""
+      if paragraph
+        skip_newlines
+        sep = "\n\n"
+      end
+      length = line_length(sep&.b, limit)
+      if length.zero?
+        check_footer
+        return nil
+      end
+      data = consume(length)
+      skip_newlines if paragraph
+      @lineno += 1
+      text(data)
+    end
+    private :read_next_line
+    Native.__send__(:install_reader, self)
+
+    def each_line(*args)
+      return enum_for(:each_line, *args) unless block_given?
+      raise ArgumentError, "invalid limit: 0 for each_line" if args.last == 0
+      while (line = read_next_line(*args))
+        yield line
       end
       self
     end
     alias each each_line
 
-    def readlines(*args, **kw)
-      each_line(*args, **kw).to_a
+    def readlines(*args) = each_line(*args).to_a
+
+    def getc
+      check_open
+      fill(@max_char_size)
+      if remaining.zero?
+        check_footer
+        return nil
+      end
+      text(consume(Native.char_boundary(@data, @offset, 1, @source)))
     end
 
-    def getc; @sio.getc; end
-    def readchar; @sio.readchar; end
-    def getbyte; @sio.getbyte; end
-    def readbyte; @sio.readbyte; end
-    def each_char(&b); @sio.each_char(&b); self; end
-    def each_byte(&b); @sio.each_byte(&b); self; end
-    def ungetc(c); @sio.ungetc(c); nil; end
-    def ungetbyte(c); @sio.ungetbyte(c); nil; end
-    def eof?; @sio.eof?; end
+    def getbyte
+      check_open
+      read_bytes(1, nil, false)&.getbyte(0)
+    end
+
+    def readchar = getc || raise(EOFError, "end of file reached")
+    def readbyte = getbyte || raise(EOFError, "end of file reached")
+
+    def each_char
+      return enum_for(:each_char) unless block_given?
+      while (char = getc)
+        yield char
+      end
+      nil
+    end
+
+    def each_byte
+      return enum_for(:each_byte) unless block_given?
+      while (byte = getbyte)
+        yield byte
+      end
+      nil
+    end
+
+    def push_back(bytes)
+      @unget += bytes.bytesize
+      @data = bytes.b + @data.byteslice(@offset..)
+      @offset = 0
+      nil
+    end
+    private :push_back
+
+    def ungetc(c)
+      check_open
+      return ungetbyte(c) if c.is_a?(Integer)
+      str = String.try_convert(c) || raise(TypeError, "no implicit conversion into String")
+      push_back(encode_for_io(str))
+    end
+
+    def ungetbyte(c)
+      check_open
+      push_back(single_byte(c))
+    end
+
+    def eof?
+      check_open
+      fill(1)
+      remaining.zero?
+    end
     alias eof eof?
-    def pos; @sio.pos; end
+
+    def pos
+      check_open
+      @stream.total_out - remaining
+    end
     alias tell pos
-    def rewind; @sio.rewind; @lineno = 0; 0; end
-    def unused; @unused; end
-    def external_encoding; @data.encoding; end
+
+    def lineno
+      check_open
+      @lineno
+    end
+
+    def lineno=(value)
+      check_open
+      @lineno = Integer.try_convert(value) || raise(TypeError, "no implicit conversion into Integer")
+      value
+    end
+
+    def rewind
+      check_open
+      @io.seek(-@read_bytes, IO::SEEK_CUR)
+      @stream.reset
+      reset_buffers
+      0
+    end
+
+    def unused
+      return if @closed || !@stream.finished? || !remaining.zero?
+      check_footer
+      @raw.dup unless @raw.empty?
+    end
+
+    def external_encoding
+      check_open
+      @encoding
+    end
 
     def finish
-      @closed = true
-      @io
-    end
-
-    def close
-      @closed = true
-      @io.close if @io.respond_to?(:close)
+      check_open
+      begin
+        check_footer if @stream.finished? && remaining.zero?
+      ensure
+        @stream.close
+        @closed = true
+        @data = @raw = @single = nil
+      end
       @io
     end
   end
 
   class GzipWriter < GzipFile
     def self.open(path, level = nil, strategy = nil, **kw, &blk)
-      wrap(File.open(path, "wb"), level, strategy, **kw, &blk)
+      io = File.open(path, "wb")
+      wrap(io, level, strategy, **kw, &blk)
+    rescue Exception
+      io.close if io && !io.closed?
+      raise
     end
 
-    attr_writer :mtime, :orig_name, :comment
+    def check_header
+      check_open
+      raise GzipFile::Error, "header is already written" if @header
+    end
+    private :check_header
+
+    def mtime=(time)
+      check_header
+      seconds = Integer(time)
+      raise RangeError, "out of range of unsigned int" unless seconds.between?(-0x8000_0000, 0xffff_ffff)
+      @mtime = Time.at(seconds & 0xffff_ffff)
+      time
+    end
+
+    def header_string(value)
+      check_header
+      str = String.try_convert(value) || raise(TypeError, "no implicit conversion into String")
+      str.b.partition("\0").first.force_encoding(str.encoding)
+    end
+    private :header_string
+
+    def orig_name=(value)
+      @orig_name = header_string(value)
+      value
+    end
+
+    def comment=(value)
+      @comment = header_string(value)
+      value
+    end
 
     def initialize(io, level = nil, strategy = nil, **kw)
-      @io = io
+      if strategy.is_a?(Hash)
+        kw = strategy.merge(kw)
+        strategy = nil
+      elsif level.is_a?(Hash) && strategy.nil?
+        kw = level.merge(kw)
+        level = nil
+      end
+      setup_io(io, kw)
       @level = level || DEFAULT_COMPRESSION
       @strategy = strategy || DEFAULT_STRATEGY
-      @closed = false
       @mtime = nil
       @os_code = OS_CODE
       # streamed: raw deflate data goes to the IO as zlib emits it (header first), so
@@ -498,12 +981,14 @@ module Zlib
     end
 
     def write(*strs)
+      check_open
       n = 0
       strs.each do |s|
-        s = s.to_s.b
+        s = encode_for_io(s.is_a?(String) ? s : s.to_s).b
+        data = @zs.deflate(s, @sync ? SYNC_FLUSH : NO_FLUSH)
         @crc = Zlib.crc32(s, @crc)
         @size += s.bytesize
-        __out(@zs.deflate(s, NO_FLUSH))
+        __out(data)
         n += s.bytesize
       end
       n
@@ -517,7 +1002,8 @@ module Zlib
       flg = 0
       flg |= 8 if @orig_name
       flg |= 16 if @comment
-      mtime = (@mtime || Time.now).to_i
+      @mtime ||= Time.at(Time.now.to_i)
+      mtime = @mtime.to_i
       xfl = @level == BEST_COMPRESSION ? 2 : (@level == BEST_SPEED ? 4 : 0)
       h = [0x1f, 0x8b, 8, flg, mtime, xfl, @os_code].pack("CCCCVCC")
       h << @orig_name.b << "\0" if @orig_name
@@ -526,8 +1012,9 @@ module Zlib
     end
 
     def __out(data)
-      return if data.empty?
+      return if @header && data.empty?
       @io.write(__header + data)
+      @io.flush if @sync && @io.respond_to?(:flush)
     end
     private :__header, :__out
 
@@ -555,11 +1042,13 @@ module Zlib
     end
 
     def putc(c)
-      write(c.is_a?(Integer) ? c.chr : c.to_s[0])
+      write(single_byte(c))
       c
     end
 
     def flush(flush = SYNC_FLUSH)
+      check_open
+      flush = SYNC_FLUSH if flush.nil?
       __out(@zs.flush(flush)) unless flush == NO_FLUSH || @zdone
       # flush(FINISH) ends the deflate stream: #finish then adds only the footer
       # (compat5: msgpack packer_spec, a 2nd final block was read as the CRC)
@@ -567,21 +1056,23 @@ module Zlib
       @io.flush if @io.respond_to?(:flush)
       self
     end
-    def pos; @size; end
+    def pos
+      check_open
+      @size
+    end
     alias tell pos
 
     def finish
-      body = @zdone ? "".b : @zs.finish
-      @zs.close
-      @io.write(__header + body + [@crc, @size & 0xffffffff].pack("VV"))
-      @closed = true
+      check_open
+      begin
+        body = @zdone ? "".b : @zs.finish
+        __out(body + [@crc, @size & 0xffffffff].pack("VV"))
+      ensure
+        @zs.close
+        @closed = true
+      end
       @io
     end
 
-    def close
-      io = finish
-      io.close if io.respond_to?(:close)
-      io
-    end
   end
 end

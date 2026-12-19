@@ -90,7 +90,7 @@ pub fn hash_inspect(th: &mut Thread, s: Value) -> R {
                 out.extend_from_slice(b", ");
             }
             first = false;
-            if k.is_static_sym() && key_simple(sym_bytes(k)) {
+            if k.is_static_sym() && key_simple(k) {
                 out.extend_from_slice(sym_bytes(k));
                 out.extend_from_slice(b": ");
             } else if k.is_static_sym() {
@@ -105,13 +105,13 @@ pub fn hash_inspect(th: &mut Thread, s: Value) -> R {
                 }
                 out.extend_from_slice(b": ");
             } else {
-                out.extend_from_slice(&inspect_bytes(th, k)?);
+                append_inspect(th, &mut out, k)?;
                 out.extend_from_slice(b" => ");
             }
-            out.extend_from_slice(&inspect_bytes(th, v)?);
+            append_inspect(th, &mut out, v)?;
         }
         out.push(b'}');
-        Ok(str_from_vec(out, ENC_UTF8))
+        Ok(str_from_vec(out, inspect_encoding()))
     })
 }
 fn h_subset(th: &mut Thread, s: Value, o: Value, strict: bool) -> R {
@@ -128,12 +128,29 @@ fn h_subset(th: &mut Thread, s: Value, o: Value, strict: bool) -> R {
     }
     Ok(Value::TRUE)
 }
-fn key_simple(b: &[u8]) -> bool {
+fn key_simple(sym: Value) -> bool {
+    let b = sym_bytes(sym);
     if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_' || b[0] >= 0x80) {
         return false;
     }
-    let body = if matches!(b[b.len() - 1], b'?' | b'!') { &b[..b.len() - 1] } else { b };
-    body.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80)
+    let enc = inspect_encoding();
+    // Literal symbols from eval keep the original source bytes. A trail
+    // byte that looks like punctuation is part of a multibyte character.
+    if !b.is_ascii() && (sym_enc(sym).is_some_and(|e| e != enc) || !crate::string::enc_valid(b, enc)) {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c >= 0x80 {
+            i += crate::string::enc_char_len(enc, b, i);
+        } else if c.is_ascii_alphanumeric() || c == b'_' {
+            i += 1;
+        } else {
+            return i + 1 == b.len() && matches!(c, b'?' | b'!');
+        }
+    }
+    true
 }
 fn h_inspect(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     hash_inspect(th, s)
@@ -147,13 +164,13 @@ fn h_aset(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 fn h_fetch(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     check_args(th, a, 1, 2)?;
+    if b.truthy() && a.len() > 1 {
+        crate::kernel::warn_at_caller(th, "block supersedes default value argument", false)?;
+    }
     if let Some(v) = hash_get(th, s, a[0])? {
         return Ok(v);
     }
     if b.truthy() {
-        if a.len() > 1 {
-            crate::kernel::warn_at_caller(th, "block supersedes default value argument", false)?;
-        }
         return yield1(th, b, a[0]);
     }
     if a.len() > 1 {
@@ -299,17 +316,13 @@ fn h_eql(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     })
 }
 fn h_hash(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    let mut h: u64 = hash_len(s) as u64;
-    let r = crate::array::exec_recursive(s, Value::NIL, 3, false, || {
+    let h = recursive_hash(s, || {
+        let mut h = hash_len(s) as u64;
         for (k, v) in hash_pairs(s) {
             h = h.wrapping_add(jdruby_runtime::fx::mix(key_hash(th, k, false)? ^ key_hash(th, v, false)?.rotate_left(17)));
         }
-        Ok(true)
+        Ok(h)
     })?;
-    if !r {
-        jdruby_runtime::hash::note_recursive_hash();
-        return Ok(Value::fixnum(0x5eed));
-    }
     Ok(Value::fixnum((h >> 2) as i64))
 }
 fn h_merge_into(th: &mut Thread, dst: Value, srcs: &[Value], b: Value) -> R<()> {
@@ -587,7 +600,11 @@ fn h_default(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(rhash(s).h.default)
 }
 fn h_find_all_any(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    check_args(th, a, 0, 1)?;
     if !a.is_empty() {
+        if b.truthy() {
+            crate::kernel::warn_at_caller(th, "given block not used", false)?;
+        }
         for (k, v) in hash_pairs(s) {
             if rb_eqq(th, a[0], ary_new(vec![k, v]))? {
                 return Ok(Value::TRUE);

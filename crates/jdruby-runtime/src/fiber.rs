@@ -12,9 +12,8 @@
 //! fiber can be collected (its payload Drop unmaps the stack).
 //!
 //! Thread state that is per coroutine (`frame` chain, `stack_limit`,
-//! `catch_tags`, `iter_stack`) is swapped on every switch; the pending
-//! exception (`head.pending`) and `$!` are shared, so an exception raised
-//! in a coroutine propagates to its resumer as `Err(Exc)`.
+//! `catch_tags`, `iter_stack`, `$!`) is swapped on every switch. The pending
+//! exception (`head.pending`) propagates to the resumer as `Err(Exc)`.
 //!
 //! API: [`coro_new`], [`coro_resume`], [`coro_yield`], [`coro_alive`],
 //! [`coro_current`], [`coro_payload`] (fiber-local storage `locals`).
@@ -49,6 +48,13 @@ struct Saved {
     /// `$!` is per execution context (CRuby ec->errinfo): a new thread or fiber
     /// starts with nil and does not see its creator's or another thread's (compat5)
     errinfo: Value,
+    /// C jump targets point into this stack and must disappear with it,
+    /// even if a suspended Fiber is abandoned without returning from C.
+    capi_buffers: Vec<*mut std::ffi::c_void>,
+    /// Non-exception exit saved by rb_protect. Exceptions live in errinfo.
+    protected_tag: Value,
+    /// Addresses into this stack while a TracePoint callback is running.
+    trace: crate::entry::TraceContext,
 }
 impl Saved {
     fn empty() -> Saved {
@@ -56,10 +62,16 @@ impl Saved {
     }
     fn new(frame: *mut Frame, stack_limit: usize) -> Saved {
         // a coroutine body starts in Rust code (rooting on, like a builtin)
-        Saved { frame, stack_limit, catch_tags: Vec::new(), iter_stack: Vec::new(), rooting: true, temps: Default::default(), roots: Default::default(), errinfo: Value::NIL }
+        Saved {
+            frame, stack_limit, catch_tags: Vec::new(), iter_stack: Vec::new(), rooting: true,
+            temps: Default::default(), roots: Default::default(), errinfo: Value::NIL,
+            capi_buffers: Vec::new(), protected_tag: Value::NIL,
+            trace: Default::default(),
+        }
     }
     fn visit(&self, v: &mut Visitor) {
         v.visit_value(self.errinfo);
+        v.visit_value(self.protected_tag);
         for &x in self.catch_tags.iter().chain(self.iter_stack.iter()).chain(self.temps.iter()).chain(self.roots.iter()) {
             v.visit_value(x);
         }
@@ -73,7 +85,11 @@ pub struct Coro {
     sp: usize,
     pub state: CoroState,
     f: CoroFn,
+    /// The initial block and arguments are released on termination.
     pub data: Value,
+    /// A finished Thread still supports repeated join/value calls. Keep
+    /// the result with its context, not in the scheduler's global roots.
+    pub(crate) thread_result: Option<Result<Value, Value>>,
     /// Value passed by the last resume/yield, or the final result.
     transfer: Value,
     /// `Err` result of the body (the exception is pending on the thread).
@@ -87,12 +103,18 @@ pub struct Coro {
     pub owner: Value,
     /// Fiber-local storage (`Fiber[]`, `Thread#[]` per fiber): a Hash or nil.
     pub locals: Value,
+    /// Ractor identity survives fiber suspension. Use the monotonic
+    /// number so methods cannot retain a dead Ractor or reuse its address.
+    pub ractor_id: usize,
     /// Per-coroutine thread state while not running.
     saved: Saved,
 }
 impl Payload for Coro {
     fn trace(&mut self, v: &mut Visitor) {
         v.visit_slot(&mut self.data);
+        if let Some(Ok(value) | Err(value)) = &mut self.thread_result {
+            v.visit_slot(value);
+        }
         v.visit_slot(&mut self.transfer);
         v.visit_slot(&mut self.locals);
         self.saved.visit(v);
@@ -104,9 +126,34 @@ impl Payload for Coro {
 impl Drop for Coro {
     fn drop(&mut self) {
         jdruby_gc::stack_range_remove(self as *mut Coro as usize);
+        self.release_stack();
+    }
+}
+impl Coro {
+    fn release_stack(&mut self) {
         if self.stack_lo != 0 {
             unsafe { munmap(self.stack_lo as *mut u8, self.stack_size) };
+            self.stack_lo = 0;
+            self.sp = 0;
         }
+    }
+    // Called only for a never-started coroutine or after switching to
+    // the resumer. A retained Thread/Fiber can outlive its native stack.
+    fn finish(&mut self) {
+        debug_assert_eq!(self.state, CoroState::Done);
+        self.saved = Saved::empty();
+        self.data = Value::NIL;
+        self.transfer = Value::NIL;
+        self.resumer = std::ptr::null_mut();
+        self.release_stack();
+    }
+}
+
+/// Killing a Fiber before its first resume does not execute the block.
+pub fn coro_cancel_created(v: Value) {
+    if let Some(c) = coro_payload(v).filter(|c| c.state == CoroState::Created) {
+        c.state = CoroState::Done;
+        c.finish();
     }
 }
 
@@ -125,7 +172,11 @@ const GUARD: usize = 64 << 10;
 
 /// Coroutine stack size (JDRUBY_FIBER_STACK_KB, default 1 MiB).
 fn stack_size() -> usize {
-    std::env::var("JDRUBY_FIBER_STACK_KB").ok().and_then(|s| s.parse::<usize>().ok()).map(|k| (k << 10).max(128 << 10)).unwrap_or(1 << 20)
+    std::env::var("JDRUBY_FIBER_STACK_KB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|k| k.saturating_mul(1024).max(128 << 10))
+        .unwrap_or(1 << 20)
 }
 
 #[cfg(all(target_arch = "x86_64", not(windows)))]
@@ -218,8 +269,7 @@ static mut CURRENT: *mut Coro = std::ptr::null_mut();
 static mut ROOT_SP: usize = 0;
 static mut ROOT_TOP: usize = 0;
 static mut ROOT_SAVED: Option<Saved> = None;
-/// Identity of the running coroutine (0 = the root stack). The C API keys its
-/// per-coroutine jump buffers on it (compat7).
+/// Identity of the running coroutine (0 = the root stack).
 pub fn coro_current_id() -> usize {
     unsafe { CURRENT as usize }
 }
@@ -238,6 +288,37 @@ fn saved_of(c: *mut Coro) -> &'static mut Saved {
             &mut (*c).saved
         }
     }
+}
+
+pub(crate) fn trace_context() -> &'static mut crate::entry::TraceContext {
+    &mut saved_of(unsafe { CURRENT }).trace
+}
+
+/// Jump targets are opaque here. Only the C API interprets a buffer, and
+/// only while executing on the stack that owns it.
+pub fn coro_capi_push(buffer: *mut std::ffi::c_void) {
+    saved_of(unsafe { CURRENT }).capi_buffers.push(buffer);
+}
+pub fn coro_capi_pop(buffer: *mut std::ffi::c_void) {
+    let top = saved_of(unsafe { CURRENT }).capi_buffers.pop();
+    assert_eq!(top, Some(buffer));
+}
+pub fn coro_capi_top() -> Option<*mut std::ffi::c_void> {
+    saved_of(unsafe { CURRENT }).capi_buffers.last().copied()
+}
+pub fn coro_capi_depth() -> usize {
+    saved_of(unsafe { CURRENT }).capi_buffers.len()
+}
+pub fn coro_replace_protected_tag(value: Value) -> Value {
+    let current = unsafe { CURRENT };
+    if value.is_heap() {
+        if current.is_null() {
+            ROOTS_ONCE.call_once(|| jdruby_gc::add_root_provider(coro_roots));
+        } else {
+            wb(unsafe { (*current).owner }, value);
+        }
+    }
+    std::mem::replace(&mut saved_of(current).protected_tag, value)
 }
 
 /// Switch from the running context `from` to `to`, passing `arg`.
@@ -336,9 +417,12 @@ extern "C" fn coro_main(c: *mut Coro) -> ! {
 /// GC roots: the running coroutine and its resumer chain stay alive even if
 /// no Ruby reference remains (their stacks are in use).
 unsafe fn coro_roots(v: &mut Visitor) {
-    if !CURRENT.is_null() {
-        // the root context is parked (its builtin temps/roots, iterations)
-        if let Some(s) = (*(&raw const ROOT_SAVED)).as_ref() {
+    if let Some(s) = (*(&raw const ROOT_SAVED)).as_ref() {
+        if CURRENT.is_null() {
+            // The root stack can have a pending C tag before the first Fiber.
+            v.visit_value(s.protected_tag);
+        } else {
+            // The root context is parked (builtin temps/roots, iterations).
             s.visit(v);
         }
     }
@@ -350,16 +434,53 @@ unsafe fn coro_roots(v: &mut Visitor) {
 }
 static ROOTS_ONCE: std::sync::Once = std::sync::Once::new();
 
+/// Ruby allocates the Fiber wrapper before invoking #initialize, which
+/// subclasses may override. No coroutine stack exists until super runs.
+struct EmptyFiber;
+impl Payload for EmptyFiber {}
+pub fn coro_alloc(class: Value) -> Value {
+    typed_new(class, Kind::Fiber, Box::new(EmptyFiber))
+}
+
 /// New coroutine object of class `class` (Kind::Fiber) running `f(th, data, arg)`.
 pub fn coro_new(class: Value, f: CoroFn, data: Value) -> Value {
+    coro_try_new(class, f, data).expect("cannot allocate a coroutine stack")
+}
+pub(crate) fn coro_try_new(class: Value, f: CoroFn, data: Value) -> Option<Value> {
+    let v = coro_alloc(class);
+    let coro = new_stack(v, f, data)?;
+    rtyped(v).p = Some(Box::new(coro));
+    wb(v, data);
+    Some(v)
+}
+
+/// Install a stack only on an uninitialized wrapper. In particular, never
+/// replace a running, parked or terminated coroutine's native context.
+pub fn coro_initialize(th: &mut Thread, v: Value, f: CoroFn, data: Value) -> R<()> {
+    if !is_kind(v, Kind::Fiber) || typed::<EmptyFiber>(v).is_none() {
+        return Err(th.runtime_error("cannot initialize twice"));
+    }
+    let Some(coro) = new_stack(v, f, data) else {
+        return Err(fiber_error(th, "can't allocate fiber stack"));
+    };
+    rtyped(v).p = Some(Box::new(coro));
+    wb(v, data);
+    Ok(())
+}
+fn new_stack(owner: Value, f: CoroFn, data: Value) -> Option<Coro> {
     ROOTS_ONCE.call_once(|| jdruby_gc::add_root_provider(coro_roots));
     let size = stack_size();
+    if size > isize::MAX as usize {
+        return None;
+    }
     let lo = unsafe { mmap(std::ptr::null_mut(), size, PROT_RW, MAP_FLAGS, -1, 0) };
     if lo.is_null() || lo as isize == -1 {
-        eprintln!("jdruby: cannot allocate a fiber stack");
-        std::process::abort();
+        return None;
     }
-    unsafe { mprotect(lo, GUARD, PROT_NONE) };
+    if unsafe { mprotect(lo, GUARD, PROT_NONE) } != 0 {
+        unsafe { munmap(lo, size) };
+        return None;
+    }
     let lo = lo as usize;
     let top = (lo + size) & !15;
     // initial frame: jd_coro_switch "returns" into jd_coro_boot with arg = coro
@@ -387,25 +508,23 @@ pub fn coro_new(class: Value, f: CoroFn, data: Value) -> Value {
             *w.add(11) = jd_coro_boot as usize as u64; // x30
         }
     }
-    let coro = Coro {
+    Some(Coro {
         stack_lo: lo,
         stack_size: size,
         sp,
         state: CoroState::Created,
         f,
         data,
+        thread_result: None,
         transfer: Value::NIL,
         failed: false,
         resumer: std::ptr::null_mut(),
         parked: std::ptr::null_mut(),
-        owner: Value::NIL,
+        owner,
         locals: Value::NIL,
+        ractor_id: current_ractor_id(),
         saved: Saved::new(std::ptr::null_mut(), lo + GUARD + (32 << 10)),
-    };
-    let v = typed_new(class, Kind::Fiber, Box::new(coro));
-    let c = coro_payload(v).unwrap();
-    c.owner = v;
-    v
+    })
 }
 pub fn coro_payload(v: Value) -> Option<&'static mut Coro> {
     if is_kind(v, Kind::Fiber) { typed::<Coro>(v) } else { None }
@@ -415,7 +534,25 @@ pub fn coro_saved_frame(v: Value) -> *mut Frame {
     if v == coro_current() {
         return std::ptr::null_mut();
     }
-    coro_payload(v).map_or(std::ptr::null_mut(), |c| c.saved.frame)
+    if v.is_nil() {
+        return unsafe { (*(&raw const ROOT_SAVED)).as_ref().map_or(std::ptr::null_mut(), |s| s.frame) };
+    }
+    coro_payload(v).filter(|c| c.state == CoroState::Suspended).map_or(std::ptr::null_mut(), |c| c.saved.frame)
+}
+/// An inactive thread may have yielded to the scheduler from a nested
+/// fiber. Its parked context is kept alive by Coro::trace.
+pub(crate) fn coro_parked(v: Value) -> Option<Value> {
+    let parked = coro_payload(v)?.parked;
+    if parked.is_null() { None } else { Some(unsafe { (*parked).owner }) }
+}
+/// The scheduler's driver may itself be a fiber of the main thread.
+/// Only live resumer chains have rooted resumer pointers.
+pub(crate) fn coro_driver(v: Value) -> Value {
+    if !coro_in_chain(v) {
+        return Value::NIL;
+    }
+    let driver = coro_payload(v).unwrap().resumer;
+    if driver.is_null() { Value::NIL } else { unsafe { (*driver).owner } }
 }
 pub fn coro_alive(v: Value) -> bool {
     coro_payload(v).is_some_and(|c| c.state != CoroState::Done)
@@ -441,6 +578,11 @@ pub fn coro_in_chain(v: Value) -> bool {
 pub fn coro_current() -> Value {
     let c = unsafe { CURRENT };
     if c.is_null() { Value::NIL } else { unsafe { (*c).owner } }
+}
+#[inline]
+pub fn current_ractor_id() -> usize {
+    let c = unsafe { CURRENT };
+    if c.is_null() { 1 } else { unsafe { (*c).ractor_id } }
 }
 fn fiber_error(th: &mut Thread, msg: &str) -> Exc {
     let cls = const_get_own(vm().c.object, intern("FiberError")).filter(|v| v.is_heap()).unwrap_or(vm().c.runtime_error);
@@ -489,7 +631,7 @@ pub fn coro_resume(th: &mut Thread, co: Value, arg: Value) -> R {
     let c = unsafe { &mut *cp };
     let v = c.transfer;
     if c.state == CoroState::Done {
-        c.transfer = Value::NIL;
+        c.finish();
         if c.failed {
             return Err(Exc);
         }

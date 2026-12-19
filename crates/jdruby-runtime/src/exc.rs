@@ -50,15 +50,13 @@ pub fn raise_value(th: &mut Thread, exc: Value) -> Exc {
             // read of the backtrace (`ivar_get` -> `bt_materialize`), most
             // rescued exceptions never are (JDRUBY_EAGER_BT=1: old way)
             let bt = if eager_bt() {
-                let bt = backtrace(th, 0);
-                let a = ary_new(Vec::with_capacity(bt.len()));
-                for l in bt {
-                    ary_push(a, str_from(l));
-                }
-                a
+                trace_strings(backtrace_records(th.head.frame, 0))
             } else {
                 bt_capture(th.head.frame)
             };
+            if ivar_defined(exc, sym::IV_BTLOC) {
+                ivar_remove(exc, sym::IV_BTLOC);
+            }
             ivar_set_raw(exc, sym::IV_BT, bt);
         }
         if !ivar_defined(exc, sym::IV_CAUSE) {
@@ -211,6 +209,49 @@ pub fn raise_conv(th: &mut Thread, v: Value, target: &str) -> Exc {
 }
 
 // ---- backtraces --------------------------------------------------------------
+static BACKTRACE_LIMIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+pub fn set_backtrace_limit(limit: i32) {
+    BACKTRACE_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn backtrace_limit() -> i32 {
+    BACKTRACE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// Keep the path used by __FILE__ independent from the canonical source
+// path, captured when opening the file and valid after chdir or unlink.
+// eval's filename is a display name and does not register a source.
+static SOURCE_PATHS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+pub fn register_source_path(file: &str) {
+    if file.is_empty() || matches!(file, "-e" | "-") {
+        return;
+    }
+    let path = canon(std::path::Path::new(file));
+    if std::path::Path::new(&path).is_absolute() {
+        SOURCE_PATHS.lock().unwrap_or_else(|e| e.into_inner()).insert(file.to_string(), path);
+    }
+}
+pub fn source_realpath(file: &str) -> Option<String> {
+    SOURCE_PATHS.lock().unwrap_or_else(|e| e.into_inner()).get(file).cloned()
+}
+
+/// The driver's embedded Ruby methods have genuine source locations for
+/// reflection. In a backtrace, like native builtins, they are attributed
+/// to the first Ruby call site. Match the source unit itself so eval with
+/// a matching filename cannot change how its frames are reported.
+static KERNEL_SOURCE: std::sync::atomic::AtomicPtr<StrRef> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+pub fn register_kernel_source(file: *const StrRef) {
+    KERNEL_SOURCE.store(file.cast_mut(), std::sync::atomic::Ordering::Relaxed);
+}
+#[inline]
+fn builtin_frame(meta: *const FuncMeta) -> bool {
+    if meta.is_null() {
+        return true;
+    }
+    let m = unsafe { &*meta };
+    m.kind == FuncKind::Method && !m.file.is_null() && m.file == KERNEL_SOURCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn meta_str(s: StrRef) -> String {
     if s.ptr.is_null() || s.len == 0 {
         return String::new();
@@ -227,7 +268,7 @@ pub fn meta_file(m: *const FuncMeta) -> String {
 /// `Foo#bar` / `Foo.bar` / `bar`.
 pub fn me_label(me: Value) -> String {
     let m = rme(me);
-    let name = sym_str(m.name);
+    let name = sym_str(m.orig_name);
     let owner = m.owner;
     if !owner.is_heap() {
         return name.into();
@@ -310,10 +351,10 @@ pub fn backtrace_site(th: &Thread) -> Option<String> {
     while !f.is_null() && guard < 100_000 {
         let fr = unsafe { &*f };
         if !bt_hidden(fr) {
-            if fr.meta.is_null() {
+            if builtin_frame(fr.meta) {
                 builtin = true;
             } else {
-                return Some(format!("{}:{}", meta_file(fr.meta), fr.line));
+                return Some(format!("{}:{}", meta_file(fr.meta), fr.line as i32));
             }
         }
         f = fr.prev;
@@ -327,40 +368,29 @@ pub fn backtrace(th: &Thread, skip: usize) -> Vec<String> {
 }
 /// Backtrace lines of the frame chain starting at `f` (e.g. a suspended thread's).
 pub fn backtrace_from(f: *mut Frame, skip: usize) -> Vec<String> {
-    let mut f = f;
+    backtrace_collect(f, skip, |l| l.line)
+}
+/// A formatted frame and whether its source was supplied to eval.
+pub struct TraceLine {
+    pub line: String,
+    pub evaluated: bool,
+}
+impl TraceLine {
+    fn new(line: String, meta: *const FuncMeta) -> Self {
+        let evaluated = !meta.is_null() && unsafe { (*meta).flags & FUNC_EVAL_SOURCE != 0 };
+        Self { line, evaluated }
+    }
+}
+pub fn backtrace_records(f: *mut Frame, skip: usize) -> Vec<TraceLine> {
+    backtrace_collect(f, skip, |l| l)
+}
+fn backtrace_collect<T>(fp: *mut Frame, skip: usize, map: impl Fn(TraceLine) -> T) -> Vec<T> {
     let mut out = Vec::new();
-    let mut pending_builtins: Vec<String> = Vec::new();
-    let mut guard = 0;
-    // `raise` itself never appears in the backtrace (CRuby behaviour)
-    if !f.is_null() {
-        let fr = unsafe { &*f };
-        if fr.meta.is_null() && is_internal(fr.data, INT_ME) && matches!(sym_str(rme(fr.data).name), "raise" | "fail" | "const_missing") {
-            f = fr.prev;
-        }
-    }
-    while !f.is_null() && guard < 100_000 {
-        let fr = unsafe { &*f };
-        if bt_hidden(fr) {
-            f = fr.prev;
-            guard += 1;
-            continue;
-        }
-        if fr.meta.is_null() {
-            pending_builtins.push(frame_label(fr));
-        } else {
-            let loc = format!("{}:{}", meta_file(fr.meta), fr.line);
-            for b in pending_builtins.drain(..) {
-                out.push(format!("{}:in '{}'", loc, b));
-            }
-            out.push(format!("{}:in '{}'", loc, frame_label(fr)));
-        }
-        f = fr.prev;
-        guard += 1;
-    }
-    for b in pending_builtins {
-        out.push(format!("<internal>:in '{}'", b));
-    }
-    out.into_iter().skip(skip).collect()
+    let _: Result<(), ()> = backtrace_walk(fp, skip, |l| {
+        out.push(map(l));
+        Ok(true)
+    });
+    out
 }
 /// Streams the backtrace lines of the current frame chain, innermost first,
 /// after skipping `skip` (same lines as `backtrace`): `f` returns false to
@@ -368,13 +398,15 @@ pub fn backtrace_from(f: *mut Frame, skip: usize) -> Vec<String> {
 /// with an early `return`, ActiveSupport's BacktraceCleaner per SQL query).
 /// `f` may run Ruby code: only frames below the current one are walked.
 pub fn backtrace_each<E>(th: &Thread, skip: usize, mut f: impl FnMut(String) -> Result<bool, E>) -> Result<(), E> {
-    let mut fp = th.head.frame;
+    backtrace_walk(th.head.frame, skip, |l| f(l.line))
+}
+pub fn backtrace_walk<E>(mut fp: *mut Frame, skip: usize, mut f: impl FnMut(TraceLine) -> Result<bool, E>) -> Result<(), E> {
     let mut pending: Vec<String> = Vec::new();
     let mut guard = 0;
     let mut n = 0usize;
-    let mut emit = |l: String, n: &mut usize| -> Result<bool, E> {
+    let mut emit = |l: String, meta: *const FuncMeta, n: &mut usize| -> Result<bool, E> {
         *n += 1;
-        if *n <= skip { Ok(true) } else { f(l) }
+        if *n <= skip { Ok(true) } else { f(TraceLine::new(l, meta)) }
     };
     if !fp.is_null() {
         let fr = unsafe { &*fp };
@@ -386,16 +418,16 @@ pub fn backtrace_each<E>(th: &Thread, skip: usize, mut f: impl FnMut(String) -> 
         let fr = unsafe { &*fp };
         let prev = fr.prev;
         if !bt_hidden(fr) {
-            if fr.meta.is_null() {
+            if builtin_frame(fr.meta) {
                 pending.push(frame_label(fr));
             } else {
-                let loc = format!("{}:{}", meta_file(fr.meta), fr.line);
+                let loc = format!("{}:{}", meta_file(fr.meta), fr.line as i32);
                 for b in std::mem::take(&mut pending) {
-                    if !emit(format!("{}:in '{}'", loc, b), &mut n)? {
+                    if !emit(format!("{}:in '{}'", loc, b), fr.meta, &mut n)? {
                         return Ok(());
                     }
                 }
-                if !emit(format!("{}:in '{}'", loc, frame_label(fr)), &mut n)? {
+                if !emit(format!("{}:in '{}'", loc, frame_label(fr)), fr.meta, &mut n)? {
                     return Ok(());
                 }
             }
@@ -404,7 +436,7 @@ pub fn backtrace_each<E>(th: &Thread, skip: usize, mut f: impl FnMut(String) -> 
         guard += 1;
     }
     for b in pending {
-        if !emit(format!("<internal>:in '{}'", b), &mut n)? {
+        if !emit(format!("<internal>:in '{}'", b), std::ptr::null(), &mut n)? {
             return Ok(());
         }
     }
@@ -559,25 +591,48 @@ fn bt_label(r: &[u64]) -> String {
 }
 /// Lines of a raw backtrace (same output as `backtrace_from`).
 pub fn bt_lines(raw: Value) -> Vec<String> {
+    bt_records(raw).into_iter().map(|l| l.line).collect()
+}
+fn bt_records(raw: Value) -> Vec<TraceLine> {
     let n = unsafe { *((raw.as_ptr() as *const u8).add(16) as *const u64) } as usize;
     let d = unsafe { std::slice::from_raw_parts((raw.as_ptr() as *const u8).add(BT_DATA_OFFSET) as *const u64, n * BT_WORDS) };
     let mut out = Vec::with_capacity(n);
     let mut pending: Vec<String> = Vec::new();
     for r in d.chunks_exact(BT_WORDS) {
-        if r[0] == 0 {
+        if builtin_frame(r[0] as *const FuncMeta) {
             pending.push(bt_label(r));
         } else {
-            let loc = format!("{}:{}", meta_file(r[0] as *const FuncMeta), r[1] as u32);
+            let meta = r[0] as *const FuncMeta;
+            let loc = format!("{}:{}", meta_file(meta), r[1] as i32);
             for b in pending.drain(..) {
-                out.push(format!("{}:in '{}'", loc, b));
+                out.push(TraceLine::new(format!("{}:in '{}'", loc, b), meta));
             }
-            out.push(format!("{}:in '{}'", loc, bt_label(r)));
+            out.push(TraceLine::new(format!("{}:in '{}'", loc, bt_label(r)), meta));
         }
     }
     for b in pending {
-        out.push(format!("<internal>:in '{}'", b));
+        out.push(TraceLine::new(format!("<internal>:in '{}'", b), std::ptr::null()));
     }
     out
+}
+// Keep the eval marker off the interned line text shared by Locations.
+// Only the lazily materialized exception strings need to carry it until
+// Exception#backtrace_locations is first read.
+pub fn evaluated_line_key() -> Value {
+    static KEY: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| intern("__eval_source"))
+}
+fn trace_strings(lines: Vec<TraceLine>) -> Value {
+    let _g = root_scope();
+    let a = root(ary_new(Vec::with_capacity(lines.len())));
+    for line in lines {
+        let s = str_from(line.line);
+        ary_push(a, s);
+        if line.evaluated {
+            ivar_set_raw(s, evaluated_line_key(), Value::TRUE);
+        }
+    }
+    a
 }
 /// `IV_BT` value `bt` of `exc` as read by Ruby: a raw record becomes the
 /// Array of Strings (stored back, so it is built once).
@@ -587,11 +642,7 @@ pub fn bt_materialize(exc: Value, bt: Value) -> Value {
     }
     let _g = root_scope();
     root_all(&[exc, bt]);
-    let lines = bt_lines(bt);
-    let a = ary_new(Vec::with_capacity(lines.len()));
-    for l in lines {
-        ary_push(a, str_from(l));
-    }
+    let a = trace_strings(bt_records(bt));
     ivar_set_raw(exc, sym::IV_BT, a);
     a
 }
@@ -631,6 +682,22 @@ fn frame_live(th: &Thread, target: *mut Frame) -> bool {
             return true;
         }
         f = unsafe { (*f).prev };
+    }
+    false
+}
+fn unexpected_return(th: &mut Thread, val: Value) -> Exc {
+    let e = exc_new(vm().c.local_jump_error, "unexpected return");
+    ivar_set_raw(e, sym::IV_REASON, intern("return"));
+    ivar_set_raw(e, sym::IV_VALUE, val);
+    raise_value(th, e)
+}
+fn active_lambda(th: &Thread, lambda: Value) -> bool {
+    let mut f = th.head.frame;
+    while let Some(frame) = unsafe { f.as_ref() } {
+        if frame.data == lambda {
+            return true;
+        }
+        f = frame.prev;
     }
     false
 }
@@ -683,16 +750,43 @@ pub fn do_throw(th: &mut Thread, fr: *mut Frame, kind: u64, val: Value) -> Exc {
             if p.lambda {
                 (fr, data)
             } else if p.home_lambda.truthy() {
+                if !active_lambda(th, p.home_lambda) {
+                    return unexpected_return(th, val);
+                }
                 (std::ptr::null_mut(), p.home_lambda)
             } else {
                 if !p.home.is_null() && !frame_live(th, p.home) {
-                    let e = exc_new(vm().c.local_jump_error, "unexpected return");
-                    ivar_set_raw(e, sym::IV_REASON, intern("return"));
-                    ivar_set_raw(e, sym::IV_VALUE, val);
-                    return raise_value(th, e);
+                    return unexpected_return(th, val);
+                }
+                let home = unsafe { p.home.as_ref() };
+                let home_kind = home.and_then(|h| unsafe { h.meta.as_ref() }).map(|m| m.kind);
+                // A return in string eval leaves the method where its
+                // binding was created, with the same liveness rules as a Proc.
+                let eval = !fr.is_null() && !unsafe { (*fr).meta }.is_null() && unsafe { (*(*fr).meta).kind } == FuncKind::Eval;
+                let top = eval && home_kind == Some(FuncKind::Top) && binding_payload(p.extra).is_some_and(|b| b.top_level_return && b.svar == p.home);
+                if home_kind == Some(FuncKind::ClassBody) || eval && !top && (home_kind != Some(FuncKind::Method) || frame_me(p.home) != p.home_me) {
+                    return unexpected_return(th, val);
                 }
                 (p.home, Value::NIL)
             }
+        }
+        (THROW_RETURN, None) if !fr.is_null() => {
+            // An explicit return from a singleton class body is legal and
+            // exits the enclosing method. Other class bodies reject it.
+            let mut parent = unsafe { (*fr).prev };
+            while let Some(f) = unsafe { parent.as_ref() } {
+                if !f.meta.is_null() && unsafe { (*f.meta).kind } != FuncKind::ClassBody {
+                    break;
+                }
+                parent = f.prev;
+            }
+            let Some(f) = (unsafe { parent.as_ref() }) else {
+                return unexpected_return(th, val);
+            };
+            if is_proc(f.data) {
+                return do_throw(th, parent, kind, val);
+            }
+            (parent, Value::NIL)
         }
         _ => (fr, Value::NIL),
     };
@@ -722,6 +816,28 @@ pub fn exc_message(th: &mut Thread, e: Value) -> String {
         }
     }
 }
+/// Write the caller frames in display order. The first location is part
+/// of the message. CRuby abbreviates only when at least two frames would
+/// be omitted, and always retains the complete Exception#backtrace.
+pub fn append_backtrace(out: &mut String, lines: &[String], bottom: bool) {
+    let rest = lines.get(1..).unwrap_or_default();
+    let limit = backtrace_limit();
+    let shown = if limit >= 0 && rest.len() > limit as usize + 1 { limit as usize } else { rest.len() };
+    if bottom {
+        let w = lines.len().to_string().len();
+        for (i, l) in rest.iter().enumerate().rev().take(shown) {
+            out.push_str(&format!("\t{:>w$}: from {}\n", i + 1, l, w = w));
+        }
+    } else {
+        for l in &rest[..shown] {
+            out.push_str(&format!("\tfrom {}\n", l));
+        }
+    }
+    if shown < rest.len() {
+        out.push_str(&format!("\t ... {} levels...\n", rest.len() - shown));
+    }
+}
+
 /// CRuby-format report (`file:line:in 'm': msg (Class)` + `from` lines).
 pub fn format_exception(th: &mut Thread, e: Value) -> String {
     let cls = class_name(obj_class(e));
@@ -744,9 +860,7 @@ pub fn format_exception(th: &mut Thread, e: Value) -> String {
             out.push('\n');
         }
     }
-    for l in lines.iter().skip(1) {
-        out.push_str(&format!("\tfrom {}\n", l));
-    }
+    append_backtrace(&mut out, &lines, false);
     let cause = ivar_get(e, sym::IV_CAUSE);
     if is_exception(cause) && cause != e {
         let c = format_exception(th, cause);

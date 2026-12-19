@@ -37,6 +37,73 @@ fn eval_str(v: Value) -> String {
 }
 
 #[test]
+fn io_alias_cannot_close_a_replacement_descriptor() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _th = th();
+    let _roots = root_scope();
+    let file = vm().c.file;
+    let io = vm().c.io;
+    let path = root(s("/dev/null"));
+    let mode = root(s("r+"));
+    let original = root(send(file, "open", &[path, mode]));
+    let fd = send(original, "fileno", &[]);
+    let alias = root(send(io, "for_fd", &[fd]));
+    let other = root(send(io, "for_fd", &[fd]));
+    send(alias, "close", &[]);
+    let replacement = root(send(file, "open", &[path, mode]));
+    assert_eq!(send(replacement, "fileno", &[]), fd);
+    // Even an identical file and fd number belong to a new generation.
+    send(original, "close", &[]);
+    send(other, "close", &[]);
+    assert_eq!(send(replacement, "syswrite", &[s("x")]), i(1));
+    send(replacement, "close", &[]);
+
+    let owner = root(send(file, "open", &[path, mode]));
+    let alias = root(send(io, "for_fd", &[send(owner, "fileno", &[])]));
+    send(owner, "autoclose=", &[Value::FALSE]);
+    send(owner, "close", &[]);
+    assert_eq!(send(alias, "syswrite", &[s("x")]), i(1));
+    send(alias, "close", &[]);
+}
+
+#[test]
+fn tls_reopen_detaches_the_old_handle() {
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let th = th();
+    let _roots = root_scope();
+    crate::tls::define(th).unwrap();
+    let tls = const_get_own(vm().c.object, intern("JDTLS")).unwrap();
+    let pair = || {
+        let (a, b) = UnixStream::pair().unwrap();
+        let io = root(crate::io::new_io_fd(vm().c.io, a.into_raw_fd(), true, true, None));
+        crate::io::io(io).unwrap().own_descriptors();
+        (io, b)
+    };
+    let (socket, _peer) = pair();
+    let (replacement, mut other_peer) = pair();
+    let handle = root(send(tls, "new", &[socket, s("localhost"), Value::FALSE, Value::NIL, Value::NIL]));
+    assert_eq!(send(tls, "attached?", &[handle, socket]), Value::TRUE);
+    let fd = send(socket, "fileno", &[]);
+    send(socket, "reopen", &[replacement]);
+    assert_eq!(send(socket, "fileno", &[]), fd);
+    assert_eq!(send(tls, "attached?", &[handle, socket]), Value::FALSE);
+    assert_eq!(err_msg(tls, "handshake", &[handle, Value::TRUE]).0, "IOError");
+    send(tls, "close", &[handle]);
+    send(replacement, "close", &[]);
+    other_peer.set_nonblocking(true).unwrap();
+    let mut byte = [0u8];
+    use std::io::Read;
+    assert_eq!(other_peer.read(&mut byte).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(send(socket, "syswrite", &[s("x")]), i(1));
+    assert_eq!(other_peer.read(&mut byte).unwrap(), 1);
+    assert_eq!(&byte, b"x");
+    send(socket, "close", &[]);
+}
+
+#[test]
 fn inspect_formats() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let th = th();

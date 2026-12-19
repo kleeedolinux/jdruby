@@ -256,6 +256,8 @@ pub fn dst_of(i: &Inst) -> Result<Option<Reg>, ()> {
         }
         Yield { dst, .. } | MakeProc { dst, .. } | Array { dst, .. } | Splat { dst, .. } | Hash { dst, .. } => Some(*dst),
         Range { dst, .. } | StrConcat { dst, .. } | StrToSym { dst, .. } | Regexp { dst, .. } => Some(*dst),
+        RegexpOnceEnter { dst, .. } => Some(*dst),
+        RegexpOnceFinish { .. } => None,
         DefMethod { dst, .. } | DefSingletonMethod { dst, .. } | DefClass { dst, .. } | DefModule { dst, .. } => {
             Some(*dst)
         }
@@ -266,7 +268,7 @@ pub fn dst_of(i: &Inst) -> Result<Option<Reg>, ()> {
         BlockProc(d) | ExcTake(d) | PendingSave(d) | CatchBreak(d) => Some(*d),
         EnvSet { .. } | IvarSet { .. } | GvarSet { .. } | CvarSet { .. } | ConstSet { .. } | SpecialSet { .. } => None,
         ArrayPush { .. } | ArrayConcat { .. } | HashMerge { .. } | Alias { .. } | AliasDyn { .. } => None,
-        GvarAlias { .. } | Undef { .. } | ErrinfoSet { .. } | PendingRestore { .. } | Line(_) | Poll => None,
+        GvarAlias { .. } | Undef { .. } | ErrinfoSet { .. } | PendingRestore { .. } | Line(_) | Position(_) | Poll => None,
         #[allow(unreachable_patterns)]
         _ => return Err(()),
     })

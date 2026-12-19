@@ -32,7 +32,9 @@ pub const NREGS: usize = 16;
 pub struct Tlab {
     pub cursor: usize,
     pub limit: usize,
-    pub count: u64,
+    /// Single writer, sampled by other threads in GC.stat. Inline JIT
+    /// allocation also updates this aligned 64-bit word at offset 16.
+    pub count: AtomicU64,
     pub block: usize,
     pub next_line: usize,
     pub hole_start: usize,
@@ -48,6 +50,15 @@ pub struct Tlab {
     /// hole switch), added to `Stats::allocated_bytes` at the next locked
     /// slow path / retire.
     pub acc_bytes: usize,
+}
+
+impl Tlab {
+    /// Only called by the owner. Retirement runs under THREADS with
+    /// mutators stopped, so an atomic read-modify-write is unnecessary.
+    #[inline(always)]
+    pub fn note_alloc(&self) {
+        self.count.store(self.count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
 }
 
 #[repr(C)]

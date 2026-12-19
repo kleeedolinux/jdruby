@@ -13,6 +13,7 @@ IMPL="${1:?jd|cruby}"; MODE="${2:?boot|server|test}"
 W="${W:-$HOME/perf1/apps/$IMPL}"; APP="$W/app"; OUT="${OUT:-$W/runs}"; mkdir -p "$OUT"
 PORT="${PORT:-$((3600 + $$ % 300))}"
 CLIENT="${CLIENT:-$HOME/jdruby/ref/bin/ruby}"
+LOAD_SCRIPT="${LOAD_SCRIPT:-$(dirname "$0")/../../tools/rails_load.rb}"
 C="$HOME/cmp1"
 BIN="$(mktemp -d)"; trap 'rm -rf "$BIN"' EXIT
 case "$IMPL" in
@@ -70,12 +71,13 @@ case "$MODE" in
       begin; Net::HTTP.get_response(URI("http://127.0.0.1:#{ARGV[0]}/up")); rescue SystemCallError; raise if Time.now - t > 180; sleep 0.3; retry; end' "$PORT" || { echo "server did not come up"; kill $SP; exit 1; }
     # the server process itself (puma may exec; bin/rails runs in-process)
     hwm0=$(awk '/VmHWM/ {print $2}' /proc/$SP/status)
-    if [ "$WARM" != 0 ]; then timeout $((WARM + 60)) "$CLIENT" "$W/logs/load.rb" "$PORT" "$WARM" > "$OUT/warm.log" 2>&1; fi
+    if [ "$WARM" != 0 ]; then timeout $((WARM + 60)) "$CLIENT" "$LOAD_SCRIPT" "$PORT" "$WARM" > "$OUT/warm.log" 2>&1; fi
     hwmw=$(awk '/VmHWM/ {print $2}' /proc/$SP/status)
     PP=; snap
     if [ -n "${PERF:-}" ]; then sudo perf record $PO -p $SP -o "$PERF" -- sleep "$SECS" > "$OUT/perf.log" 2>&1 & PP=$!; fi
     l0=$(load)
-    timeout $((SECS + 60)) "$CLIENT" "$W/logs/load.rb" "$PORT" "$SECS" > "$OUT/load.log" 2>&1
+    timeout $((SECS + 60)) "$CLIENT" "$LOAD_SCRIPT" "$PORT" "$SECS" > "$OUT/load.log" 2>&1
+    grep '^latency ' "$OUT/load.log"
     [ -n "$PP" ] && wait $PP
     hwm1=$(awk '/VmHWM/ {print $2}' /proc/$SP/status); rss1=$(awk '/VmRSS/ {print $2}' /proc/$SP/status)
     snap

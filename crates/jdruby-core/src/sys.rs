@@ -218,8 +218,12 @@ pub fn cstr_b(s: &[u8]) -> CString {
 }
 /// Retries on EINTR. Returns -1 with errno set on error.
 pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
-    // let other green threads run while this fd has nothing to read
-    // (a nonblocking fd, as used by read_nonblock, must not wait)
+    read_fd_timeout(fd, buf, -1)
+}
+
+/// A blocking Ruby read must wait even when the descriptor has O_NONBLOCK.
+/// IO#read_nonblock instead requests a single syscall through read_once.
+pub fn read_fd_timeout(fd: i32, buf: &mut [u8], timeout_ms: i32) -> isize {
     // A socket that can never become readable (listening or unconnected) fails at once
     // with ENOTCONN in CRuby; poll(2) would wait forever (net-ftp's
     // `sock.read rescue nil` on its data-port listener).
@@ -230,10 +234,22 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
             return -1;
         }
     }
-    if !buf.is_empty() && unsafe { fcntl(fd, F_GETFL) } & O_NONBLOCK == 0 && wait_fd_sched_r(fd, POLLIN, -1).is_err() {
-        set_errno(E_SCHED);
-        return -1;
+    let mut wait = !buf.is_empty() && unsafe { fcntl(fd, F_GETFL) } & O_NONBLOCK == 0;
+    loop {
+        if wait {
+            if let Err(e) = wait_io(fd, POLLIN, timeout_ms) {
+                set_errno(e);
+                return -1;
+            }
+        }
+        let n = read_once(fd, buf);
+        if n >= 0 || errno() != libc::EAGAIN {
+            return n;
+        }
+        wait = true;
     }
+}
+pub fn read_once(fd: i32, buf: &mut [u8]) -> isize {
     loop {
         let n = unsafe { read(fd, buf.as_mut_ptr(), buf.len()) };
         if n < 0 && errno() == 4 {
@@ -243,19 +259,28 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
     }
 }
 /// Writes everything (loops on partial writes / EINTR). Err(errno) on failure.
-pub fn write_all_fd(fd: i32, mut b: &[u8]) -> Result<(), i32> {
+pub fn write_all_fd(fd: i32, b: &[u8]) -> Result<(), i32> {
+    write_all_timeout(fd, b, -1)
+}
+pub fn write_all_timeout(fd: i32, mut b: &[u8], timeout_ms: i32) -> Result<(), i32> {
+    write_pending(fd, &mut b, timeout_ms)
+}
+/// Shrink the remaining slice after each successful write. A failed IO#flush
+/// can then resume at the first unwritten byte, even after a scheduler wait.
+pub(crate) fn write_pending(fd: i32, b: &mut &[u8], timeout_ms: i32) -> Result<(), i32> {
     // A blocking pipe/socket/tty whose buffer is full would block the OS thread, i.e.
     // every green thread (a writer thread feeding a reader in the main thread deadlocked:
     // rack spec_multipart). Wait for POLLOUT in the scheduler and write at most PIPE_BUF
-    // bytes per call (atomic, cannot block once POLLOUT is reported). Regular files and
-    // small writes go straight through. Only FIFOs: a datagram socket must get the whole
+    // bytes per call (atomic, cannot block once POLLOUT is reported). Regular files
+    // go straight through. Only FIFOs: a datagram socket must get the whole
     // message in one call (EMSGSIZE), and regular files never block.
-    let stream = b.len() > 4096 && unsafe { fcntl(fd, F_GETFL) } & O_NONBLOCK == 0 && stat_fd(fd).is_ok_and(|s| s.mode & 0o170000 == 0o010000);
+    let blocking = unsafe { fcntl(fd, F_GETFL) } & O_NONBLOCK == 0;
+    let stream = blocking && stat_fd(fd).is_ok_and(|s| s.mode & 0o170000 == 0o010000);
     // A blocking SOCK_STREAM socket: send(MSG_DONTWAIT) and wait for POLLOUT in the scheduler
     // when the peer's window is full (CRuby sockets are nonblocking + wait): a writer thread
     // looping `socket.write` blocked the OS thread, i.e. every thread (puma
     // test_shutdown_body_timeout_bounds_many_streamed_chunked_bodies hung).
-    if unsafe { fcntl(fd, F_GETFL) } & O_NONBLOCK == 0 && stream_socket(fd) {
+    if blocking && stream_socket(fd) {
         while !b.is_empty() {
             let n = unsafe { libc::send(fd, b.as_ptr() as *const _, b.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
             if n < 0 {
@@ -264,22 +289,19 @@ pub fn write_all_fd(fd: i32, mut b: &[u8]) -> Result<(), i32> {
                     continue;
                 }
                 if e == 11 {
-                    if wait_fd_sched_r(fd, POLLOUT, -1).is_err() {
-                        return Err(E_SCHED);
-                    }
+                    wait_io(fd, POLLOUT, timeout_ms)?;
                     continue;
                 }
                 return Err(e);
             }
-            b = &b[n as usize..];
+            if n == 0 { return Err(libc::EIO); }
+            *b = &b[n as usize..];
         }
         return Ok(());
     }
     while !b.is_empty() {
         let len = if stream {
-            if wait_fd_sched_r(fd, POLLOUT, -1).is_err() {
-                return Err(E_SCHED);
-            }
+            wait_io(fd, POLLOUT, timeout_ms)?;
             b.len().min(4096)
         } else {
             b.len()
@@ -292,14 +314,13 @@ pub fn write_all_fd(fd: i32, mut b: &[u8]) -> Result<(), i32> {
             }
             if e == 11 {
                 // nonblocking fd: wait until writable
-                if wait_fd_sched_r(fd, POLLOUT, -1).is_err() {
-                    return Err(E_SCHED);
-                }
+                wait_io(fd, POLLOUT, timeout_ms)?;
                 continue;
             }
             return Err(e);
         }
-        b = &b[n as usize..];
+        if n == 0 { return Err(libc::EIO); }
+        *b = &b[n as usize..];
     }
     Ok(())
 }
@@ -316,6 +337,9 @@ pub fn fd_plain(fd: i32) -> bool {
 /// The plain loop of [`write_all_fd`] (partial writes, EINTR, EAGAIN on a
 /// nonblocking fd) for an fd [`fd_plain`] accepted.
 pub fn write_all_plain(fd: i32, mut b: &[u8]) -> Result<(), i32> {
+    write_pending_plain(fd, &mut b, -1)
+}
+pub(crate) fn write_pending_plain(fd: i32, b: &mut &[u8], timeout_ms: i32) -> Result<(), i32> {
     while !b.is_empty() {
         let n = unsafe { write(fd, b.as_ptr(), b.len()) };
         if n < 0 {
@@ -324,14 +348,13 @@ pub fn write_all_plain(fd: i32, mut b: &[u8]) -> Result<(), i32> {
                 continue;
             }
             if e == 11 {
-                if wait_fd_sched_r(fd, POLLOUT, -1).is_err() {
-                    return Err(E_SCHED);
-                }
+                wait_io(fd, POLLOUT, timeout_ms)?;
                 continue;
             }
             return Err(e);
         }
-        b = &b[n as usize..];
+        if n == 0 { return Err(libc::EIO); }
+        *b = &b[n as usize..];
     }
     Ok(())
 }
@@ -367,6 +390,17 @@ pub fn wait_fd_sched_r(fd: i32, ev: i16, timeout_ms: i32) -> Result<i16, ()> {
 }
 /// errno value meaning "interrupted by a pending Ruby exception" (E_SCHED)
 pub const E_SCHED: i32 = 0x7fff_0001;
+pub const E_READ_TIMEOUT: i32 = 0x7fff_0002;
+pub const E_WRITE_TIMEOUT: i32 = 0x7fff_0003;
+pub fn wait_io(fd: i32, ev: i16, timeout_ms: i32) -> Result<(), i32> {
+    match wait_fd_sched_r(fd, ev, timeout_ms) {
+        Err(()) => Err(E_SCHED),
+        Ok(0) if timeout_ms < 0 => Err(libc::EAGAIN),
+        Ok(0) if ev == POLLIN => Err(E_READ_TIMEOUT),
+        Ok(0) => Err(E_WRITE_TIMEOUT),
+        Ok(_) => Ok(()),
+    }
+}
 /// Re-raise the exception that interrupted a scheduler wait.
 pub fn sched_raise(_th: &mut jdruby_runtime::Thread) -> jdruby_runtime::Exc {
     jdruby_runtime::Exc
@@ -374,16 +408,6 @@ pub fn sched_raise(_th: &mut jdruby_runtime::Thread) -> jdruby_runtime::Exc {
 /// wait_fd_sched_r for builtins: an interruption becomes the Ruby exception.
 pub fn wait_fd_th(th: &mut jdruby_runtime::Thread, fd: i32, ev: i16, timeout_ms: i32) -> Result<i16, jdruby_runtime::Exc> {
     wait_fd_sched_r(fd, ev, timeout_ms).map_err(|_| sched_raise(th))
-}
-/// Old interface: interruptions are dropped (the wait finishes blocking).
-pub fn wait_fd_sched(fd: i32, ev: i16, timeout_ms: i32) -> i16 {
-    match wait_fd_sched_r(fd, ev, timeout_ms) {
-        Ok(r) => r,
-        Err(()) => {
-            jdruby_runtime::main_thread().head.pending = jdruby_runtime::Value::NIL;
-            wait_fd(fd, ev, timeout_ms)
-        }
-    }
 }
 pub fn set_nonblock(fd: i32, on: bool) {
     unsafe {
@@ -402,8 +426,12 @@ pub fn set_cloexec(fd: i32, on: bool) {
     }
 }
 pub fn stat_path(p: &str, follow: bool) -> Result<stat_t, i32> {
+    stat_path_bytes(p.as_bytes(), follow)
+}
+pub fn stat_path_bytes(p: &[u8], follow: bool) -> Result<stat_t, i32> {
     // embedded files of an AOT executable (jdruby_runtime::vfs, cg18)
-    if jdruby_runtime::vfs::active() && p.starts_with(jdruby_runtime::vfs::PREFIX.trim_end_matches('/')) {
+    if jdruby_runtime::vfs::active() && p.starts_with(jdruby_runtime::vfs::PREFIX.trim_end_matches('/').as_bytes()) {
+        let p = std::str::from_utf8(p).map_err(|_| libc::ENOENT)?;
         let mut st = stat_t::default();
         match jdruby_runtime::vfs::kind(p) {
             Some(true) => st.mode = 0o040555,
@@ -417,7 +445,7 @@ pub fn stat_path(p: &str, follow: bool) -> Result<stat_t, i32> {
         st.blksize = 4096;
         return Ok(st);
     }
-    let c = cstr(p);
+    let c = cstr_b(p);
     let mut st = stat_t::default();
     let r = unsafe { if follow { stat(c.as_ptr(), &mut st) } else { lstat(c.as_ptr(), &mut st) } };
     if r < 0 { Err(errno()) } else { Ok(st) }
@@ -470,7 +498,7 @@ pub fn errno_name(code: i32) -> Option<&'static str> {
 pub const SIGNALS: &[(&str, i32)] = &[
     ("EXIT", 0), ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ILL", 4), ("TRAP", 5), ("ABRT", 6), ("IOT", 6),
     ("BUS", 7), ("FPE", 8), ("KILL", 9), ("USR1", 10), ("SEGV", 11), ("USR2", 12), ("PIPE", 13),
-    ("ALRM", 14), ("TERM", 15), ("STKFLT", 16), ("CHLD", 17), ("CLD", 17), ("CONT", 18), ("STOP", 19),
+    ("ALRM", 14), ("TERM", 15), ("CHLD", 17), ("CLD", 17), ("CONT", 18), ("STOP", 19),
     ("TSTP", 20), ("TTIN", 21), ("TTOU", 22), ("URG", 23), ("XCPU", 24), ("XFSZ", 25), ("VTALRM", 26),
     ("PROF", 27), ("WINCH", 28), ("IO", 29), ("POLL", 29), ("PWR", 30), ("SYS", 31),
 ];

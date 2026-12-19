@@ -28,3 +28,6 @@ jdruby-native.workspace = true
 jdruby-capi.workspace = true
 jdruby-interp = { path = "../jdruby-interp" }
 mimalloc = { version = "0.1", default-features = false }
+
+[build-dependencies]
+cc = "1"

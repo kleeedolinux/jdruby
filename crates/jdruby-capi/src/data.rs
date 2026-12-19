@@ -17,7 +17,7 @@ use crate::jmp::raise;
 use crate::*;
 use jdruby_gc::Visitor;
 use jdruby_runtime::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void};
 
 #[repr(C)]
@@ -63,19 +63,25 @@ static mut VISITOR: *mut Visitor = std::ptr::null_mut();
 static mut UNPROTECTED: Option<HashSet<u64>> = None;
 static mut ADDRS: Vec<*mut Value> = Vec::new();
 static mut MARK_OBJS: Vec<Value> = Vec::new();
+// A first assignment can allocate the Ractor's storage. Its pointer
+// may already be the only owner of Ruby objects in the C extension.
+static mut PENDING_RACTOR_MARK: Option<(DataCallback, *mut c_void)> = None;
 
 fn unprotected() -> &'static mut HashSet<u64> {
     unsafe { UNPROTECTED.get_or_insert_with(HashSet::new) }
 }
 
+type DataCallback = unsafe extern "C" fn(*mut c_void);
+
+unsafe fn mark_with(f: DataCallback, ptr: *mut c_void, v: &mut Visitor) {
+    let prev = VISITOR;
+    VISITOR = v;
+    f(ptr);
+    VISITOR = prev;
+}
 unsafe fn run_mark(d: &CData, v: &mut Visitor) {
-    if let Some(m) = d.mark {
-        if !d.data.is_null() {
-            let prev = VISITOR;
-            VISITOR = v;
-            m(d.data);
-            VISITOR = prev;
-        }
+    if let Some(f) = d.mark.filter(|_| !d.data.is_null()) {
+        mark_with(f, d.data, v);
     }
 }
 
@@ -123,6 +129,9 @@ impl Drop for CData {
 }
 
 unsafe fn roots(v: &mut Visitor) {
+    if let Some((mark, ptr)) = PENDING_RACTOR_MARK {
+        mark_with(mark, ptr, v);
+    }
     for &p in ADDRS.iter() {
         let x = *p;
         if x.is_heap() && jdruby_gc::is_heap_object(x.0) {
@@ -142,6 +151,8 @@ unsafe fn roots(v: &mut Visitor) {
                 let a: &dyn std::any::Any = &**p;
                 if let Some(d) = a.downcast_ref::<CData>() {
                     run_mark(d, v);
+                } else if let Some(locals) = a.downcast_ref::<RactorLocals>() {
+                    locals.mark_pointers(v);
                 }
             }
         }
@@ -150,6 +161,141 @@ unsafe fn roots(v: &mut Visitor) {
 
 pub fn init_gc() {
     jdruby_gc::add_root_provider(roots);
+}
+
+// Ractor-local C storage. All threads of a Ractor share the same Ruby
+// Thread.main. A hidden, traced payload on that thread also works before
+// Ruby's Ractor class has been loaded. Keys contain no Ruby references.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RactorStorageType {
+    mark: Option<DataCallback>,
+    free: Option<DataCallback>,
+}
+#[no_mangle]
+pub static rb_ractor_local_storage_type_free: RactorStorageType = RactorStorageType { mark: None, free: Some(ruby_xfree) };
+
+pub struct RactorLocalKey {
+    id: usize,
+    ty: RactorStorageType,
+}
+#[derive(Clone, Copy)]
+enum RactorLocal {
+    Ruby(Value),
+    Pointer(*mut c_void, RactorStorageType),
+}
+#[derive(Default)]
+struct RactorLocals {
+    obj: u64,
+    slots: HashMap<usize, RactorLocal>,
+}
+impl RactorLocals {
+    // A C extension may store a young Ruby object in an old pointer
+    // without a write barrier. Revisit its mark callback on minor GCs.
+    unsafe fn mark_pointers(&self, v: &mut Visitor) {
+        for entry in self.slots.values() {
+            if let RactorLocal::Pointer(ptr, RactorStorageType { mark: Some(mark), .. }) = entry {
+                mark_with(*mark, *ptr, v);
+            }
+        }
+    }
+}
+impl Payload for RactorLocals {
+    fn trace(&mut self, v: &mut Visitor) {
+        for entry in self.slots.values_mut() {
+            if let RactorLocal::Ruby(value) = entry {
+                v.visit_slot(value);
+            }
+        }
+        unsafe { self.mark_pointers(v) }
+    }
+}
+impl Drop for RactorLocals {
+    fn drop(&mut self) {
+        unprotected().remove(&self.obj);
+        // Like CRuby, release only the last pointer assigned to each key.
+        // A caller replacing an earlier pointer owns the old allocation.
+        for entry in self.slots.values() {
+            if let RactorLocal::Pointer(ptr, RactorStorageType { free: Some(free), .. }) = entry {
+                unsafe { free(*ptr) }
+            }
+        }
+    }
+}
+unsafe fn ractor_local_get(k: *mut RactorLocalKey) -> Option<RactorLocal> {
+    let owner = crate::misc::rb_thread_main();
+    let obj = ivar_get(owner, intern("__ractor_native_storage"));
+    typed::<RactorLocals>(obj)?.slots.get(&(*k).id).copied()
+}
+unsafe fn ractor_local_set(k: *mut RactorLocalKey, entry: RactorLocal) {
+    let _g = root_scope();
+    let owner = root(crate::misc::rb_thread_main());
+    let slot = intern("__ractor_native_storage");
+    let mut obj = ivar_get(owner, slot);
+    if obj.is_nil() {
+        let previous = PENDING_RACTOR_MARK;
+        if let RactorLocal::Pointer(ptr, ty) = entry {
+            PENDING_RACTOR_MARK = ty.mark.map(|mark| (mark, ptr));
+        }
+        obj = root(typed_new(vm().c.object, Kind::Data, Box::<RactorLocals>::default()));
+        typed::<RactorLocals>(obj).unwrap().obj = obj.0;
+        ivar_set_raw(owner, slot, obj);
+        PENDING_RACTOR_MARK = previous;
+    }
+    let locals = typed::<RactorLocals>(obj).unwrap();
+    match entry {
+        RactorLocal::Ruby(value) => wb(obj, value),
+        RactorLocal::Pointer(_, ty) if ty.mark.is_some() => {
+            unprotected().insert(obj.0);
+        }
+        _ => {}
+    }
+    locals.slots.insert((*k).id, entry);
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_ractor_local_storage_ptr_newkey(ty: *const RactorStorageType) -> *mut RactorLocalKey {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_KEY: AtomicUsize = AtomicUsize::new(1);
+    let key = ruby_xmalloc(std::mem::size_of::<RactorLocalKey>()).cast::<RactorLocalKey>();
+    key.write(RactorLocalKey { id: NEXT_KEY.fetch_add(1, Ordering::Relaxed), ty: ty.as_ref().copied().unwrap_or_default() });
+    key
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_ractor_local_storage_ptr(k: *mut RactorLocalKey) -> *mut c_void {
+    match ractor_local_get(k) {
+        Some(RactorLocal::Pointer(ptr, _)) => ptr,
+        _ => std::ptr::null_mut(),
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_ractor_local_storage_ptr_set(k: *mut RactorLocalKey, ptr: *mut c_void) {
+    ractor_local_set(k, RactorLocal::Pointer(ptr, (*k).ty));
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_ractor_local_storage_value_newkey() -> *mut RactorLocalKey {
+    rb_ractor_local_storage_ptr_newkey(std::ptr::null())
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_ractor_local_storage_value(k: *mut RactorLocalKey) -> Value {
+    let mut value = Value::NIL;
+    rb_ractor_local_storage_value_lookup(k, &mut value);
+    value
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_ractor_local_storage_value_lookup(k: *mut RactorLocalKey, out: *mut Value) -> bool {
+    if let Some(RactorLocal::Ruby(value)) = ractor_local_get(k) {
+        if !out.is_null() {
+            *out = value;
+        }
+        true
+    } else {
+        false
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_ractor_local_storage_value_set(k: *mut RactorLocalKey, value: Value) {
+    let _g = root_scope();
+    ractor_local_set(k, RactorLocal::Ruby(root(value)));
 }
 
 extern "C" {
@@ -330,20 +476,22 @@ pub unsafe extern "C" fn rb_gc_location(v: Value) -> Value {
 #[no_mangle]
 pub unsafe extern "C" fn rb_gc() {
     jdruby_gc::collect(true);
+    if crate::misc::ruby_thread_has_gvl_p() != 0 {
+        if let Some(drain) = vm().hooks.drain_io { drain(); }
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_gc_start() -> Value {
-    jdruby_gc::collect(true);
+    rb_gc();
     Value::NIL
 }
-static mut GC_DISABLED: bool = false;
 #[no_mangle]
 pub unsafe extern "C" fn rb_gc_enable() -> Value {
-    Value::from_bool(std::mem::replace(&mut GC_DISABLED, false))
+    Value::from_bool(jdruby_gc::set_disabled(false))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_gc_disable() -> Value {
-    Value::from_bool(std::mem::replace(&mut GC_DISABLED, true))
+    Value::from_bool(jdruby_gc::set_disabled(true))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_gc_count() -> usize {

@@ -16,7 +16,10 @@
 //! 1290            list state (u8): free / recyclable / none (see `list_state`)
 //! 1291            evacuation candidate flag (u8), only during a full cycle
 //! 1292            live bytes at the last sweep (u32), picks candidates
-//! 1296  .. 1360   unused (former age-2 bits)
+//! 1296  .. 1328   one bit per line with a possible finalizer
+//! 1328            aged flag (survivor with a deferred header update)
+//! 1330  .. 1340   object counts by size (u16 each, updated with end bits)
+//! 1340            size classes ever stored here, one bit per class
 //! 1408  .. 1920   mark bitmap: bit g set <=> the object starting at g has
 //!                 `GC_MARK` (mirror of the header bit, set by `Visitor::mark`,
 //!                 cleared with the header bits at a full collection)
@@ -51,10 +54,33 @@ pub const OFF_END_BM: usize = 768;
 pub const OFF_YOUNG: usize = 1280;
 pub const OFF_FREE_LINES: usize = 1284;
 pub const OFF_FIN: usize = 1288;
+pub const OFF_FIN_LINES: usize = 1296;
+const OFF_AGED: usize = 1328;
+const OFF_COUNTS: usize = 1330;
 pub const OFF_MARK_BM: usize = 1408;
 pub const META_LINES: usize = 15;
 pub const DATA_START: usize = META_LINES * LINE_SIZE;
 pub const USABLE_LINES: usize = LINES - META_LINES;
+
+// These constants are also consumed by raw loads, bitmap masks and the
+// JIT allocator. Reject overlapping or unaligned layouts at compile time.
+const _: () = {
+    let bitmap = BLOCK_SIZE / GRANULE / 8;
+    assert!(BLOCK_SIZE.is_power_of_two() && LINE_SIZE.is_power_of_two());
+    assert!(CHUNK_SIZE.is_power_of_two() && CHUNK_SIZE >= BLOCK_SIZE);
+    assert!(GRANULE == 8 && LINE_SIZE / GRANULE == 16 && LINES % 8 == 0);
+    assert!(OFF_START_BM >= LINES && OFF_START_BM % 8 == 0);
+    assert!(OFF_START_BM + bitmap <= OFF_END_BM && OFF_END_BM % 8 == 0);
+    assert!(OFF_END_BM + bitmap <= OFF_YOUNG && OFF_YOUNG < OFF_FREE_LINES);
+    assert!(OFF_FREE_LINES % 4 == 0 && OFF_FREE_LINES + 4 <= OFF_FIN);
+    assert!(OFF_FIN % 4 == 0 && OFF_FIN + 8 <= OFF_FIN_LINES);
+    assert!(OFF_FIN_LINES + LINES / 8 <= OFF_AGED && OFF_AGED < OFF_COUNTS);
+    assert!(OFF_COUNTS % 2 == 0 && OFF_COUNTS + 2 * SIZE_CLASSES < OFF_MARK_BM);
+    assert!(SIZE_CLASSES <= u8::BITS as usize);
+    assert!(BLOCK_SIZE / 16 <= u16::MAX as usize);
+    assert!(OFF_MARK_BM % 8 == 0 && OFF_MARK_BM + bitmap <= DATA_START);
+    assert!(DATA_START < BLOCK_SIZE);
+};
 
 #[inline(always)]
 pub fn block_of(a: usize) -> usize {
@@ -170,12 +196,38 @@ pub unsafe fn live_bytes(b: usize) -> *mut u32 {
 /// there). The sweep reads dead headers only in flagged lines.
 /// Byte 1328: aged flag (rt24): an aging young survivor (header GC_MARK
 /// cleared, mark bitmap bit kept) lives here; cleared by a header-reading
-/// sweep. Bytes 1329..1360: unused.
+/// sweep.
 #[inline(always)]
 pub unsafe fn aged_flag(b: usize) -> *mut u8 {
-    (b + 1328) as *mut u8
+    (b + OFF_AGED) as *mut u8
 }
-pub const OFF_FIN_LINES: usize = 1296;
+
+/// Ruby's reporting classes, in bytes. JDGC uses variable-sized storage,
+/// so objects larger than the last size go into the last class as well.
+pub const SIZE_CLASSES: usize = 5;
+pub type SizeCounts = [u16; SIZE_CLASSES];
+#[inline(always)]
+pub fn size_class(granules: usize) -> usize {
+    // Index by size in words. For >320 bytes all sizes share the last bin.
+    const CLASS: [u8; 42] = {
+        let mut map = [0; 42];
+        let mut i = 1;
+        while i < map.len() {
+            map[i] = (i > 5) as u8 + (i > 10) as u8 + (i > 20) as u8 + (i > 40) as u8;
+            i += 1;
+        }
+        map
+    };
+    CLASS[granules.min(CLASS.len() - 1)] as usize
+}
+#[inline(always)]
+pub unsafe fn size_counts(b: usize) -> *mut SizeCounts {
+    (b + OFF_COUNTS) as *mut SizeCounts
+}
+#[inline(always)]
+pub unsafe fn sizes_seen(b: usize) -> *mut u8 {
+    (b + OFF_COUNTS + core::mem::size_of::<SizeCounts>()) as *mut u8
+}
 #[inline(always)]
 pub unsafe fn fin_line_set(b: usize, a: usize) {
     let l = (a - b) / LINE_SIZE;
@@ -193,7 +245,6 @@ pub unsafe fn fin_granule_mask(b: usize, wi: usize) -> u64 {
     }
     m
 }
-const _: () = assert!(LINE_SIZE / GRANULE == 16 && OFF_FIN_LINES + LINES / 8 <= 1360);
 pub const LS_NONE: u8 = 0;
 pub const LS_FREE: u8 = 1;
 pub const LS_RECYCLABLE: u8 = 2;

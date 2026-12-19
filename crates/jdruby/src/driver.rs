@@ -23,6 +23,7 @@ struct Opts {
     requires: Vec<String>,
     /// `$VERBOSE` from -W0 (nil) / -W1 (false) / -W2 -W -w -v (true)
     warn: Option<u8>,
+    warning_categories: Vec<(String, bool)>,
     dump_ir: bool,
     dump_llvm: bool,
     opt: u32,
@@ -52,6 +53,8 @@ struct Opts {
     line_end: bool,
     autosplit: bool,
     search_path: bool,
+    /// -i[extension], including the empty suffix for edits without a backup.
+    inplace: Option<String>,
 }
 
 /// The main source as `-n` / `-p` / `-l` / `-a` make it (CRuby wraps the
@@ -109,8 +112,22 @@ fn w_level(s: &str) -> Option<u8> {
     match s {
         "-W0" => Some(0),
         "-W1" => Some(1),
-        "-W2" => Some(2),
+        "-W2" | "-w" | "-W" | "-v" | "-d" => Some(2),
         _ => None,
+    }
+}
+fn warning_switch(o: &mut Opts, s: &str) {
+    if let Some(level) = w_level(s) {
+        o.warn = Some(level);
+        o.warning_categories.push(("deprecated".into(), level == 2));
+        o.warning_categories.push(("experimental".into(), level != 0));
+    } else if let Some(category) = s.strip_prefix("-W:") {
+        let (name, enabled) = category.strip_prefix("no-").map_or((category, true), |name| (name, false));
+        if jdruby_core::kernel::warning_category(name) {
+            o.warning_categories.push((name.to_string(), enabled));
+        } else {
+            eprintln!("jdruby: warning: unknown warning category: `{category}'");
+        }
     }
 }
 
@@ -122,14 +139,23 @@ fn fsl_set(on: bool) {
     jdruby_runtime::entry::NO_CHILL.store(!on, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn set_backtrace_length(raw: &str) {
+    match raw.parse::<i32>() {
+        Ok(n) if n >= -1 => jdruby_runtime::set_backtrace_limit(n),
+        _ => {
+            eprintln!("jdruby: wrong limit for backtrace length (RuntimeError)");
+            exit(1)
+        }
+    }
+}
+
 fn env_switches(o: &mut Opts, words: &[String], ruby: bool) {
     let mut it = words.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-I" => o.includes.extend(it.next().cloned()),
             "-r" => o.requires.extend(it.next().cloned()),
-            "-w" | "-W" | "-v" | "-d" => o.warn = Some(2),
-            s if s.starts_with("-W") => o.warn = w_level(s).or(o.warn),
+            s if s.starts_with("-W") || w_level(s).is_some() => warning_switch(o, s),
             s if s.starts_with("-I") => o.includes.push(s[2..].to_string()),
             s if s.starts_with("-r") => o.requires.push(s[2..].to_string()),
             s if !ruby && s.starts_with("-O") && s.len() == 3 => o.opt = s[2..].parse().unwrap_or(o.opt),
@@ -138,6 +164,8 @@ fn env_switches(o: &mut Opts, words: &[String], ruby: bool) {
             "--enable-gems" | "--enable=gems" => o.gems = Some(true),
             "--enable-frozen-string-literal" | "--enable=frozen-string-literal" => fsl_set(true),
             "--disable-frozen-string-literal" | "--disable=frozen-string-literal" => fsl_set(false),
+            "--backtrace-limit" => set_backtrace_length(it.next().map(String::as_str).unwrap_or("")),
+            s if s.starts_with("--backtrace-limit=") => set_backtrace_length(&s["--backtrace-limit=".len()..]),
             _ => {}
         }
     }
@@ -187,6 +215,7 @@ fn usage() -> ! {
         "Usage: jdruby [switches] [--] [programfile] [arguments]\n       jdruby build app.rb [-o exe] [--release] [--with DIR]... [--strip] [-I dir] [-O0..3]
                  (one self-contained executable: app + required files embedded)\n  -e 'code'      one line of script\n  -I dir         add to $LOAD_PATH\n  -r lib         require lib before the script\n  -w             warnings on\n  -O0..-O3       optimisation level of compiled code (default 2)\n  --interp       interpret only (JDRUBY_TIER=0)\n  --jit=eager    compile everything up front (JDRUBY_TIER=2; default: tiered)\n  --dump-ir      print JDRuby IR and exit\n  --dump-llvm    print optimised LLVM IR and exit\n  --native=allow|deny  native (FFI) policy
   --allow-native=libs  libraries allowed under deny
+  --backtrace-limit=N  show at most N caller frames per exception
   -v, --version  print the version"
     );
     exit(1)
@@ -247,14 +276,15 @@ fn parse() -> Opts {
                 if a == "--version" || (it.peek().is_none() && o.inline.is_empty()) {
                     exit(0);
                 }
-                o.warn = Some(2);
+                warning_switch(&mut o, "-v");
             }
-            "-w" | "-W" => o.warn = Some(2),
+            "-w" | "-W" => warning_switch(&mut o, &a),
             "-n" => o.loop_n = true,
             "-p" => o.loop_p = true,
             "-l" => o.line_end = true,
             "-a" => o.autosplit = true,
             "-S" => o.search_path = true,
+            s if !o.build && s.starts_with("-i") => o.inplace = Some(s[2..].to_string()),
             // bundled single-letter switches: -we, -lane, -ne 'code', -wS
             s if s.len() > 2 && s.starts_with('-') && !s.starts_with("--") && matches!(s.as_bytes()[1], b'w' | b'n' | b'p' | b'l' | b'a' | b'S') => {
                 let raw = it.last_raw();
@@ -262,7 +292,7 @@ fn parse() -> Opts {
                 it.v.insert(it.i, raw[..2].to_vec());
             }
             // -W0 / -W1 / -W2; -W:category forms are accepted as no-ops
-            s if s.starts_with("-W") && (s.starts_with("-W:") || w_level(s).is_some()) => o.warn = w_level(s).or(o.warn),
+            s if s.starts_with("-W:") || w_level(s).is_some() => warning_switch(&mut o, s),
             "--dump-ir" => o.dump_ir = true,
             "--dump-llvm" => o.dump_llvm = true,
             "-h" | "--help" if o.build => build_usage(0),
@@ -302,6 +332,8 @@ fn parse() -> Opts {
             s if s.starts_with("-e") => o.inline.push(it.last_raw()[2..].to_vec()),
             "--enable-frozen-string-literal" => fsl_set(true),
             "--disable-frozen-string-literal" => fsl_set(false),
+            "--backtrace-limit" => set_backtrace_length(it.next().as_deref().unwrap_or("")),
+            s if s.starts_with("--backtrace-limit=") => set_backtrace_length(&s["--backtrace-limit=".len()..]),
             s if s == "--disable-gems" || s.starts_with("--disable=") || s.starts_with("--enable=") || s == "--enable-gems" => {
                 let on = s.starts_with("--enable");
                 let what = s.split_once('=').map(|x| x.1).unwrap_or("gems");
@@ -353,16 +385,21 @@ fn lower(src: &[u8], file: &str, o: &Opts, optimize: bool) -> Program {
             if optimize {
                 jdruby_opt::optimize(&mut p, o.opt);
             }
-            // compat9: the compiled main script has its own metas: Ractor isolation finds
-            // its blocks by shape (runtime binding.rs outer_names_set_sig)
-            for (fi, names) in p.outer_names.iter() {
-                let f = &p.funcs[*fi as usize];
-                let sig = jdruby_runtime::outer_sig_of(&p.file, f.line, &f.name, f.kind as u8, f.env_slots.len() as u32, f.params.req, f.params.opt);
-                jdruby_runtime::outer_names_set_sig(sig, names);
-            }
             p
         }
         Err(diags) => {
+            // -r libraries run before parsing the main program. Their exit
+            // hooks observe its SyntaxError in $! even if no code can run.
+            if !o.requires.is_empty() && !o.build && !o.dump_ir && !o.dump_llvm {
+                if tier() == 2 {
+                    with_jit(|_| ());
+                }
+                boot_interpreted(file, o);
+                let th = jdruby_runtime::main_thread();
+                let msg = diags.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
+                raise_syntax_error(th, &msg);
+                leave(jdruby_runtime::finish_main(th, true))
+            }
             for d in diags {
                 eprintln!("{file}: {d}");
             }
@@ -565,6 +602,9 @@ fn make_jit(opt: u32, dump: bool) -> Jit {
     table.insert("jd_rt_obj_new", crate::jd_rt_obj_new as *const () as usize);
     table.insert("jd_rt_assume_dep", jdruby_runtime::assume::jd_rt_assume_dep as *const () as usize);
     table.insert("jd_rt_name_word", jdruby_runtime::assume::jd_rt_name_word as *const () as usize);
+    table.insert("jd_interp_trace_mask", jdruby_interp::jd_interp_trace_mask as *const () as usize);
+    table.insert("jd_interp_trace_enter", jdruby_interp::jd_interp_trace_enter as *const () as usize);
+    table.insert("jd_interp_trace_event", jdruby_interp::jd_interp_trace_event as *const () as usize);
     table.entry("jd_rt_method_serial").or_insert(jdruby_runtime::jd_rt_method_serial as *const () as usize);
     // tier-2 compiles run in the compile server: libLLVM is never mapped
     // here (jdruby-codegen oop_server; JDRUBY_JIT_SERVER=0: in-process)
@@ -577,12 +617,12 @@ fn make_jit(opt: u32, dump: bool) -> Jit {
     // JDRUBY_DUMP_LLVM=1: print every module (also evals, requires) and run
     jit.dump_llvm = dump || std::env::var_os("JDRUBY_DUMP_LLVM").is_some();
     jit.record_syms = prof::enabled();
+    jit.trace_eager = true;
     jit
 }
 
-/// Coverage or a TracePoint is on: code loaded now is interpreted even under
-/// `JDRUBY_TIER=2` (eagerly compiled code fires no line/call events; the
-/// interpreter and the baseline tier fire them).
+/// Go straight to the interpreter for code loaded during observation.
+/// Previously compiled JIT units test the event mask dynamically.
 fn tracing() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     jdruby_runtime::entry::COVERAGE_ON.load(Relaxed) || jdruby_runtime::entry::TRACE_MASK.load(Relaxed) != 0
@@ -592,6 +632,7 @@ fn tracing() -> bool {
 /// JIT and runs it at top level.
 fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
     use jdruby_runtime::vm;
+    jdruby_runtime::register_source_path(path);
     if path.ends_with(".so") || path.ends_with(".bundle") {
         if let Some(d) = jdruby_runtime::vfs::get(path) {
             return match extract_ext(path, d) {
@@ -642,8 +683,11 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
         Ok(s) => s,
         Err(e) => return Err(th.raise(vm().c.load_error, format!("cannot load such file -- {path} ({e})"))),
     };
+    if jdruby_runtime::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return covered_load(th, path, &src, vm().main_obj, vm().top_cref);
+    }
     // compiled ahead of time by `jdruby build --release`
-    if tier() != 0 && !tracing() && !jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+    if tier() != 0 && !tracing() {
         if let Some((init, entry)) = aot_file(path, &src) {
             let r = unsafe {
                 let _ = init();
@@ -652,7 +696,7 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
             return jdruby_runtime::chk(r);
         }
     }
-    let lazy = lazy_def_on() && (tier() != 2 || tracing()) && !jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed);
+    let lazy = lazy_def_on() && (tier() != 2 || tracing());
     let p = match if lazy { lower_required_cached(&src, path) } else { lower_required_opts(&src, path, false) } {
         Ok(p) => p,
         Err(_) => {
@@ -662,11 +706,6 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
             return Err(raise_syntax_error(th, &msg.join("\n")));
         }
     };
-    // Coverage (spec6, chat 23636): report the file's executable lines
-    if jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed) {
-        let ls = jdruby_lower::executable_lines(&p);
-        jdruby_runtime::entry::script_loaded(th, path, &ls);
-    }
     if tier() != 2 || tracing() {
         if lazy {
             // cg24: method bodies are lowered on their first call
@@ -711,6 +750,7 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
     match c {
         Ok(c) => {
             let r = unsafe {
+                jdruby_interp::register_eager(c.meta, jdruby_ir::ser::encode(&p));
                 (c.entry)(th.head_ptr(), vm().main_obj, 0, std::ptr::null(), jdruby_abi::Value::NIL, vm().top_cref)
             };
             jdruby_runtime::chk(r)
@@ -726,6 +766,48 @@ fn loader(th: &mut jdruby_runtime::Thread, path: &str) -> jdruby_runtime::R {
     }
 }
 
+/// Instrument the same compilation that is executed, with its actual
+/// binding and line offset. In particular this covers class_eval too.
+fn lower_for_execution(
+    src: &[u8], opts: &jdruby_lower::LowerOptions, anonymous_eval: bool, binding: jdruby_abi::Value,
+) -> Result<(Program, Option<jdruby_ir::coverage::Plan>), Vec<jdruby_lower::Diagnostic>> {
+    let modes = jdruby_interp::coverage::modes(&opts.file, opts.is_eval).map(|mut modes| {
+        if anonymous_eval {
+            modes.lines = false;
+            modes.branches = false;
+        }
+        modes
+    });
+    if !binding.is_nil() {
+        let mut plan = modes.map(|modes| jdruby_ir::coverage::Plan { modes, ..Default::default() });
+        let mut accesses = Vec::new();
+        let result = jdruby_lower::lower_eval(src, opts, plan.as_mut(), &mut accesses);
+        jdruby_runtime::binding_eval_accesses(binding, &accesses);
+        result.map(|p| (p, plan))
+    } else if let Some(modes) = modes {
+        jdruby_lower::lower_covered(src, opts, modes).map(|(p, plan)| (p, Some(plan)))
+    } else {
+        jdruby_lower::lower(src, opts).map(|p| (p, None))
+    }
+}
+
+fn covered_load(th: &mut jdruby_runtime::Thread, path: &str, src: &[u8], self_: jdruby_abi::Value, cref: jdruby_abi::Value) -> jdruby_runtime::R {
+    let opts = jdruby_lower::LowerOptions { file: path.into(), ..Default::default() };
+    let (mut p, plan) = lower_for_execution(src, &opts, false, jdruby_abi::Value::NIL).map_err(|e| {
+        raise_syntax_error(th, &e.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))
+    })?;
+    if let Some(e) = p.entry {
+        p.funcs[e.0 as usize].name = "<top (required)>".into();
+    }
+    let m = jdruby_interp::load(p);
+    if let Some(plan) = plan {
+        jdruby_interp::coverage::register(m, plan, src, 1, false);
+    }
+    jdruby_interp::set_relower(m, relower_for(path, src, false));
+    let (r, _) = unsafe { jdruby_interp::run_entry(m, th.head_ptr(), self_, cref) };
+    jdruby_runtime::chk(r)
+}
+
 /// Runtime eval hook (`Kernel#eval`, `instance_eval(str)`, `Binding#eval`):
 /// compiles `src` as an Eval-kind function with the binding's local scopes
 /// and runs it with a Proc-layout `data` carrying env, self and cref.
@@ -737,12 +819,24 @@ fn eval_hook(
     self_: jdruby_abi::Value,
     binding: jdruby_abi::Value,
 ) -> jdruby_runtime::R {
+    eval_with_origin(th, src, file, line, self_, binding, false)
+}
+
+fn eval_with_origin(
+    th: &mut jdruby_runtime::Thread,
+    src: &[u8],
+    file: &str,
+    line: i64,
+    self_: jdruby_abi::Value,
+    binding: jdruby_abi::Value,
+    anonymous: bool,
+) -> jdruby_runtime::R {
     use jdruby_runtime::*;
-    let (env, cref, scopes) = if binding.is_nil() {
-        (Value::NIL, Value::NIL, None)
+    let (env, cref, scopes, isolated_scopes) = if binding.is_nil() {
+        (Value::NIL, Value::NIL, None, 0)
     } else {
-        match binding_info(binding) {
-            Some((env, cref, scopes)) => (env, cref, Some(scopes)),
+        match binding_eval_info(binding) {
+            Some((env, cref, scopes, isolated)) => (env, cref, Some(scopes), isolated),
             None => return Err(th.raise(vm().c.type_error, "wrong argument type (expected binding)")),
         }
     };
@@ -754,28 +848,38 @@ fn eval_hook(
     static LEB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let leb = *LEB.get_or_init(|| std::env::var("JDRUBY_LAZY_EVAL_BINDING").as_deref() != Ok("0"));
     let lazy = (binding.is_nil() || leb) && lazy_def_on() && (tier() != 2 || tracing()) && !jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed);
+    // Take the lexical parent with the scope snapshot above. The binding
+    // can adopt more locals during a script_compiled hook or a later eval.
+    // Only immutable, VM-lifetime metadata is linked into the new module.
+    let parent = binding_payload(binding).map_or(std::ptr::null(), |b| b.meta);
     let lopts = jdruby_lower::LowerOptions {
         file: file.to_string(),
         is_eval: true,
         line: line as i32,
         outer_scope: scopes,
+        isolated_scopes,
+        eval_yield: match binding_payload(binding) {
+            Some(b) if b.method.is_nil() => jdruby_lower::EvalYield::OutsideMethod,
+            Some(b) if b.isolated_yield || isolated_scopes != 0 => jdruby_lower::EvalYield::Isolated,
+            _ => jdruby_lower::EvalYield::Method,
+        },
         lazy,
         ..Default::default()
     };
     // cg26: binding-free evals come from the eval cache when warm
     let ekey = (binding.is_nil() && !jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed)).then(|| eval_cache_key(src, file, line, lazy));
     let cached = ekey.as_deref().and_then(|k| eval_cache_get(k, file));
-    let p = match cached {
+    let (p, plan) = match cached {
         Some(mut p) => {
             p.file = file.to_string();
-            p
+            (p, None)
         }
-        None => match jdruby_lower::lower(src, &lopts) {
-            Ok(p) => {
+        None => match lower_for_execution(src, &lopts, anonymous, binding) {
+            Ok((p, plan)) => {
                 if let Some(k) = &ekey {
                     eval_cache_put(k, &p);
                 }
-                p
+                (p, plan)
             }
             Err(d) => {
                 let msg: Vec<String> = d.iter().map(|d| d.to_string()).collect();
@@ -783,44 +887,47 @@ fn eval_hook(
             }
         },
     };
+    if trace_on(trace_ev::SCRIPT_COMPILED) {
+        let mut caller = th.head.frame;
+        while !caller.is_null() && unsafe { (*caller).meta.is_null() } {
+            caller = unsafe { (*caller).prev };
+        }
+        trace_fire(th, trace_ev::SCRIPT_COMPILED, caller, str_new(src))?;
+    }
     if tier() == 2 && !tracing() {
         // internal preludes run once: compile time dominates, use the baseline level
         let lvl = if file.starts_with("<internal:") { 0 } else { JIT.with(|j| j.borrow().as_ref().map(|j| j.opt()).unwrap_or(2)) };
         // cg26: a failed compile (compile server unreachable, LLVM missing)
         // falls back to the interpreter instead of raising LoadError
-        let c = JIT.with(|j| j.borrow_mut().as_mut().expect("jit").compile_owned(p.clone(), lvl));
+        let c = JIT.with(|j| j.borrow_mut().as_mut().expect("jit").prepare_owned(p.clone(), lvl));
         match c {
             Ok(c) => {
-                let data = eval_data(th, env, self_, cref); jdruby_runtime::binding_svar_home(th, binding, data);
-                if !c.eval_env.is_null() {
-                    unsafe { *c.eval_env = 0 };
-                }
+                let c = unsafe { c.finish_eval(parent) };
+                unsafe { jdruby_interp::register_eager(c.meta, jdruby_ir::ser::encode(&p)) };
+                let data = eval_data(th, env, self_, cref);
+                binding_svar_home(th, binding, data);
                 let blk = if binding.is_nil() { Value::NIL } else { jdruby_runtime::binding_block(binding) };
                 let r = unsafe { (c.entry)(th.head_ptr(), self_, 0, std::ptr::null(), blk, data) };
-                // locals created by this eval stay visible to later evals on the
-                // same binding
-                if !binding.is_nil() && !c.eval_env.is_null() {
-                    let e = Value(unsafe { *c.eval_env });
-                    if e.0 != 0 && e.is_heap() {
-                        binding_adopt(binding, e, c.meta);
-                    }
-                }
+                let created = if c.eval_env.is_null() { Value::NIL } else { Value(unsafe { c.eval_env.replace(0) }) };
+                binding_finish_eval(data, binding, created, c.meta);
                 return chk(r);
             }
             Err(e) => jit_fallback_note("eval", &e),
         }
     }
     let has_lazy = !p.lazy.is_empty();
-    let m = jdruby_interp::load(p);
+    let m = unsafe { jdruby_interp::load_eval(p, parent) };
+    if let Some(plan) = plan {
+        jdruby_interp::coverage::register(m, plan, src, line as i32, true);
+    }
     if has_lazy {
         jdruby_interp::set_lazy_def(m, lazy_hook_for(file, std::sync::Arc::new(LazySrc::mem(src.to_vec())), Some(line as i32)));
     }
-    let data = eval_data(th, env, self_, cref); jdruby_runtime::binding_svar_home(th, binding, data);
+    let data = eval_data(th, env, self_, cref);
+    binding_svar_home(th, binding, data);
     let blk = if binding.is_nil() { Value::NIL } else { jdruby_runtime::binding_block(binding) };
     let (r, e) = unsafe { jdruby_interp::run_entry_blk(m, th.head_ptr(), self_, data, blk) };
-    if !binding.is_nil() && e.0 != 0 && e.is_heap() {
-        binding_adopt(binding, e, m.entry_meta());
-    }
+    binding_finish_eval(data, binding, e, m.entry_meta());
     chk(r)
 }
 
@@ -2304,6 +2411,7 @@ pub fn aot_main(program: String, args: Vec<String>, init: unsafe extern "C" fn()
     jdruby_interp::set_tier(if std::env::var("JDRUBY_TIER").as_deref() == Ok("0") { 0 } else { 1 });
     let _ = jdruby_opt::envdemote::REDEFINED.set(jdruby_runtime::assume::core_iter_redefined);
     let o = Opts { args: args.clone(), opt: 2, tier: 1, gems: Some(false), ..Default::default() };
+    jdruby_runtime::register_source_path(&program);
     crate::boot(&program, args);
     jdruby_runtime::set_loader(loader);
     jdruby_runtime::vm().hooks.eval = Some(eval_hook);
@@ -2321,9 +2429,26 @@ pub fn aot_main(program: String, args: Vec<String>, init: unsafe extern "C" fn()
     leave(code)
 }
 
+/// A library loaded via -r may have started coverage between the initial
+/// compilation and execution of the main script. Reuse exactly the same
+/// bytes, even if the library changed the working directory or the file.
+fn run_covered_main(src: &[u8], file: &str) {
+    let Some(mut modes) = jdruby_interp::coverage::modes(file, false) else { return };
+    if matches!(file, "-e" | "-") {
+        modes.lines = false;
+        modes.branches = false;
+    }
+    let opts = jdruby_lower::LowerOptions { file: file.into(), is_main: true, ..Default::default() };
+    let Ok((program, plan)) = jdruby_lower::lower_covered(src, &opts, modes) else { return };
+    let m = jdruby_interp::load(program);
+    jdruby_interp::coverage::register(m, plan, src, 1, false);
+    let (entry, meta) = jdruby_interp::main_entry(m);
+    leave(jdruby_runtime::run_main(entry, meta))
+}
+
 /// Tiers 0/1: boot, interpret the main program; LLVM is initialised only
 /// when something gets hot.
-fn run_interpreted(p: Program, file: &str, o: &Opts) -> ! {
+fn boot_interpreted(file: &str, o: &Opts) {
     crate::boot(file, o.args.clone());
     jdruby_runtime::set_loader(loader);
     jdruby_runtime::vm().hooks.eval = Some(eval_hook);
@@ -2331,6 +2456,11 @@ fn run_interpreted(p: Program, file: &str, o: &Opts) -> ! {
     interp_hooks();
     jdruby_capi::init();
     startup(o);
+}
+
+fn run_interpreted(p: Program, file: &str, o: &Opts, src: &[u8]) -> ! {
+    boot_interpreted(file, o);
+    run_covered_main(src, file);
     if lazy_def_main() && file != "-e" && file != "-" && !tracing() && !jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(src) = main_source(file, o) {
             let lopts = jdruby_lower::LowerOptions { file: file.to_string(), is_main: true, lazy: true, ..Default::default() };
@@ -2360,7 +2490,7 @@ fn run_interpreted(p: Program, file: &str, o: &Opts) -> ! {
 /// source hash is unchanged. `-e` code is kept (it has no file).
 fn relower_for(path: &str, src: &[u8], is_main: bool) -> jdruby_interp::Relower {
     let (path, h) = (path.to_string(), src_hash(src));
-    let inline = (path == "-e").then(|| src.to_vec());
+    let inline = (path == "-e" || path.starts_with("<internal:")).then(|| src.to_vec());
     // a relative path is read again from the directory of the first load
     // (the program may chdir before a lazily lowered method is called)
     let disk = if std::path::Path::new(&path).is_relative() && jdruby_runtime::vfs::get(&path).is_none() {
@@ -2435,13 +2565,54 @@ fn leave(code: i32) -> ! {
 /// Native policy, -I, -r (shared by both drivers).
 fn startup(o: &Opts) {
     jdruby_native::init(&jdruby_native::Options { policy: o.native.clone(), allow: o.allow_native.clone() });
-    // Coverage.line_stub (compat6): executable lines of a file, compiled but not run
-    unsafe {
-        jdruby_runtime::entry::EXEC_LINES_HOOK = Some(|src, path| {
-            let lopts = jdruby_lower::LowerOptions { file: path.to_string(), ..Default::default() };
-            jdruby_lower::lower(src, &lopts).ok().map(|p| jdruby_lower::executable_lines(&p))
-        });
+    // Keep the embedded methods' own source locations, and let backtraces
+    // identify this source unit as builtins at the Ruby caller's site.
+    let opts = jdruby_lower::LowerOptions { file: "<internal:jdruby/kernel>".into(), ..Default::default() };
+    let kernel = jdruby_interp::load(jdruby_lower::lower(include_bytes!("kernel.rb"), &opts).expect("invalid embedded kernel.rb"));
+    jdruby_runtime::register_kernel_source(unsafe { (*kernel.entry_meta()).file });
+    let (result, _) = unsafe { jdruby_interp::run_entry(kernel, main_thread().head_ptr(), vm().main_obj, vm().top_cref) };
+    if chk(result).is_err() {
+        exit(handle_toplevel(main_thread()));
     }
+    def_private(vm().c.kernel, "__jd_parse_errors", 3, |th, _, a, _| {
+        let src = expect_str(th, a[0])?;
+        let file = expect_string(th, a[1])?;
+        let line = expect_int(th, a[2])? as i32;
+        let errors = jdruby_lower::parse_errors(&rstr(src).s, &file, line);
+        let _scope = root_scope();
+        let rows = root(ary_new(Vec::with_capacity(errors.len())));
+        for (line, column, message) in errors {
+            let text = root(str_from(message));
+            ary_push(rows, ary_new(vec![Value::fixnum(line as i64), Value::fixnum(column as i64), text]));
+        }
+        Ok(rows)
+    });
+    def_private(vm().c.kernel, "__jd_syntax_nodes", 3, |th, _, a, _| {
+        let src = expect_str(th, a[0])?;
+        let file = expect_string(th, a[1])?;
+        let line = expect_int(th, a[2])? as i32;
+        let nodes = jdruby_lower::syntax_nodes(&rstr(src).s, &file, line);
+        let _scope = root_scope();
+        let rows = root(ary_new(Vec::with_capacity(nodes.len())));
+        for (kind, start, end, line, column, depth) in nodes {
+            let number = |v| Value::fixnum(v as i64);
+            ary_push(rows, ary_new(vec![intern(kind), number(start), number(end), Value::fixnum(line as i64), number(column), number(depth)]));
+        }
+        Ok(rows)
+    });
+    jdruby_interp::coverage::install();
+    let _ = jdruby_runtime::COVERAGE_LOAD.set(covered_load);
+    let _ = jdruby_runtime::COVERAGE_ANON_EVAL.set(|th, src, file, line, self_, binding| {
+        eval_with_origin(th, src, file, line, self_, binding, true)
+    });
+    // Coverage.line_stub uses the same points without running the file.
+    let _ = jdruby_runtime::EXEC_LINES_HOOK.set(|src, path| {
+        let lopts = jdruby_lower::LowerOptions { file: path.to_string(), ..Default::default() };
+        let modes = jdruby_ir::coverage::Modes { lines: true, ..Default::default() };
+        jdruby_lower::lower_covered(src, &lopts, modes)
+            .map(|(_, plan)| plan.lines())
+            .map_err(|errors| errors.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))
+    });
     use jdruby_runtime::*;
     let lp = gvar_raw("$LOAD_PATH");
     if is_array(lp) {
@@ -2475,9 +2646,17 @@ fn startup(o: &Opts) {
         };
         let _ = gvar_set(th, intern("$VERBOSE"), v);
     }
+    for (name, enabled) in &o.warning_categories {
+        let _ = call(th, vm().c.warning, intern("[]="), &[intern(name), Value::from_bool(*enabled)]);
+    }
+    if let Some(ext) = &o.inplace {
+        if gvar_set(th, intern("$-i"), str_from(ext)).is_err() {
+            exit(handle_toplevel(th));
+        }
+    }
     for r in &o.requires {
         if require(th, r).is_err() {
-            exit(handle_toplevel(th));
+            leave(finish_main(th, true));
         }
     }
 }
@@ -2693,6 +2872,9 @@ pub fn main() {
     let src = wrap_main(&o, src);
     // an AOT executable sees its main script at its embedded path
     let file = if o.build { embed_name(Path::new(&file)) } else { file };
+    if !o.build {
+        jdruby_runtime::register_source_path(&file);
+    }
     let mut p = lower(&src, &file, &o, false);
     // cg25: a main script that enables tracing itself runs interpreted in
     // tier 1: compiled code fires no :line/:call events and cannot leave a
@@ -2701,6 +2883,9 @@ pub fn main() {
     let interp_main = interp_main() || traces || (tier() == 1 && !o.dump_ir && !o.dump_llvm && !o.build && main_auto() && loop_free_main(&p));
     let auto = tier() == 1 && !o.dump_ir && !o.dump_llvm && !o.build && main_auto() && !interp_main;
     let orig = if auto { Some(p.clone()) } else { None };
+    // Calls observed by a TracePoint need the original prologue, source
+    // positions and registers, before inlining and scalar replacement.
+    let trace_hir = if interp_main || o.dump_ir || o.dump_llvm || o.build { vec![] } else { jdruby_ir::ser::encode(&p) };
     if !interp_main || o.dump_ir {
         // mem1: the main module will likely be compiled: start the compile
         // server (process start + LLVM load) while the optimiser runs
@@ -2719,7 +2904,7 @@ pub fn main() {
             eprintln!("jdruby tier: main program {n} optimised instructions (eager limit {max})");
         }
         if n > max {
-            run_interpreted(orig, &file, &o);
+            run_interpreted(orig, &file, &o, &src);
         }
         // Literal blocks the optimiser did not turn into loops of the main
         // program (`400_000.times { s << .. }` left as a send: the block is
@@ -2730,7 +2915,7 @@ pub fn main() {
             if std::env::var_os("JDRUBY_TIERLOG").is_some() {
                 eprintln!("jdruby tier: optimised main program has no loop: interpreting it");
             }
-            run_interpreted(orig, &file, &o);
+            run_interpreted(orig, &file, &o, &src);
         }
     }
     if o.dump_ir {
@@ -2752,7 +2937,7 @@ pub fn main() {
         return;
     }
     if interp_main {
-        run_interpreted(p, &file, &o);
+        run_interpreted(p, &file, &o, &src);
     }
     // LLVM work on the main program needs no runtime: build the JIT and
     // generate the main module's code on a helper thread while the runtime
@@ -2790,6 +2975,7 @@ pub fn main() {
         );
     }
     startup(&o);
+    run_covered_main(&src, &file);
     let c = match prepared {
         Ok(p) => p.finish(),
         // mem1: no compile server (never LLVM in-process): interpret
@@ -2810,6 +2996,7 @@ pub fn main() {
             exit(1)
         }
     };
+    unsafe { jdruby_interp::register_eager(c.meta, trace_hir) };
     // the eager main compile is done: give libLLVM's text pages back like
     // the interpreter's compiler thread does when it goes idle (clean file
     // pages: a later promotion faults them back in)

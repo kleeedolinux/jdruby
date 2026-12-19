@@ -323,8 +323,8 @@ impl Em {
         any
     }
     /// scalar text for the chosen style; `simple_key` / `flow` contexts restrict plain
-    fn scalar(&mut self, v: &[u8], tag: &Option<String>, plain_imp: bool, quoted_imp: bool, style: i64, indent: usize, simple_key: bool) {
-        let s = String::from_utf8_lossy(v).into_owned();
+    fn scalar(&mut self, v: &[u8], anchor: &Option<String>, tag: &Option<String>, plain_imp: bool, quoted_imp: bool, style: i64, indent: usize, simple_key: bool) {
+        let s = String::from_utf8_lossy(v);
         let a = analyze(&s);
         // yaml_emitter_select_scalar_style
         let mut st = style;
@@ -348,8 +348,10 @@ impl Em {
         if (st == 4 || st == 5) && (!a.block || simple_key) {
             st = 3;
         }
-        if tag.is_some() && !quoted_imp && !plain_imp && st != 1 {
-            // tag will be written by the caller
+        // A plain nil has an implicit null tag. Quoting the same value
+        // (for example as a mapping key) can require an explicit tag.
+        if self.props(anchor, tag, if st == 1 { plain_imp } else { quoted_imp }) {
+            self.w(" ");
         }
         match st {
             1 => self.write_plain(&s, indent, !simple_key),
@@ -528,14 +530,7 @@ impl Em {
             }
             Node::Scalar { v, anchor, tag, plain, quoted, style } => {
                 self.sep(ctx);
-                let implicit_tag = (*plain && *style <= 1) || (*quoted && *style > 1);
-                let had = self.props(anchor, tag, implicit_tag && tag.is_none() || (tag.is_some() && *plain && *style <= 1 && false));
-                if had {
-                    self.w(" ");
-                }
-                let tg = if implicit_tag { None } else { tag.clone() };
-                let v = v.clone();
-                self.scalar(&v, &tg.or(if *plain || *quoted { None } else { Some(String::new()) }), *plain, *quoted, *style, indent, ctx == Ctx::Key);
+                self.scalar(v, anchor, tag, *plain, *quoted, *style, indent, ctx == Ctx::Key);
             }
             Node::Seq { anchor, tag, flow, items } => {
                 if items.is_empty() || *flow {
@@ -624,12 +619,13 @@ impl Em {
     fn flow_scalar(&mut self, n: &Node) {
         match n {
             Node::Scalar { v, plain, quoted, style, tag, anchor } => {
-                if self.props(anchor, tag, *plain || *quoted) {
+                let s = String::from_utf8_lossy(v);
+                let a = analyze(&s);
+                let unquoted = *style <= 1 && a.flow_plain && !a.empty && (*plain || tag.is_some());
+                if self.props(anchor, tag, if unquoted { *plain } else { *quoted }) {
                     self.w(" ");
                 }
-                let s = String::from_utf8_lossy(v).into_owned();
-                let a = analyze(&s);
-                if *style <= 1 && a.flow_plain && !a.empty {
+                if unquoted {
                     self.w(&s);
                 } else if a.single && *style != 3 {
                     self.write_single(&s, 0, false);

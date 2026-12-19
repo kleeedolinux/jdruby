@@ -5,6 +5,34 @@ use num_bigint::BigInt;
 use num_integer::Integer as _;
 use num_traits::{Signed, ToPrimitive, Zero};
 
+/// Ruby's numeric coercion protocol. Comparison can decline coercion by
+/// returning nil. Any other successful coercion must return a pair.
+pub fn numeric_coerce(th: &mut Thread, a: Value, b: Value, op: Value, comparison: bool) -> R {
+    match check_funcall(th, b, sym::COERCE, &[a])? {
+        Some(pair) if is_array(pair) && ary_ref(pair).len() == 2 => {
+            let (x, y) = (ary_ref(pair)[0], ary_ref(pair)[1]);
+            call(th, x, op, &[y])
+        }
+        Some(pair) if !comparison || !pair.is_nil() => Err(th.type_error("coerce must return [x, y]")),
+        _ if comparison => Ok(Value::NIL),
+        _ => {
+            let kind = if !b.is_heap() || is_symbol(b) || is_float(b) { inspect_str(th, b)? } else { class_name(obj_class(b)) };
+            Err(th.type_error(format!("{kind} can't be coerced into {}", class_name(obj_class(a)))))
+        }
+    }
+}
+pub fn comparison_error(th: &mut Thread, a: Value, b: Value) -> Exc {
+    let kind = if !b.is_heap() || is_float(b) || is_bignum(b) {
+        match inspect_str(th, b) {
+            Ok(s) => s,
+            Err(e) => return e,
+        }
+    } else {
+        class_name(obj_class(b))
+    };
+    th.arg_error(format!("comparison of {} with {kind} failed", class_name(obj_class(a))))
+}
+
 pub fn int_from_big(n: BigInt) -> Value {
     if let Some(i) = n.to_i64() {
         if Value::fixable(i) {

@@ -1,4 +1,4 @@
-fn0 Top "<main>" line=1 nregs=20
+fn0 Top "<main>" line=1 nregs=21
 bb0:
   %0 = nil
   %1 = gvar :$VERBOSE
@@ -10,54 +10,64 @@ bb1:
   jump bb2
 bb2:
   line 1
+  %5 = gvar :$!
   jump bb4
-bb3:
+bb3: handler=bb16
   %17 = pendingsave
+  line 8
   %18 = self
   %19 = send %18.bar() [fcall,vcall]
   pendingrestore %17
   propagate
 bb4: handler=bb3
-  %6 = gvar :$!
   jump bb7
-bb5: handler=bb3
+bb5: handler=bb9
   %10 = exctake
   %11 = const TypeError
   %12 = excmatch %10, %11
-  br %12, bb9, bb10
+  br %12, bb10, bb11
 bb6: handler=bb3
-  jump bb13
+  jump bb14
 bb7: handler=bb5
   line 2
   %7 = self
   %8 = send %7.foo() [fcall,vcall]
-  %5 = %8
+  %6 = %8
   jump bb8
 bb8: handler=bb3
   line 6
   %9 = 1
-  %5 = %9
+  %6 = %9
   jump bb6
 bb9: handler=bb3
+  %14 = pendingsave
+  errinfo = %5
+  pendingrestore %14
+  propagate
+bb10: handler=bb9
   %0 = %10
   line 4
-  %13 = nil
-  errinfo = %13
+  errinfo = %5
   poll
   jump bb7
-bb10: handler=bb3
-  jump bb11
-bb11: handler=bb3
+bb11: handler=bb9
+  jump bb12
+bb12: handler=bb9
   raise %10
-bb12: handler=bb3
-  %14 = nil
-  %5 = %14
-  errinfo = %6
+bb13: handler=bb9
+  %13 = nil
+  %6 = %13
+  errinfo = %5
   jump bb6
-bb13:
+bb14:
   line 8
   %15 = self
   %16 = send %15.bar() [fcall,vcall]
-  jump bb14
-bb14:
-  ret %5
+  jump bb15
+bb15:
+  ret %6
+bb16:
+  %20 = pendingsave
+  errinfo = %5
+  pendingrestore %20
+  propagate

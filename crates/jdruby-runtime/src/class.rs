@@ -16,6 +16,47 @@ pub struct RClass {
 }
 const _: () = assert!(std::mem::offset_of!(RClass, ivars) == crate::obj::OBJ_IVARS_OFFSET);
 
+/// A copied module has its own constant entries, but both copies refer
+/// to the same pending autoload. Settling it leaves the sibling's constant
+/// name visible to #constants without triggering another require.
+#[derive(Clone, Default)]
+pub struct AutoloadTable {
+    entries: FxHashMap<u64, std::sync::Arc<AutoloadRequest>>,
+}
+struct AutoloadRequest {
+    path: String,
+    active: std::sync::atomic::AtomicBool,
+}
+impl AutoloadTable {
+    pub fn get(&self, id: &u64) -> Option<&String> {
+        let r = self.entries.get(id)?;
+        r.active.load(std::sync::atomic::Ordering::Relaxed).then_some(&r.path)
+    }
+    pub fn contains_key(&self, id: &u64) -> bool {
+        self.get(id).is_some()
+    }
+    pub fn insert(&mut self, id: u64, path: String) {
+        let request = AutoloadRequest { path, active: std::sync::atomic::AtomicBool::new(true) };
+        self.entries.insert(id, std::sync::Arc::new(request));
+    }
+    pub fn remove(&mut self, id: &u64) -> Option<()> {
+        let r = self.entries.remove(id)?;
+        r.active.store(false, std::sync::atomic::Ordering::Relaxed);
+        Some(())
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &u64> {
+        self.entries.keys()
+    }
+}
+
+/// Owned by the declaring module. Neither these strings nor deprecation
+/// flags should outlive that module and follow a reused heap address.
+#[derive(Clone, Default)]
+pub struct ConstMetadata {
+    pub(crate) sites: FxHashMap<u64, String>,
+    pub(crate) deprecated: FxHashSet<u64>,
+}
+
 #[derive(Default)]
 pub struct ClassData {
     pub name: Option<String>,
@@ -27,7 +68,8 @@ pub struct ClassData {
     pub consts: FxHashMap<u64, Value>,
     pub const_order: Vec<u64>,
     pub private_consts: FxHashSet<u64>,
-    pub autoload: FxHashMap<u64, String>,
+    pub const_metadata: Option<Box<ConstMetadata>>,
+    pub autoload: AutoloadTable,
     pub includes: Vec<Value>,
     pub prepends: Vec<Value>,
     pub anc: Vec<Value>,
@@ -51,6 +93,22 @@ pub struct ClassData {
 }
 
 impl ClassData {
+    pub fn forget_constant(&mut self, name: Value) {
+        self.private_consts.remove(&name.0);
+        if let Some(md) = &mut self.const_metadata {
+            md.sites.remove(&name.0);
+            md.deprecated.remove(&name.0);
+            if md.sites.is_empty() && md.deprecated.is_empty() {
+                self.const_metadata = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn deprecated_const(&self, name: Value) -> bool {
+        self.const_metadata.as_ref().is_some_and(|md| md.deprecated.contains(&name.0))
+    }
+
     pub(crate) fn trace(&mut self, v: &mut Visitor) {
         v.visit_value(self.superclass);
         v.visit_value(self.attached);
@@ -129,7 +187,11 @@ pub fn class_mem_stats() -> String {
         mt += hm(&d.mtable);
         mc += hm(&d.mcache);
         mc_n += d.mcache.len();
-        co += hm(&d.consts) + vc(&d.const_order) + hs(&d.private_consts) + hm(&d.autoload);
+        co += hm(&d.consts) + vc(&d.const_order) + hs(&d.private_consts) + hm(&d.autoload.entries);
+        if let Some(md) = &d.const_metadata {
+            co += std::mem::size_of::<ConstMetadata>() + hm(&md.sites) + hs(&md.deprecated);
+            co += md.sites.values().map(String::capacity).sum::<usize>();
+        }
         anc += vc(&d.anc) + vc(&d.includes) + vc(&d.prepends) + vc(&d.subclasses);
         iv += hm(&d.iv_index) + vc(&d.iv_names) + hm(&d.cvars);
         other += d.name.as_ref().map_or(0, |s| s.capacity());
@@ -350,10 +412,23 @@ pub fn singleton_class_of(obj: Value) -> Option<Value> {
 }
 
 pub fn singleton_class(th: &mut Thread, obj: Value) -> R {
+    if is_bignum(obj) || is_float(obj) {
+        return Err(th.type_error("can't define singleton"));
+    }
     match singleton_class_of(obj) {
         Some(c) => Ok(c),
         None => Err(th.raise(vm().c.type_error, "can't define singleton")),
     }
+}
+/// Once Ruby can send messages to a class's metaclass, give it its own
+/// metaclass so it inherits methods defined on its superclass's metaclass.
+/// Creating just one level here avoids an infinite tower during bootstrap.
+pub fn exposed_singleton_class(th: &mut Thread, obj: Value) -> R {
+    let sc = singleton_class(th, obj)?;
+    if is_class(obj) {
+        singleton_class_of(sc);
+    }
+    Ok(sc)
 }
 
 // ---- names -------------------------------------------------------------------
@@ -402,21 +477,24 @@ fn mro_collect(m: Value, out: &mut Vec<Value>, skip: &[Value]) {
         mro_collect(i, out, skip);
     }
 }
-/// The module part of an MRO. A module reachable twice keeps its LAST position: CRuby's
-/// include inserts M's chain after the class but skips modules already in it, so
-/// `include Behavior` (which includes Dom) then `include AD` (which includes Dom too)
-/// gives [C, AD, Behavior, Dom], and re-including an included module changes nothing.
-fn mro_module(m: Value, out: &mut Vec<Value>, skip: &[Value]) {
+/// Within one side of the class origin a shared dependency keeps its last
+/// position. Prepending a module already included on the other side or by a
+/// superclass creates another occurrence before the class.
+fn mro_segment(modules: &[Value], out: &mut Vec<Value>, skip: &[Value]) {
+    if modules.is_empty() {
+        return;
+    }
     let mut all = Vec::new();
-    mro_collect(m, &mut all, skip);
-    let mut seg: Vec<Value> = Vec::with_capacity(all.len());
+    for &m in modules.iter().rev() {
+        mro_collect(m, &mut all, skip);
+    }
+    let start = out.len();
     for &x in all.iter().rev() {
-        if !seg.contains(&x) && !out.contains(&x) {
-            seg.push(x);
+        if !out[start..].contains(&x) {
+            out.push(x);
         }
     }
-    seg.reverse();
-    out.extend(seg);
+    out[start..].reverse();
 }
 /// Method resolution order of `c` (cached; recomputed after any hierarchy change).
 pub fn ancestors(c: Value) -> &'static [Value] {
@@ -425,14 +503,12 @@ pub fn ancestors(c: Value) -> &'static [Value] {
     if d.anc_serial == serial && !d.anc.is_empty() {
         return &d.anc;
     }
-    let mut out = Vec::new();
-    if d.is_module {
-        mro_module(c, &mut out, &[]);
-    } else {
-        let sup: &[Value] = if d.superclass.is_heap() { ancestors(d.superclass) } else { &[] };
-        mro_module(c, &mut out, sup);
-        out.extend_from_slice(sup);
-    }
+    let sup = if !d.is_module && d.superclass.is_heap() { ancestors(d.superclass) } else { &[] };
+    let mut out = Vec::with_capacity(1 + sup.len() + d.includes.len() + d.prepends.len());
+    mro_segment(&d.prepends, &mut out, &[]);
+    out.push(c);
+    mro_segment(&d.includes, &mut out, sup);
+    out.extend_from_slice(sup);
     let d = cdata(c);
     d.anc = out;
     d.anc_serial = serial;
@@ -494,6 +570,9 @@ pub fn is_a(obj: Value, c: Value) -> bool {
     let k = class_of(obj);
     k == c || class_includes(k, c)
 }
+fn core_operator(name: Value) -> bool {
+    matches!(sym_str(name), "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">=" | "==" | "!=" | "[]" | "[]=" | "<<" | "!")
+}
 /// `m` (and its ancestors) was inserted into an ancestor chain (include,
 /// extend, prepend): method resolution can change only for the names those
 /// modules define, so only the compiled units depending on those names are
@@ -510,8 +589,7 @@ fn hier_changed_for(m: Value) {
     for &a in ancestors(m) {
         names.extend(cdata(a).mtable.keys().copied());
     }
-    const OPS: &[&str] = &["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "[]", "[]=", "<<", "!"];
-    if names.iter().any(|&n| OPS.contains(&sym_str(Value(n)))) {
+    if names.iter().any(|&n| core_operator(Value(n))) {
         crate::assume::all_changed();
         return;
     }
@@ -582,6 +660,9 @@ pub fn me_dup(me: Value) -> Value {
     m.cref = o.cref;
     m.extra = o.extra;
     m.blk_ok = o.blk_ok;
+    if o.kind == MeKind::Bmethod {
+        m.ic[0] = o.ic[0];
+    }
     v
 }
 /// Installs a method entry in `c`'s own table.
@@ -599,6 +680,9 @@ pub fn add_method(c: Value, name: Value, me: Value) {
     // the builtin entry (alias back) clears the bit again (assume::op_state)
     let rt = refinement_target(c);
     let c = rt.unwrap_or(c);
+    if vm.booted && is_module(c) && core_operator(name) {
+        crate::assume::module_operator_changed(c, name);
+    }
     let bit = crate::assume::op_bit(c, name);
     if bit != 0 {
         let m = rme(me);
@@ -872,21 +956,64 @@ fn find_method_pc(c: Value, name: Value, serial: u64) -> Option<Value> {
 /// Next method after the module `after` in the ancestors of `c` (super).
 pub fn find_method_after(c: Value, after: Value, name: Value) -> Option<Value> {
     let anc = ancestors(c);
-    let mut i = anc.iter().position(|&a| a == after)? + 1;
-    while i < anc.len() {
+    let start = anc.iter().position(|&a| a == after)? + 1;
+    find_method_from(anc, start, name)
+}
+/// A prepended module can also appear later via include. In that case the
+/// invocation needs to remember which occurrence it entered so its own super
+/// continues past that occurrence. The common case uses the original entry.
+pub(crate) fn method_at(anc: &[Value], pos: usize, me: Value) -> Option<Value> {
+    let m = rme(me);
+    if m.kind == MeKind::Undef {
+        return None;
+    }
+    if m.owner != anc[pos] || !is_module(m.owner) || matches!(m.kind, MeKind::AttrReader | MeKind::AttrWriter) || !anc[..pos].contains(&m.owner) {
+        return Some(me);
+    }
+    let occurrence = anc[..pos].iter().filter(|&&a| a == m.owner).count();
+    let copy = me_dup(me);
+    rme(copy).ic[1] = occurrence as u64;
+    Some(copy)
+}
+pub(crate) fn super_start(anc: &[Value], me: Value) -> Option<usize> {
+    let m = rme(me);
+    let skip = if matches!(m.kind, MeKind::AttrReader | MeKind::AttrWriter) { 0 } else { m.ic[1] as usize };
+    match anc.iter().enumerate().filter(|&(_, &a)| a == m.owner).nth(skip) {
+        Some((pos, _)) => Some(pos + 1),
+        // Binding a module's UnboundMethod to an unrelated object inserts
+        // that module before the receiver class for this call only.
+        None if skip == 0 && is_module(m.owner) => Some(0),
+        None => None,
+    }
+}
+fn find_method_from(anc: &[Value], start: usize, name: Value) -> Option<Value> {
+    for i in start..anc.len() {
         if let Some(&m) = cdata(anc[i]).mtable.get(&name.0) {
-            if rme(m).kind == MeKind::Undef {
-                return None;
-            }
-            return Some(m);
+            return method_at(anc, i, m);
         }
-        i += 1;
     }
     None
 }
+pub fn find_super_method(c: Value, me: Value) -> Option<Value> {
+    let anc = ancestors(c);
+    find_method_from(anc, super_start(anc, me)?, rme(me).orig_name)
+}
+/// A visibility override stores no implementation. Resolve it against the
+/// current ancestors of the receiver, stopping at an explicit undef.
+pub fn method_body(c: Value, mut entry: Value) -> Option<Value> {
+    while rme(entry).kind == MeKind::ZSuper {
+        entry = find_super_method(c, entry)?;
+    }
+    Some(entry)
+}
+/// Native extensions can register rb_f_notimplement. Like a normal method,
+/// it has an entry (also copied by alias) but respond_to? must report false.
+pub fn method_implemented(me: Value) -> bool {
+    rme(me).kind != MeKind::Builtin || rme(me).extra != Value::UNDEF
+}
 pub fn respond_to(v: Value, name: Value, include_private: bool) -> bool {
     match find_method(class_of(v), name) {
-        Some(m) => include_private || rme(m).visi == Visi::Public,
+        Some(m) => method_implemented(m) && (include_private || rme(m).visi == Visi::Public),
         None => false,
     }
 }
@@ -936,18 +1063,24 @@ pub fn undef_method(c: Value, name: Value) {
     add_method(c, name, me);
 }
 pub fn alias_method(th: &mut Thread, c: Value, new: Value, old: Value) -> R<()> {
-    let me = match find_method(c, old) {
-        Some(m) => m,
-        None => {
-            let c2 = if let Some(t) = refinement_target(c) { Some(t) } else if cdata(c).is_module { Some(vm().c.object) } else { None };
-            match c2.and_then(|o| find_method(o, old)) {
-                Some(m) => m,
-                None => return Err(raise_name_error(th, format!("undefined method '{}' for {} '{}'", sym_str(old), if cdata(c).is_module { "module" } else { "class" }, class_name(c)), old, c)),
-            }
-        }
+    let lookup = |owner| {
+        let entry = find_method(owner, old)?;
+        Some((method_body(owner, entry)?, rme(entry).visi))
     };
-    let m = me_dup(me);
+    let fallback = || refinement_target(c).or_else(|| cdata(c).is_module.then_some(vm().c.object)).and_then(lookup);
+    let Some((body, visi)) = lookup(c).or_else(fallback) else {
+        return Err(raise_name_error(th, format!("undefined method '{}' for {} '{}'", sym_str(old), if cdata(c).is_module { "module" } else { "class" }, class_name(c)), old, c));
+    };
+    let m = me_dup(body);
     rme(m).name = new;
+    rme(m).visi = visi;
+    if new != old && gvar_raw("$VERBOSE").truthy() && cdata(c).mtable.get(&new.0).is_some_and(|&prev| {
+        rme(prev).orig_name == new && !matches!(rme(prev).kind, MeKind::ZSuper | MeKind::Undef)
+    }) {
+        let site = crate::exc::backtrace_site(th).map(|s| format!("{}: ", s)).unwrap_or_default();
+        let msg = str_from(format!("{}warning: method redefined; discarding old {}\n", site, sym_str(new)));
+        call(th, vm().c.warning, intern("warn"), &[msg])?;
+    }
     // rb_alias: these names are always private (like def initialize)
     if matches!(sym_str(new), "initialize" | "initialize_copy" | "initialize_clone" | "initialize_dup" | "respond_to_missing?") {
         rme(m).visi = Visi::Private;
@@ -975,8 +1108,9 @@ pub fn set_visibility(th: &mut Thread, c: Value, name: Value, visi: Visi) -> R<(
         vm().method_serial += 1;
         crate::assume::method_changed(name);
     } else {
-        let m = me_dup(me);
-        rme(m).visi = visi;
+        // Keep the body on the ancestor. Redefining it must affect future
+        // sends, while an alias or an already captured Method keeps its body.
+        let m = me_new(c, name, MeKind::ZSuper, visi);
         add_method(c, name, m);
         // compat12: the new entry in `c` fires method_added (rb_add_method ZSUPER)
         crate::entry::method_added_hook(th, c, name)?;
@@ -988,17 +1122,33 @@ pub fn set_visibility(th: &mut Thread, c: Value, name: Value, visi: Visi) -> R<(
 pub fn const_get_own(c: Value, name: Value) -> Option<Value> {
     cdata(c).consts.get(&name.0).copied()
 }
-// Autoloads running right now: (owner class bits, constant name). The owner stays
-// reachable through its constant table while its autoload entry exists.
-// Third field: the thread running it (sched_current bits).
-static AUTOLOADING: std::sync::Mutex<Vec<(u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+// Assignment replaces the registration in the loading thread. Other threads
+// still observe the declaration until the require call finishes.
+#[derive(Clone)]
+pub struct AutoloadDeclaration {
+    pub path: String,
+    pub site: Option<(String, u32)>,
+}
+struct ActiveAutoload {
+    key: (u64, u64),
+    thread: u64,
+    declaration: AutoloadDeclaration,
+}
+static AUTOLOADING: std::sync::Mutex<Vec<ActiveAutoload>> = std::sync::Mutex::new(Vec::new());
 pub fn autoload_in_progress(owner: Value, name: Value) -> bool {
-    AUTOLOADING.lock().unwrap().iter().any(|e| (e.0, e.1) == (owner.0, name.0))
+    AUTOLOADING.lock().unwrap().iter().any(|e| e.key == (owner.0, name.0))
 }
 /// The autoload of `owner::name` is running in another thread.
 pub fn autoload_in_progress_elsewhere(owner: Value, name: Value) -> bool {
     let me = crate::sched::sched_current().0;
-    AUTOLOADING.lock().unwrap().iter().any(|e| (e.0, e.1) == (owner.0, name.0) && e.2 != me)
+    AUTOLOADING.lock().unwrap().iter().any(|e| e.key == (owner.0, name.0) && e.thread != me)
+}
+pub fn autoload_declaration_elsewhere(owner: Value, name: Value) -> Option<AutoloadDeclaration> {
+    if !autoloads_active() {
+        return None;
+    }
+    let me = crate::sched::sched_current().0;
+    AUTOLOADING.lock().unwrap().iter().find(|e| e.key == (owner.0, name.0) && e.thread != me).map(|e| e.declaration.clone())
 }
 /// An autoload for `name` is registered in `owner` and would still run: not in progress,
 /// its feature neither provided nor being required (CRuby autoload_defined_p).
@@ -1016,13 +1166,15 @@ pub static AUTOLOADS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic:
 pub fn autoloads_active() -> bool {
     AUTOLOADS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
-pub fn autoload_begin(owner: Value, name: Value) {
-    AUTOLOADING.lock().unwrap().push((owner.0, name.0, crate::sched::sched_current().0));
+pub fn autoload_begin(owner: Value, name: Value, path: &str) {
+    let declaration = AutoloadDeclaration { path: path.to_owned(), site: crate::entry::const_site(owner, name) };
+    let entry = ActiveAutoload { key: (owner.0, name.0), thread: crate::sched::sched_current().0, declaration };
+    AUTOLOADING.lock().unwrap().push(entry);
     AUTOLOADS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 pub fn autoload_end(owner: Value, name: Value) {
     let mut v = AUTOLOADING.lock().unwrap();
-    if let Some(i) = v.iter().rposition(|&e| (e.0, e.1) == (owner.0, name.0)) {
+    if let Some(i) = v.iter().rposition(|e| e.key == (owner.0, name.0)) {
         v.remove(i);
         AUTOLOADS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1102,14 +1254,16 @@ fn set_module_name_d(val: Value, full: String, parent: Value, depth: u32) {
     if is_class_or_module(parent) {
         cdata(val).lexical_parent = parent;
     }
-    ivar_set_raw(val, intern("__tmpname"), if perm || !is_class_or_module(parent) { Value::NIL } else { Value::TRUE });
+    // A temporary name has no naming parent. Mark it before descending so
+    // the names derived from it can follow later changes as well.
+    ivar_set_raw(val, intern("__tmpname"), if perm { Value::NIL } else { Value::TRUE });
     let kids: Vec<(u64, Value)> = cdata(val).const_order.iter().filter_map(|k| cdata(val).consts.get(k).map(|v| (*k, *v))).collect();
     for (k, v) in kids {
         if v == val || !is_class_or_module(v) || cdata(v).singleton || cdata(v).lexical_parent != val || name_permanent(v) {
             continue;
         }
         let derived = match (&cdata(v).name, &old) {
-            (Some(n), Some(o)) => n.starts_with(o.as_str()) && !n[o.len()..].contains(o.as_str()),
+            (Some(n), Some(o)) => n.strip_prefix(o.as_str()).and_then(|s| s.strip_prefix("::")) == Some(sym_str(Value(k))),
             (None, _) => true,
             _ => false,
         };
@@ -1180,7 +1334,14 @@ pub fn const_defined_scoped(c: Value, name: Value) -> bool {
 /// there (CRuby rb_const_search_from with visibility).
 pub fn const_private_owner(c: Value, name: Value) -> Option<Value> {
     let object = vm().c.object;
+    // Constants on the receiver take precedence over prepended modules.
+    if const_get_own(c, name).is_some() || cdata(c).autoload.contains_key(&name.0) {
+        return cdata(c).private_consts.contains(&name.0).then_some(c);
+    }
     for &a in ancestors(c).iter() {
+        if a == c {
+            continue;
+        }
         if a == object && c != object && const_get_own(a, name).is_none() {
             continue;
         }
@@ -1242,6 +1403,9 @@ pub fn ivar_set_cached(v: Value, name: Value, val: Value, cache: &mut [u64; 2]) 
 /// Ivar slot `i` of `v` (inline slot or spill vector), `None` if never allocated.
 #[inline]
 pub fn ivar_slot(v: Value, i: usize) -> Option<&'static mut Value> {
+    if is_moved(v) {
+        return None;
+    }
     let cap = obj_inline_cap(v);
     if i < cap {
         return Some(unsafe { &mut *obj_slots(v).add(i) });

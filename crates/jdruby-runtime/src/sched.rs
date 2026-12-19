@@ -6,9 +6,8 @@
 //! "global VM lock" is implicit). A thread runs until it blocks: the
 //! blocking primitives (`sched_wait`, `sched_join`, `sched_pass`,
 //! `sched_sleep`) switch to the other runnable threads. The main thread
-//! drives the others whenever it blocks; at exit the others are abandoned
-//! (CRuby kills them). There is no preemption yet: a thread that never
-//! blocks starves the others.
+//! drives the others whenever it blocks. At exit it drives their cleanup
+//! after at_exit. Time-slice polls also let other threads run.
 //!
 //! Exceptions raised in a thread end it; they are kept and re-raised by
 //! `sched_join` (Thread#join/value).
@@ -27,13 +26,8 @@ use std::time::{Duration, Instant};
 
 struct GThread {
     ctx: Value,
-    /// Exception that ended the thread (or nil).
-    exc: Value,
-    /// Final value of the body.
-    value: Value,
     done: bool,
-    /// Pending interruption (`sched_interrupt`), nil if none.
-    interrupt: Value,
+    interrupts: Interrupts,
     /// Deadline of the wait this thread is blocked in, if any.
     deadline: Option<Instant>,
     /// Parked in `sched_wait` (Thread#status "sleep"); a thread that only
@@ -41,6 +35,61 @@ struct GThread {
     blocked: bool,
     /// Thread#name for the OS (prctl PR_SET_NAME, at most 15 bytes + NUL); empty = unnamed.
     os_name: [u8; 16],
+}
+
+#[derive(Clone, Copy)]
+enum Timing {
+    Immediate,
+    OnBlocking,
+    Never,
+}
+
+/// Interrupts belong to the Ruby thread, including while one of its fibers
+/// runs. Check the innermost mask first and the most specific class within
+/// that mask. A deferred exception must not hide a later unmasked one.
+struct Interrupts {
+    queue: Vec<Value>,
+    masks: Vec<Vec<(Value, Timing)>>,
+    held: usize,
+}
+impl Interrupts {
+    const fn new() -> Self {
+        Self { queue: Vec::new(), masks: Vec::new(), held: 0 }
+    }
+    fn visit(&self, v: &mut jdruby_gc::Visitor) {
+        for &e in &self.queue {
+            v.visit_value(e);
+        }
+        for &(key, _) in self.masks.iter().flatten() {
+            v.visit_value(key);
+        }
+    }
+    fn class(e: Value) -> Value {
+        // CRuby represents Thread#kill as a tagged integer. Object masks
+        // include it, Exception masks leave it alone.
+        if is_kind(e, Kind::Internal) { vm().c.integer } else { class_of(e) }
+    }
+    fn enabled(&self, e: Value, blocking: bool) -> bool {
+        for mask in self.masks.iter().rev() {
+            for &cls in ancestors(Self::class(e)) {
+                if let Some((_, when)) = mask.iter().find(|&&(k, _)| k == cls) {
+                    return match when {
+                        Timing::Immediate => true,
+                        Timing::OnBlocking => blocking,
+                        Timing::Never => false,
+                    };
+                }
+            }
+        }
+        true
+    }
+    fn take(&mut self, blocking: bool) -> Option<Value> {
+        if self.held != 0 {
+            return None;
+        }
+        let i = self.queue.iter().position(|&e| self.enabled(e, blocking))?;
+        Some(self.queue.remove(i))
+    }
 }
 
 /// Thread#name= : the VM's OS thread carries the running Ruby thread's name while that
@@ -103,26 +152,58 @@ static mut PROGRESS: bool = false;
 /// Set when a thread that yielded without progress waits with a deadline.
 static mut TIMED: bool = false;
 /// Interruption pending for the main thread (ctx nil).
-static mut MAIN_INTERRUPT: Value = Value::NIL;
-/// File descriptors waited on by blocked threads: (fd, events, waiters).
-static mut FD_WAITS: Vec<(i32, i16, u32)> = Vec::new();
+static mut MAIN_INTERRUPTS: Interrupts = Interrupts::new();
+/// A file number can be reused before a sleeping thread resumes. The
+/// generation belongs to this live set of waits, not to every fd ever used.
+struct FdWait {
+    fd: i32,
+    events: i16,
+    count: u32,
+    generation: u64,
+}
+static mut FD_WAITS: Vec<FdWait> = Vec::new();
+
+/// Called on the VM thread when a Ruby IO closes or replaces a descriptor.
+pub fn sched_fd_closed(fd: i32) {
+    let waits = unsafe { &mut *(&raw mut FD_WAITS) };
+    for wait in waits.iter_mut().filter(|wait| wait.fd == fd) {
+        wait.generation = wait.generation.wrapping_add(1);
+        unsafe { PROGRESS = true };
+    }
+}
 static ONCE: std::sync::Once = std::sync::Once::new();
+
+/// Core terminates the other threads after at_exit and before finalizers.
+/// This hook belongs to orderly process exit only (never exit! or fork).
+pub static TERMINATE_THREADS: std::sync::OnceLock<fn(&mut Thread)> = std::sync::OnceLock::new();
+/// The C API starts native entry points directly, even when Thread.start
+/// is overridden in Ruby. A C entry point cannot be a reusable block.
+pub static START_NATIVE_THREAD: std::sync::OnceLock<fn(&mut Thread, Value) -> R> = std::sync::OnceLock::new();
+/// C extensions must use the same shareability rules as Ruby without
+/// having to dispatch to (possibly overridden) Ractor singleton methods.
+pub static RACTOR_SHAREABLE: std::sync::OnceLock<fn(Value) -> bool> = std::sync::OnceLock::new();
+pub static MAKE_RACTOR_SHAREABLE: std::sync::OnceLock<fn(&mut Thread, Value, bool) -> R> = std::sync::OnceLock::new();
 
 unsafe fn roots(v: &mut jdruby_gc::Visitor) {
     for t in (*(&raw const THREADS)).iter() {
         v.visit_value(t.ctx);
-        v.visit_value(t.exc);
-        v.visit_value(t.value);
-        v.visit_value(t.interrupt);
+        t.interrupts.visit(v);
     }
     v.visit_value(ROOT_LOCALS);
-    v.visit_value(MAIN_INTERRUPT);
+    (*(&raw const MAIN_INTERRUPTS)).visit(v);
 }
 fn threads() -> &'static mut Vec<GThread> {
     unsafe { &mut *(&raw mut THREADS) }
 }
 fn find(ctx: Value) -> Option<&'static mut GThread> {
     threads().iter_mut().find(|t| t.ctx == ctx)
+}
+fn interrupts(ctx: Value) -> &'static mut Interrupts {
+    if ctx.is_nil() {
+        unsafe { &mut *(&raw mut MAIN_INTERRUPTS) }
+    } else {
+        &mut find(ctx).unwrap().interrupts
+    }
 }
 /// Is the running coroutine a green thread (vs. the main thread or a Fiber)?
 fn current_thread() -> Option<Value> {
@@ -146,43 +227,61 @@ fn owner_thread() -> Option<Value> {
 /// Kind::Fiber object of class `class`; keep it in the Thread object). It
 /// first runs when the current thread blocks.
 pub fn sched_spawn(class: Value, f: CoroFn, data: Value) -> Value {
+    sched_try_spawn(class, f, data).expect("cannot allocate a thread stack")
+}
+/// Fallible entry point used by Thread.new. A failed allocation must
+/// not leave a scheduler context, timer, or Thread.list entry behind.
+pub fn sched_try_spawn(class: Value, f: CoroFn, data: Value) -> Option<Value> {
     ONCE.call_once(|| jdruby_gc::add_root_provider(roots));
-    let ctx = coro_new(class, f, data);
-    threads().push(GThread { ctx, exc: Value::NIL, value: Value::NIL, done: false, interrupt: Value::NIL, deadline: None, blocked: false, os_name: [0; 16] });
+    let ctx = crate::fiber::coro_try_new(class, f, data)?;
+    let masks = interrupts(sched_current()).masks.clone();
+    let interrupts = Interrupts { masks, ..Interrupts::new() };
+    threads().push(GThread { ctx, done: false, interrupts, deadline: None, blocked: false, os_name: [0; 16] });
     timer_start(main_thread());
     TIMER_ALIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    ctx
+    Some(ctx)
 }
 /// Context of the running thread (nil = main thread).
 pub fn sched_current() -> Value {
     // a Fiber running inside a green thread belongs to that thread (Thread.current)
     owner_thread().unwrap_or(Value::NIL)
 }
+/// Execution context visible to Thread#backtrace and Thread#[].
+pub fn sched_active_coro(ctx: Value) -> Value {
+    let running = sched_current();
+    if ctx == running {
+        coro_current()
+    } else if ctx.is_nil() {
+        crate::fiber::coro_driver(running)
+    } else {
+        crate::fiber::coro_parked(ctx).unwrap_or(ctx)
+    }
+}
 pub fn sched_alive(ctx: Value) -> bool {
     find(ctx).is_some_and(|t| !t.done)
+}
+fn outcome(ctx: Value) -> Option<Result<Value, Value>> {
+    coro_payload(ctx)?.thread_result
 }
 /// "run" (running or runnable), "sleep" (blocked in a wait), false (finished
 /// normally), nil (ended by an exception) — Thread#status.
 pub fn sched_status(ctx: Value) -> Value {
     match find(ctx) {
-        Some(t) if t.done => if t.exc.is_nil() { Value::FALSE } else { Value::NIL },
+        Some(GThread { done: true, .. }) | None => if matches!(outcome(ctx), Some(Err(_))) { Value::NIL } else { Value::FALSE },
         Some(t) if Some(t.ctx) == current_thread() => str_from("run"),
         Some(t) if t.blocked => str_from("sleep"),
         Some(_) => str_from("run"),
-        None => Value::FALSE,
     }
 }
 /// Call in the child right after fork(2): like CRuby only the forking thread
 /// survives; every other green thread is finished (status false, value nil)
 /// without unwinding, so its `ensure` never runs in the child.
 pub fn sched_after_fork() {
-    let cur = current_thread();
+    let cur = owner_thread();
     for t in threads().iter_mut() {
         if Some(t.ctx) != cur && !t.done {
             t.done = true;
-            t.exc = Value::NIL;
-            t.value = Value::NIL;
-            t.interrupt = Value::NIL;
+            t.interrupts = Interrupts::new();
             t.deadline = None;
             t.blocked = false;
         }
@@ -191,8 +290,10 @@ pub fn sched_after_fork() {
         if cur.is_none() {
             (*(&raw mut FD_WAITS)).clear();
         }
-        MAIN_INTERRUPT = Value::NIL;
+        (*(&raw mut MAIN_INTERRUPTS)).queue.clear();
     }
+    // The child cannot wait for an initializer on a discarded thread.
+    vm().regexp_owners.retain(|_, owner| *owner == cur.unwrap_or(Value::NIL));
 }
 /// Thread-local storage slot (a Value the caller manages, e.g. a Hash) of
 /// `ctx` (nil = main thread).
@@ -211,26 +312,69 @@ pub fn sched_locals(ctx: Value) -> &'static mut Value {
 /// `sched_sleep`, `sched_join`, `sched_wait_fd`) returns `Err` with `exc` as
 /// the pending value. `exc` is an exception object (Thread#raise) or any
 /// other pending value the caller unwinds with (e.g. a throw tag for
-/// Thread#kill, so `ensure` blocks run). A later interrupt replaces an
-/// undelivered one. Returns false if the thread has finished.
+/// Thread#kill, so `ensure` blocks run). Returns false if the thread has finished.
 pub fn sched_interrupt(ctx: Value, exc: Value) -> bool {
-    if ctx.is_nil() {
-        // PROGRESS too: the main thread may be in sched_wait's round, and an undelivered
-        // interrupt is not a deadlock (timeout gem 0.6.1: tests/gems/repro/timeout_gem_queue_pop.rb)
-        unsafe {
-            MAIN_INTERRUPT = exc;
-            PROGRESS = true;
-        }
-        return true;
+    if !ctx.is_nil() && !sched_alive(ctx) {
+        return false;
     }
-    match find(ctx) {
-        Some(t) if !t.done => {
-            t.interrupt = exc;
-            unsafe { PROGRESS = true };
-            true
-        }
-        _ => false,
+    ONCE.call_once(|| jdruby_gc::add_root_provider(roots));
+    interrupts(ctx).queue.push(exc);
+    // The main thread may be in sched_wait's round. Delivery is progress,
+    // including when a timeout watcher interrupted the driver itself.
+    unsafe { PROGRESS = true };
+    true
+}
+pub fn sched_pending_interrupt(ctx: Value, class: Option<Value>) -> bool {
+    if !ctx.is_nil() && !sched_alive(ctx) {
+        return false;
     }
+    interrupts(ctx).queue.iter().any(|&e| class.is_none_or(|c| class_includes(Interrupts::class(e), c)))
+}
+/// Thread.handle_interrupt. Keep the mask in force across yields and remove
+/// it on every exit path, including exceptions and nonlocal returns.
+pub fn sched_handle_interrupt(th: &mut Thread, hash: Value, block: Value) -> R {
+    let mut mask = Vec::new();
+    for (cls, sym) in hash_pairs(hash) {
+        let timing = if sym == intern("immediate") {
+            Timing::Immediate
+        } else if sym == intern("on_blocking") {
+            Timing::OnBlocking
+        } else if sym == intern("never") {
+            Timing::Never
+        } else {
+            return Err(th.arg_error("unknown mask signature"));
+        };
+        mask.push((cls, timing));
+    }
+    if mask.is_empty() {
+        return yield1(th, block, Value::NIL);
+    }
+    ONCE.call_once(|| jdruby_gc::add_root_provider(roots));
+    let ctx = sched_current();
+    interrupts(ctx).masks.push(mask);
+    // The VM checks pending interrupts at a safepoint inside the block
+    // (including its return), then again with the outer mask restored.
+    let mut result = yield1(th, block, Value::NIL);
+    let _g = root_scope();
+    let pending = root(th.clear_pending());
+    if let Err(e) = sched_check_interrupt(th, false) {
+        result = Err(e);
+    } else {
+        th.head.pending = pending;
+    }
+    interrupts(ctx).masks.pop();
+    let pending = root(th.clear_pending());
+    sched_check_interrupt(th, false)?;
+    th.head.pending = pending;
+    result
+}
+/// Mutex#sleep has to own the mutex again before async exceptions can run.
+pub fn sched_uninterruptible<T>(th: &mut Thread, body: impl FnOnce(&mut Thread) -> R<T>) -> R<T> {
+    let ctx = sched_current();
+    interrupts(ctx).held += 1;
+    let r = body(th);
+    interrupts(ctx).held -= 1;
+    r
 }
 /// Signal.trap handlers run on the main thread (CRuby): the dispatcher queues the
 /// signal number here and the main thread runs TRAP_HOOK at its next interrupt check.
@@ -259,22 +403,27 @@ pub fn sched_run_main_traps(th: &mut Thread) -> R<()> {
     }
 }
 /// Take the running thread's pending interruption, as an `Err`.
-fn check_interrupt(th: &mut Thread) -> R<()> {
-    sched_run_main_traps(th)?;
-    // a Fiber takes the interruptions of the thread it runs in (main or green)
-    let slot: &mut Value = match owner_thread() {
-        Some(ctx) => &mut find(ctx).unwrap().interrupt,
-        None => unsafe { &mut *(&raw mut MAIN_INTERRUPT) },
-    };
-    if slot.is_nil() {
-        return Ok(());
+pub fn sched_check_interrupt(th: &mut Thread, blocking: bool) -> R<()> {
+    let ctx = sched_current();
+    if ctx.is_nil() && interrupts(ctx).held == 0 {
+        sched_run_main_traps(th)?;
     }
-    let e = std::mem::replace(slot, Value::NIL);
+    let Some(e) = interrupts(ctx).take(blocking) else { return Ok(()) };
+    Err(raise_in_context(th, e))
+}
+/// rb_exc_raise sends #exception again in the receiving thread or fiber.
+/// Internal unwind tokens pass through without any Ruby calls.
+pub fn raise_in_context(th: &mut Thread, e: Value) -> Exc {
     if e.is_heap() && kind_of_heap(e) != Kind::Internal as u8 {
-        return Err(raise_value(th, e));
+        let _g = root_scope();
+        match call(th, root(e), sym::EXCEPTION, &[]) {
+            Ok(exc) if is_exception(exc) => return raise_value(th, exc),
+            Ok(_) => return th.type_error("exception object expected"),
+            Err(failure) => return failure,
+        }
     }
     th.head.pending = e;
-    Err(Exc)
+    Exc
 }
 
 /// Resume one thread from the driver; records its end.
@@ -309,14 +458,13 @@ fn run_one(th: &mut Thread, i: usize) {
     if !coro_alive(ctx) {
         let t = find(ctx).unwrap();
         t.done = true;
+        t.interrupts = Interrupts::new();
+        // A suspended Fiber abandoned by the exiting thread never unwinds.
+        vm().regexp_owners.retain(|_, owner| *owner != ctx);
         unsafe { PROGRESS = true };
-        match r {
-            Ok(v) => t.value = v,
-            Err(_) => {
-                t.exc = th.head.pending;
-                th.head.pending = Value::NIL;
-            }
-        }
+        let result = r.map_err(|_| th.clear_pending());
+        coro_payload(ctx).unwrap().thread_result = Some(result);
+        wb(ctx, result.unwrap_or_else(|v| v));
     } else if r.is_err() {
         th.head.pending = Value::NIL;
     }
@@ -330,15 +478,19 @@ fn run_one(th: &mut Thread, i: usize) {
 pub static mut FIBER_BLOCK_HOOK: Option<fn(&mut Thread, Option<Instant>) -> Option<R<()>>> = None;
 
 pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Option<Instant>) -> R<bool> {
+    wait_impl(th, ready, deadline, true)
+}
+fn wait_impl(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Option<Instant>, fiber_hooks: bool) -> R<bool> {
     loop {
-        check_interrupt(th)?;
+        sched_check_interrupt(th, false)?;
         if ready() {
             return Ok(true);
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Ok(false);
         }
-        if let Some(h) = unsafe { FIBER_BLOCK_HOOK } {
+        sched_check_interrupt(th, true)?;
+        if let Some(h) = unsafe { FIBER_BLOCK_HOOK }.filter(|_| fiber_hooks) {
             if let Some(r) = h(th, deadline) {
                 r?;
                 continue;
@@ -359,7 +511,7 @@ pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Op
                 t.blocked = false;
             }
             r?;
-            check_interrupt(th)?;
+            sched_check_interrupt(th, true)?;
             if ready() {
                 unsafe { PROGRESS = true };
                 return Ok(true);
@@ -368,6 +520,7 @@ pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Op
         }
         // the main thread (or a Fiber on it) drives one round; meanwhile it is
         // blocked (Thread.main.status == "sleep" as seen by the other threads)
+        let _round = DriverRound::enter();
         let _blk = MainBlocked::enter();
         unsafe {
             PROGRESS = false;
@@ -382,6 +535,7 @@ pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Op
                 if (coro_state(ctx) == Some(CoroState::Suspended) || coro_state(ctx) == Some(CoroState::Created)) && !coro_in_chain(ctx) {
                     ran = true;
                     run_one(th, i);
+                    sched_check_interrupt(th, true)?;
                 }
             }
             if ready() {
@@ -406,6 +560,26 @@ pub fn sched_wait(th: &mut Thread, ready: &mut dyn FnMut() -> bool, deadline: Op
             // nobody can move: every thread waits on something only a
             // blocked thread could provide
             return Err(deadlock(th));
+        }
+    }
+}
+// The driver indexes THREADS over a full round. A trap can recursively
+// enter a wait or Thread.pass, so compact only on the outermost return.
+static mut DRIVER_DEPTH: usize = 0;
+struct DriverRound;
+impl DriverRound {
+    fn enter() -> Self {
+        unsafe { DRIVER_DEPTH += 1 };
+        DriverRound
+    }
+}
+impl Drop for DriverRound {
+    fn drop(&mut self) {
+        unsafe {
+            DRIVER_DEPTH -= 1;
+            if DRIVER_DEPTH == 0 {
+                threads().retain(|t| !t.done);
+            }
         }
     }
 }
@@ -440,7 +614,7 @@ extern "C" {
 /// Block the OS thread until a waited fd is ready or `d` passed (None = no
 /// deadline: only an fd can end the wait).
 fn idle_wait(d: Option<Duration>) {
-    let waits: Vec<(i32, i16)> = unsafe { (*(&raw const FD_WAITS)).iter().map(|&(f, e, _)| (f, e)).collect() };
+    let waits: Vec<(i32, i16)> = unsafe { (*(&raw const FD_WAITS)).iter().map(|w| (w.fd, w.events)).collect() };
     #[cfg(unix)]
     if !waits.is_empty() {
         let mut p: Vec<PollFd> = waits.iter().map(|&(fd, events)| PollFd { fd, events, revents: 0 }).collect();
@@ -465,32 +639,75 @@ fn idle_wait(d: Option<Duration>) {
 pub static mut FIBER_IO_HOOK: Option<fn(&mut Thread, i32, i16, Option<Instant>) -> Option<R<i16>>> = None;
 
 pub fn sched_wait_fd(th: &mut Thread, fd: i32, events: i16, deadline: Option<Instant>) -> R<i16> {
+    wait_fd_impl(th, fd, events, deadline, true, None)
+}
+/// Observe interrupts without consuming them. A blocking C region must first
+/// finish its unblock callback and release any references to the caller's
+/// stack. rb_thread_call_without_gvl2 also defers raising to the next check.
+pub fn sched_native_interrupted(ctx: Value) -> bool {
+    if ctx.is_nil() && unsafe { !(*(&raw const MAIN_TRAPS)).is_empty() } {
+        return true;
+    }
+    if !ctx.is_nil() && !sched_alive(ctx) {
+        return false;
+    }
+    let ints = interrupts(ctx);
+    ints.queue.iter().any(|&e| ints.enabled(e, true))
+}
+/// The C API's private completion socket has no Ruby IO object. Keep
+/// running the other Ruby threads while the native worker finishes,
+/// without calling a Fiber scheduler on the worker's internal descriptor.
+/// None indicates an interrupt, Some(false) a timeout.
+pub fn sched_wait_native(th: &mut Thread, fd: i32, deadline: Option<Instant>, interruptible: bool) -> R<Option<bool>> {
+    let watch = interruptible.then(sched_current).filter(|&c| interrupts(c).held == 0);
+    sched_uninterruptible(th, |th| {
+        let r = wait_fd_impl(th, fd, 1 /* POLLIN */, deadline, false, watch)?;
+        Ok((r >= 0).then_some(r != 0))
+    })
+}
+fn wait_fd_impl(th: &mut Thread, fd: i32, events: i16, deadline: Option<Instant>, fiber_hooks: bool, watch: Option<Value>) -> R<i16> {
     let mut rev = poll_now(fd, events);
     if rev != 0 {
         return Ok(rev);
     }
-    if let Some(h) = unsafe { FIBER_IO_HOOK } {
+    if let Some(h) = unsafe { FIBER_IO_HOOK }.filter(|_| fiber_hooks) {
         if let Some(r) = h(th, fd, events, deadline) {
             return r;
         }
     }
     let w = unsafe { &mut *(&raw mut FD_WAITS) };
-    match w.iter_mut().find(|e| e.0 == fd && e.1 == events) {
-        Some(e) => e.2 += 1,
-        None => w.push((fd, events, 1)),
-    }
-    let r = sched_wait(th, &mut || {
+    let matches = |e: &FdWait| e.fd == fd && e.events == events;
+    let generation = match w.iter_mut().find(|e| matches(e)) {
+        Some(e) => { e.count += 1; e.generation }
+        None => { w.push(FdWait { fd, events, count: 1, generation: 0 }); 0 }
+    };
+    let mut closed = false;
+    let r = wait_impl(th, &mut || {
+        // Private completion fds owned by native workers bypass Ruby IO.
+        if fiber_hooks {
+            let waits = unsafe { &*(&raw const FD_WAITS) };
+            if waits.iter().any(|e| matches(e) && e.generation != generation) {
+                closed = true;
+                return true;
+            }
+        }
         rev = poll_now(fd, events);
+        if rev == 0 && watch.is_some_and(sched_native_interrupted) {
+            rev = -1;
+        }
         rev != 0
-    }, deadline);
+    }, deadline, fiber_hooks);
     let w = unsafe { &mut *(&raw mut FD_WAITS) };
-    if let Some(i) = w.iter().position(|e| e.0 == fd && e.1 == events) {
-        w[i].2 -= 1;
-        if w[i].2 == 0 {
+    if let Some(i) = w.iter().position(matches) {
+        w[i].count -= 1;
+        if w[i].count == 0 {
             w.swap_remove(i);
         }
     }
     r?;
+    if closed {
+        return Err(th.raise(vm().c.io_error, "stream closed in another thread"));
+    }
     Ok(rev)
 }
 fn poll_now(fd: i32, events: i16) -> i16 {
@@ -518,6 +735,8 @@ fn deadlock(th: &mut Thread) -> Exc {
 /// re-raises the exception that ended it. `deadline` = join(timeout):
 /// Ok(None) when it expired.
 pub fn sched_join(th: &mut Thread, ctx: Value, deadline: Option<Instant>) -> R<Option<Value>> {
+    let _g = root_scope();
+    root(ctx);
     if Some(ctx) == current_thread() {
         return Err(th.raise(vm().c.runtime_error, "Target thread must not be current thread"));
     }
@@ -525,22 +744,18 @@ pub fn sched_join(th: &mut Thread, ctx: Value, deadline: Option<Instant>) -> R<O
     if !ok {
         return Ok(None);
     }
-    match find(ctx) {
-        Some(t) if !t.exc.is_nil() => {
-            let e = t.exc;
+    match outcome(ctx) {
+        Some(Err(e)) => {
             // abort_on_exception also queued this exception for the joiner (the main
             // thread): CRuby raises it once there; drop the queued copy (compat5:
             // activerecord connection_pool_test, test/cases/helper.rb sets it)
-            let slot: &mut Value = match owner_thread() {
-                Some(c) => &mut find(c).unwrap().interrupt,
-                None => unsafe { &mut *(&raw mut MAIN_INTERRUPT) },
-            };
-            if *slot == e {
-                *slot = Value::NIL;
+            let q = &mut interrupts(sched_current()).queue;
+            if let Some(i) = q.iter().position(|&p| p == e) {
+                q.remove(i);
             }
-            Err(raise_value(th, e))
+            Err(raise_in_context(th, e))
         }
-        Some(t) => Ok(Some(t.value)),
+        Some(Ok(v)) => Ok(Some(v)),
         None => Ok(Some(Value::NIL)),
     }
 }
@@ -554,8 +769,9 @@ pub fn sched_pass(th: &mut Thread) -> R<()> {
         } else {
             coro_park(th, owner)?;
         }
-        return check_interrupt(th);
+        return sched_check_interrupt(th, false);
     }
+    let _round = DriverRound::enter();
     for i in 0..threads().len() {
         if i < threads().len() && !threads()[i].done && matches!(coro_state(threads()[i].ctx), Some(CoroState::Suspended | CoroState::Created)) && !coro_in_chain(threads()[i].ctx) {
             run_one(th, i);
@@ -564,7 +780,7 @@ pub fn sched_pass(th: &mut Thread) -> R<()> {
     // the main thread's Thread.pass is an interrupt check too (trap handlers, and a
     // Thread#raise from the thread that just ran: Timeout's watcher interrupting a
     // computing main thread through the time slice, tests/stdlib/compat6_timeout_*.rb)
-    check_interrupt(th)
+    sched_check_interrupt(th, false)
 }
 /// Time slice (CRuby TIME_QUANTUM: 100 ms; compat4: a thread spinning in a loop starved
 /// every other green thread). Once a green thread exists, a timer OS thread sets
@@ -633,13 +849,14 @@ pub fn sched_tick_slow(th: &mut Thread) -> R<()> {
 }
 /// Is any green thread other than the running one still alive?
 pub fn sched_others_alive() -> bool {
-    let cur = current_thread();
+    let cur = owner_thread();
     threads().iter().any(|t| !t.done && Some(t.ctx) != cur) || cur.is_some()
 }
 /// Kernel#sleep inside threads: other threads run while this one sleeps.
 pub fn sched_sleep(th: &mut Thread, d: Duration) -> R<()> {
     let end = Instant::now() + d;
     if threads().iter().all(|t| t.done) && current_thread().is_none() {
+        sched_check_interrupt(th, true)?;
         jdruby_gc::blocking_enter(th.head_ptr());
         std::thread::sleep(d);
         jdruby_gc::blocking_leave(th.head_ptr());

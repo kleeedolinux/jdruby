@@ -36,6 +36,28 @@ pub const THREAD_FRAME_OFFSET: usize = 0;
 pub const THREAD_PENDING_OFFSET: usize = 8;
 pub const THREAD_INTERRUPT_OFFSET: usize = 16;
 
+/// TracePoint event bits shared with the generated code.
+pub mod trace_ev {
+    pub const LINE: u32 = 1;
+    pub const CLASS: u32 = 2;
+    pub const END: u32 = 4;
+    pub const CALL: u32 = 8;
+    pub const RETURN: u32 = 16;
+    pub const C_CALL: u32 = 32;
+    pub const C_RETURN: u32 = 64;
+    pub const RAISE: u32 = 128;
+    pub const B_CALL: u32 = 256;
+    pub const B_RETURN: u32 = 512;
+    pub const THREAD_BEGIN: u32 = 1024;
+    pub const THREAD_END: u32 = 2048;
+    pub const RESCUE: u32 = 4096;
+    pub const SCRIPT_COMPILED: u32 = 8192;
+    pub const NAMES: [&str; 14] = [
+        "line", "class", "end", "call", "return", "c_call", "c_return", "raise", "b_call", "b_return", "thread_begin",
+        "thread_end", "rescue", "script_compiled",
+    ];
+}
+
 /// One activation. Compiled code reserves it on the native stack, fills it and
 /// links it into `ThreadHead::frame`; on exit it stores `prev` back. Frames
 /// give the runtime `self`, the block, the lexical scope, backtraces and

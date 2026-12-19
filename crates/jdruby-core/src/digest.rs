@@ -117,10 +117,7 @@ fn hexencode(b: &[u8]) -> Value {
     str_from(s)
 }
 fn bytes_arg(th: &mut Thread, v: Value) -> R<Vec<u8>> {
-    let s = if is_string(v) { v } else { call(th, v, intern("to_str"), &[])? };
-    if !is_string(s) {
-        return Err(th.type_error(format!("no implicit conversion of {} into String", class_name(obj_class(v)))));
-    }
+    let s = expect_str(th, v)?;
     Ok(str_bytes(s).to_vec())
 }
 fn unimpl(th: &mut Thread, s: Value, m: &str) -> Exc {
@@ -140,7 +137,7 @@ fn base_alloc(th: &mut Thread, c: Value) -> R {
         let m = ivar_get(k, intern("__digest_algo"));
         if is_string(m) {
             let algo = str_lossy(m);
-            let h = H::new(&algo).unwrap();
+            let h = H::new(&algo).ok_or_else(|| th.raise(vm().c.not_implemented_error, "unknown digest algorithm"))?;
             return Ok(typed_new(c, Kind::Struct, Box::new(Base { algo, h })));
         }
         k = superclass_of(k);
@@ -170,12 +167,23 @@ fn hex_of(th: &mut Thread, v: Value) -> R {
     Ok(hexencode(&b))
 }
 
-fn define_digest(th: &mut Thread) -> R<()> {
+fn digest_module(th: &mut Thread) -> R {
     let d = define_module("Digest");
+    if !is_module(d) {
+        return Err(th.type_error("Digest is not a module"));
+    }
+    Ok(d)
+}
+
+fn define_digest(th: &mut Thread) -> R<()> {
+    let d = digest_module(th)?;
     def_s(d, "hexencode", 1, |th, _, a, _| hex_of(th, a[0]));
     let inst = define_module_under(d, "Instance");
+    if !is_module(inst) {
+        return Err(th.type_error("Digest::Instance is not a module"));
+    }
     def(inst, "update", 1, |th, s, _, _| Err(unimpl(th, s, "update")));
-    def(inst, "<<", 1, |th, s, _, _| Err(unimpl(th, s, "<<")));
+    def_alias(inst, "<<", "update");
     def_private(inst, "finish", 0, |th, s, _, _| Err(unimpl(th, s, "finish")));
     def(inst, "reset", 0, |th, s, _, _| Err(unimpl(th, s, "reset")));
     def(inst, "new", 0, |th, s, _, _| { let c = call(th, s, intern("clone"), &[])?; call(th, c, intern("reset"), &[])?; Ok(c) });
@@ -192,11 +200,17 @@ fn define_digest(th: &mut Thread) -> R<()> {
     });
     def(inst, "==", 1, |th, s, a, b| {
         let o = a[0];
-        let inst = const_get_own(const_get_own(vm().c.object, intern("Digest")).unwrap(), intern("Instance")).unwrap();
-        if is_a(o, inst) {
+        let inst = const_get_own(vm().c.object, intern("Digest"))
+            .filter(|&d| is_module(d))
+            .and_then(|d| const_get_own(d, intern("Instance")));
+        if inst.is_some_and(|m| is_module(m) && is_a(o, m)) {
             let x = i_digest(th, s, &[], b)?;
             let y = i_digest(th, o, &[], b)?;
-            return Ok(bool_v(str_bytes(x)[..] == str_bytes(y)[..]));
+            // #finish is overridable. Validate both results before treating
+            // their native payloads as String buffers.
+            let x = expect_str(th, x)?;
+            let y = expect_str(th, y)?;
+            return Ok(bool_v(x == y || str_bytes(x)[..] == str_bytes(y)[..]));
         }
         if !respond_to(o, intern("to_str"), false) && !is_string(o) {
             return Ok(Value::FALSE);
@@ -206,12 +220,18 @@ fn define_digest(th: &mut Thread) -> R<()> {
         let hx = str_lossy(hex_of(th, x)?);
         Ok(bool_v(hx.as_bytes() == &other[..]))
     });
-    def(inst, "digest_length", 0, |th, s, _, b| { let v = i_digest(th, s, &[], b)?; Ok(usz(str_bytes(v).len())) });
+    def(inst, "digest_length", 0, |th, s, _, b| {
+        let v = i_digest(th, s, &[], b)?;
+        Ok(usz(str_bytes(expect_str(th, v)?).len()))
+    });
     def(inst, "size", 0, |th, s, _, _| call(th, s, intern("digest_length"), &[]));
     def(inst, "length", 0, |th, s, _, _| call(th, s, intern("digest_length"), &[]));
     def(inst, "block_length", 0, |th, s, _, _| Err(unimpl(th, s, "block_length")));
 
     let cls = define_class_under(d, "Class", vm().c.object);
+    if !is_class(cls) {
+        return Err(th.type_error("Digest::Class is not a class"));
+    }
     include_module(th, cls, inst)?;
     def_private(cls, "initialize", 0, |_, _, _, _| Ok(Value::NIL));
     def_s(cls, "digest", -1, |th, c, a, _| {
@@ -227,11 +247,14 @@ fn define_digest(th: &mut Thread) -> R<()> {
     });
 
     let b = define_class_under(d, "Base", cls);
+    if !is_class(b) {
+        return Err(th.type_error("Digest::Base is not a class"));
+    }
     cdata(b).alloc = Some(base_alloc);
     def(b, "reset", 0, |th, s, _, _| { let x = base(th, s)?; x.h = H::new(&x.algo).unwrap(); Ok(s) });
     let upd: RFn = |th, s, a, _| { let bs = bytes_arg(th, a[0])?; base(th, s)?.h.update(&bs); Ok(s) };
     def(b, "update", 1, upd);
-    def(b, "<<", 1, upd);
+    def_alias(b, "<<", "update");
     def_private(b, "finish", 0, |th, s, _, _| { let x = base(th, s)?; let v = x.h.finish(); x.h = H::new(&x.algo).unwrap(); Ok(str_from_vec(v, ENC_BINARY)) });
     def(b, "digest_length", 0, |th, s, _, _| Ok(usz(base(th, s)?.h.digest_len())));
     def(b, "block_length", 0, |th, s, _, _| Ok(usz(base(th, s)?.h.block_len())));
@@ -253,10 +276,14 @@ fn define_digest(th: &mut Thread) -> R<()> {
 
 fn algo_class(th: &mut Thread, name: &str) -> R<()> {
     require(th, "digest")?;
-    let d = define_module("Digest");
-    let b = const_get_own(d, intern("Base")).unwrap();
+    let d = digest_module(th)?;
+    let b = const_get_own(d, intern("Base")).filter(|&c| is_class(c))
+        .ok_or_else(|| th.type_error("Digest::Base is not a class"))?;
     let c = define_class_under(d, name, b);
-    ivar_set_raw(c, intern("__digest_algo"), str_from(name));
+    if !is_class(c) || !class_includes(c, b) {
+        return Err(th.type_error(format!("superclass mismatch for class {name}")));
+    }
+    ivar_set_raw(c, intern("__digest_algo"), freeze(str_from(name)));
     Ok(())
 }
 
@@ -273,11 +300,13 @@ pub fn init() {
     });
     f.insert("digest/bubblebabble.so".into(), |th| {
         require(th, "digest")?;
-        let d = define_module("Digest");
+        let d = digest_module(th)?;
         def_s(d, "bubblebabble", 1, |th, _, a, _| { let b = bytes_arg(th, a[0])?; Ok(str_from(bubblebabble(&b))) });
-        let inst = const_get_own(d, intern("Instance")).unwrap();
+        let inst = const_get_own(d, intern("Instance")).filter(|&m| is_module(m))
+            .ok_or_else(|| th.type_error("Digest::Instance is not a module"))?;
         def(inst, "bubblebabble", 0, |th, s, _, b| { let v = i_digest(th, s, &[], b)?; let x = bytes_arg(th, v)?; Ok(str_from(bubblebabble(&x))) });
-        let cls = const_get_own(d, intern("Class")).unwrap();
+        let cls = const_get_own(d, intern("Class")).filter(|&c| is_class(c))
+            .ok_or_else(|| th.type_error("Digest::Class is not a class"))?;
         def_s(cls, "bubblebabble", -1, |th, c, a, _| { let v = call(th, c, intern("digest"), a)?; let x = bytes_arg(th, v)?; Ok(str_from(bubblebabble(&x))) });
         Ok(())
     });

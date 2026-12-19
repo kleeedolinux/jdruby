@@ -176,8 +176,8 @@ class BasicSocket < IO
   end
 
   def close_read
+    raise IOError, "closed stream" if closed?
     return nil if @__rd_closed
-    JDSock.shutdown(fileno, 0) rescue nil
     @__rd_closed = true
     super
   end
@@ -196,27 +196,21 @@ class BasicSocket < IO
   private :__fill
 
   def close_write
-    flush
-    JDSock.shutdown(fileno, 1) rescue nil
-    super rescue nil
-    nil
+    raise IOError, "closed stream" if closed?
+    return nil if @__wr_closed
+    @__wr_closed = true
+    super
   end
 
   def send(mesg, flags = 0, dest = nil)
     dest = dest.to_sockaddr if dest.is_a?(Addrinfo)
     flush
     mesg = mesg.to_str unless mesg.is_a?(String)
-    # a full send buffer waits like any blocking IO (the other threads keep running)
-    # (CRuby's sockets are O_NONBLOCK: one send(2), waiting only while nothing can be sent)
-    loop do
-      r = JDSock.send(fileno, mesg, flags, dest, true)
-      return r unless r == :wait_writable
-      wait_writable
-    end
+    JDSock.send(self, mesg, flags, dest, false)
   end
 
   def recv(len, flags = 0, str = nil)
-    d = __rbuf_take(len) || JDSock.recv(fileno, len, flags, false)[0]
+    d = __rbuf_take(len) || JDSock.recv(self, len, flags, false)[0]
     return nil if __eof?(d, len)
     __fill(str, d)
   end
@@ -229,7 +223,7 @@ class BasicSocket < IO
   private :__rbuf_take
 
   def __recv_nonblock(len, flag, str, exception)
-    r = JDSock.recv(fileno, len, flag, true)
+    r = JDSock.recv(self, len, flag, true)
     if r == :wait_readable
       return :wait_readable unless exception
       raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - recvfrom(2) would block"
@@ -256,7 +250,7 @@ class BasicSocket < IO
 
   def __sendmsg_nonblock(mesg, flags, dest, _controls, exception)
     dest = dest.to_sockaddr if dest.is_a?(Addrinfo)
-    r = JDSock.send(fileno, mesg.to_s, flags, dest, true)
+    r = JDSock.send(self, mesg.to_s, flags, dest, true)
     if r == :wait_writable
       return r unless exception
       raise IO::EAGAINWaitWritable, "Resource temporarily unavailable - sendmsg(2) would block"
@@ -266,14 +260,14 @@ class BasicSocket < IO
   private :__sendmsg_nonblock
 
   def __recvmsg(dlen, flags, _clen, _scm)
-    d, sa = JDSock.recv(fileno, dlen || 65536, flags, false)
+    d, sa = JDSock.recv(self, dlen || 65536, flags, false)
     return nil if __eof?(d, dlen || 65536)
     [d, Addrinfo.__sock(sa || "", __socktype), 0]
   end
   private :__recvmsg
 
   def __recvmsg_nonblock(dlen, flags, _clen, _scm, exception)
-    r = JDSock.recv(fileno, dlen || 65536, flags, true)
+    r = JDSock.recv(self, dlen || 65536, flags, true)
     if r == :wait_readable
       return r unless exception
       raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - recvmsg(2) would block"
@@ -347,13 +341,15 @@ class Socket < BasicSocket
 
   def connect(addr)
     addr = addr.to_sockaddr if addr.is_a?(Addrinfo)
-    JDSock.connect(fileno, addr, false, "connect(2) for #{Addrinfo.new(addr).inspect_sockaddr}")
+    addr = String.try_convert(addr) || raise(TypeError, "no implicit conversion of #{addr.class} into String")
+    JDSock.connect(self, addr, false, "connect(2) for #{Addrinfo.new(addr).inspect_sockaddr}")
     0
   end
 
   def __connect_nonblock(addr, exception)
     addr = addr.to_sockaddr if addr.is_a?(Addrinfo)
-    r = JDSock.connect(fileno, addr, true, "connect(2) for #{Addrinfo.new(addr).inspect_sockaddr}")
+    addr = String.try_convert(addr) || raise(TypeError, "no implicit conversion of #{addr.class} into String")
+    r = JDSock.connect(self, addr, true, "connect(2) for #{Addrinfo.new(addr).inspect_sockaddr}")
     if r == :wait_writable
       return r unless exception
       raise IO::EINPROGRESSWaitWritable, "Operation now in progress - connect(2) would block"
@@ -366,12 +362,12 @@ class Socket < BasicSocket
   private :__connect_nonblock
 
   def accept
-    fd, sa = JDSock.accept(fileno, false)
+    fd, sa = JDSock.accept(self, false)
     [Socket.for_fd(fd), Addrinfo.__sock(sa, SOCK_STREAM)]
   end
 
   def __accept_nonblock(exception)
-    r = JDSock.accept(fileno, true)
+    r = JDSock.accept(self, true)
     if r == :wait_readable
       return r unless exception
       raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - accept(2) would block"
@@ -381,18 +377,18 @@ class Socket < BasicSocket
   private :__accept_nonblock
 
   def sysaccept
-    fd, sa = JDSock.accept(fileno, false)
+    fd, sa = JDSock.sysaccept(self)
     [fd, Addrinfo.__sock(sa, SOCK_STREAM)]
   end
 
   def recvfrom(len, flags = 0)
-    d, sa = JDSock.recv(fileno, len, flags, false)
+    d, sa = JDSock.recv(self, len, flags, false)
     return nil if __eof?(d, len)
     [d, sa ? Addrinfo.__sock(sa, __socktype) : nil]
   end
 
   def __recvfrom_nonblock(len, flag, str, exception)
-    r = JDSock.recv(fileno, len, flag, true)
+    r = JDSock.recv(self, len, flag, true)
     if r == :wait_readable
       return r unless exception
       raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - recvfrom(2) would block"
@@ -746,7 +742,7 @@ class IPSocket < BasicSocket
   end
 
   def recvfrom(len, flags = 0)
-    d, sa = JDSock.recv(fileno, len, flags, false)
+    d, sa = JDSock.recv(self, len, flags, false)
     return nil if __eof?(d, len)
     [d, sa ? __addr_array(Addrinfo.new(sa), nil) : nil]
   end
@@ -771,30 +767,24 @@ class TCPSocket < IPSocket
     list = Addrinfo.getaddrinfo(host, port, nil, :STREAM)
     local = local_host || local_port ? Addrinfo.getaddrinfo(local_host, local_port, nil, :STREAM) : nil
     list.each do |ai|
+      if local
+        la = local.find { |l| l.afamily == ai.afamily } or next
+      end
       fd = JDSock.socket(ai.pfamily, Socket::SOCK_STREAM, 0)
+      __send__(:__init_fd, fd)
       begin
         if local
-          la = local.find { |l| l.afamily == ai.afamily } or next
           JDSock.setsockopt(fd, Socket::SOL_SOCKET, Socket::SO_REUSEADDR, [1].pack("i"))
           JDSock.bind(fd, la.to_sockaddr, "bind(2) for #{la.inspect_sockaddr}")
         end
-        if timeout
-          r = JDSock.connect(fd, ai.to_sockaddr, true, "connect(2) for #{ai.inspect_sockaddr}")
-          if r == :wait_writable
-            unless JDSock.wait(fd, true, timeout)
-              raise IO::TimeoutError, "Connect timed out!"
-            end
-            err = JDSock.getsockopt(fd, Socket::SOL_SOCKET, Socket::SO_ERROR).unpack1("i")
-            JDSock.raise_errno(err, "connect(2) for #{ai.inspect_sockaddr}") if err != 0
-          end
-        else
-          JDSock.connect(fd, ai.to_sockaddr, false, "connect(2) for #{ai.inspect_sockaddr}")
-        end
-        __send__(:__init_fd, fd)
+        JDSock.connect(self, ai.to_sockaddr, false, "connect(2) for #{ai.inspect_sockaddr}", timeout)
         return
       rescue SystemCallError => e
-        IO.for_fd(fd).close rescue nil
+        close
         last = e
+      rescue Exception
+        close
+        raise
       end
     end
     if last.is_a?(SystemCallError) && last.message.include?("connect(2)")
@@ -836,16 +826,16 @@ class TCPServer < TCPSocket
   end
 
   def accept
-    fd, = JDSock.accept(fileno, false)
+    fd, = JDSock.accept(self, false)
     TCPSocket.for_fd(fd)
   end
 
   def sysaccept
-    JDSock.accept(fileno, false)[0]
+    JDSock.sysaccept(self)[0]
   end
 
   def __accept_nonblock(exception)
-    r = JDSock.accept(fileno, true)
+    r = JDSock.accept(self, true)
     if r == :wait_readable
       return r unless exception
       raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - accept(2) would block"
@@ -870,20 +860,20 @@ class UDPSocket < IPSocket
 
   def connect(host, port)
     ai = Addrinfo.getaddrinfo(host, port, local_address.afamily, :DGRAM).first
-    JDSock.connect(fileno, ai.to_sockaddr, false, "connect(2) for #{host.inspect} port #{port}")
+    JDSock.connect(self, ai.to_sockaddr, false, "connect(2) for #{host.inspect} port #{port}")
     0
   end
 
   def send(mesg, flags = 0, host = nil, port = nil)
     if port
       ai = Addrinfo.getaddrinfo(host, port, local_address.afamily, :DGRAM).first
-      return JDSock.send(fileno, mesg.to_s, flags, ai.to_sockaddr, false)
+      return JDSock.send(self, mesg.to_s, flags, ai.to_sockaddr, false)
     end
     super(mesg, flags, host)
   end
 
   def __recvfrom_nonblock(len, flag, str, exception)
-    r = JDSock.recv(fileno, len, flag, true)
+    r = JDSock.recv(self, len, flag, true)
     if r == :wait_readable
       return r unless exception
       raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - recvfrom(2) would block"
@@ -923,17 +913,17 @@ class UNIXSocket < BasicSocket
   def peeraddr = ["AF_UNIX", Addrinfo.new(getpeername).unix_path]
 
   def recvfrom(len, flags = 0, str = nil)
-    d, = JDSock.recv(fileno, len, flags, false)
+    d, sa = JDSock.recv(self, len, flags, false)
     return nil if __eof?(d, len)
-    [__fill(str, d), ["AF_UNIX", (Addrinfo.new(getpeername).unix_path rescue "")]]
+    [__fill(str, d), ["AF_UNIX", (Addrinfo.new(sa || getpeername).unix_path rescue "")]]
   end
 
   def send_io(io)
-    raise NotImplementedError, "UNIXSocket#send_io is not implemented in jdruby"
+    JDSock.send_io(self, io)
   end
 
-  def recv_io(*)
-    raise NotImplementedError, "UNIXSocket#recv_io is not implemented in jdruby"
+  def recv_io(klass = IO, mode = nil)
+    JDSock.recv_io(self, klass, mode)
   end
 end
 
@@ -958,16 +948,16 @@ class UNIXServer < UNIXSocket
   end
 
   def accept
-    fd, = JDSock.accept(fileno, false)
+    fd, = JDSock.accept(self, false)
     s = UNIXSocket.for_fd(fd)
     s.instance_variable_set(:@path, @path)
     s
   end
 
-  def sysaccept = JDSock.accept(fileno, false)[0]
+  def sysaccept = JDSock.sysaccept(self)[0]
 
   def __accept_nonblock(exception)
-    r = JDSock.accept(fileno, true)
+    r = JDSock.accept(self, true)
     if r == :wait_readable
       return r unless exception
       raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - accept(2) would block"

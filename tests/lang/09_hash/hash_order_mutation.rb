@@ -14,6 +14,12 @@ t { h = {a: 1}; h.rehash; h.compare_by_identity; s = "k"; h[s] = 1; h["k"] = 2; 
 t { h = Hash.new { |hh, k| "no #{k}" }; [h[:x], h.size, h.fetch(:x, 0), h.dig(:x)] }
 t { h = {1 => :a, 1.0 => :b, 1r => :c}; [h.size, h[1], h[1.0]] }
 t { h = {[1, 2] => :arr, {k: 1} => :hash, nil => :nil, true => :t}; [h[[1, 2]], h[{k: 1}], h[nil], h[true]] }
-t { a = [1]; h = {a => 1}; a << 2; [h[[1, 2]], h.rehash[[1, 2]]] }
+# CRuby uses a one-byte hash hint for small tables. A random collision
+# can allow a lookup even before rehash. Use distinct hints for this check.
+class MutableArrayKey < Array
+  def hash = length
+end
+t { a = MutableArrayKey[1]; h = {a => 1}; a << 2; key = MutableArrayKey[1, 2]; [h[key], h.rehash[key]] }
+t { a = [1]; h = {a => 1}; a << 2; [h.keys.first.equal?(a), h.rehash[[1, 2]]] }
 t { h = {a: 1, b: 2, c: 3}; [h.first, h.first(2), h.take(1), h.drop(2), h.each_slice(2).map(&:to_h)] }
 t { h = {a: 1}; h.default = :d; [h[:zz], h.to_a, h.merge({b: 2})[:zz]] }

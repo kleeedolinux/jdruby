@@ -1,101 +1,286 @@
-//! Threads/GVL, mutexes, IO, Time, Struct, Range, Marshal, Ractor no-ops
+//! Threads/GVL, mutexes, IO, Time, Struct, Range, Marshal, Ractor
 //! and other small parts of the API.
 use crate::jmp::{catch, ok, raise};
 use crate::*;
 use jdruby_runtime::*;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_long, c_void};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 // ---- threads / GVL --------------------------------------------------------------------
 extern "C" {
     fn __errno_location() -> *mut c_int;
 }
+
+// SIGVTALRM is reserved by the VM (Signal.trap rejects it). Use it
+// solely to break a blocking system call in a RUBY_UBF_IO worker.
+// Leave dispositions inherited from an embedder or parent intact.
+extern "C" fn io_interrupt(_: c_int) {}
+static IO_INTERRUPT: std::sync::OnceLock<Option<libc::sighandler_t>> = std::sync::OnceLock::new();
+fn trace_ubf() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("JDRUBY_UBF_TRACE").as_deref() == Ok("1"))
+}
+
+pub(crate) fn init_io_interrupt() {
+    VM_OWNER.set(true);
+    IO_INTERRUPT.get_or_init(|| unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        let check = libc::sigaction(libc::SIGVTALRM, std::ptr::null(), &mut old);
+        if trace_ubf() {
+            eprintln!("jdruby ubf: SIGVTALRM inherited query={check} default={}", old.sa_sigaction == libc::SIG_DFL);
+        }
+        if check != 0 || old.sa_sigaction != libc::SIG_DFL {
+            return None;
+        }
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = io_interrupt as *const () as libc::sighandler_t;
+        // Do not restart the blocked syscall after the handler returns.
+        libc::sigemptyset(&mut action.sa_mask);
+        let rc = libc::sigaction(libc::SIGVTALRM, &action, std::ptr::null_mut());
+        if trace_ubf() {
+            eprintln!("jdruby ubf: SIGVTALRM install={rc}");
+        }
+        (rc == 0).then_some(action.sa_sigaction)
+    });
+}
+
+fn owns_io_interrupt() -> bool {
+    let Some(&Some(handler)) = IO_INTERRUPT.get() else {
+        return false;
+    };
+    // A native extension may have since claimed the signal.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        let check = libc::sigaction(libc::SIGVTALRM, std::ptr::null(), &mut current);
+        let ok = check == 0 && current.sa_sigaction == handler;
+        if !ok && trace_ubf() {
+            eprintln!("jdruby ubf: SIGVTALRM unavailable, query={check}");
+        }
+        ok
+    }
+}
+
+// A native worker may only re-enter Ruby on its originating green thread.
+// Neither VM pointers nor the GC's per-thread state are safe on this worker.
+// The socket is only a wakeup descriptor. Callback addresses and arguments
+// never come from bytes read from a descriptor accessible to user code.
+type NativeFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+enum NativeEvent {
+    Call(NativeFn, usize, c_int),
+    Done,
+}
+struct NativeWorker {
+    wake: UnixStream,
+    send: mpsc::Sender<NativeEvent>,
+    reply: mpsc::Receiver<(usize, c_int)>,
+    interrupted: Arc<AtomicBool>,
+    thread: u64,
+}
+thread_local! {
+    static VM_OWNER: Cell<bool> = const { Cell::new(false) };
+    static WORKER: RefCell<Option<NativeWorker>> = const { RefCell::new(None) };
+}
+impl NativeWorker {
+    fn notify(&self, event: NativeEvent) {
+        if self.send.send(event).is_ok() {
+            let _ = std::io::Write::write_all(&mut &self.wake, &[1]);
+        }
+    }
+}
+struct NativeWait {
+    wake: UnixStream,
+    events: mpsc::Receiver<NativeEvent>,
+    reply: mpsc::Sender<(usize, c_int)>,
+}
+impl NativeWait {
+    /// Process at most one callback. The native caller keeps its arguments
+    /// live until it receives our reply, including across Ruby thread switches.
+    fn poll(&self, t: &mut Thread, deadline: Option<Instant>, interruptible: bool) -> R<Option<bool>> {
+        let fd = self.wake.as_raw_fd();
+        let ready = sched_wait_native(t, fd, deadline, interruptible)?;
+        if ready != Some(true) {
+            return Ok(ready);
+        }
+        // Avoid blocking the VM if another consumer drained the socket.
+        let mut byte = 0u8;
+        unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) };
+        match self.events.try_recv() {
+            Ok(NativeEvent::Done) | Err(mpsc::TryRecvError::Disconnected) => Ok(Some(true)),
+            Err(mpsc::TryRecvError::Empty) => Ok(Some(false)),
+            Ok(NativeEvent::Call(f, data, errno)) => {
+                // A non-local exit must release the worker before unwinding
+                // through its C caller. In particular, never longjmp across
+                // the owner of the join handle or either end of a channel.
+                let result = catch(|| unsafe {
+                    *__errno_location() = errno;
+                    Value(f(data as *mut c_void) as u64)
+                });
+                let errno = unsafe { *__errno_location() };
+                let bits = result.as_ref().map_or(0, |v| v.0);
+                if jdruby_gc::is_heap_object(bits) {
+                    root(Value(bits));
+                }
+                let _ = self.reply.send((bits as usize, errno));
+                result?;
+                Ok(Some(false))
+            }
+        }
+    }
+}
+
 /// Runs a GVL-free function. Ruby threads are green threads on one OS thread, so a
 /// blocking call made in place (nio4r's patched libev wraps epoll_wait in this; puma's
 /// reactor) would freeze every other Ruby thread. The function therefore runs on a
 /// helper OS thread (it must not touch Ruby objects - that is the API contract) while
 /// the calling Ruby thread waits in the scheduler on a socketpair the helper signals.
-/// An interrupt (Thread#raise/kill) calls the unblocking function (unless RUBY_UBF_IO
-/// or NULL), waits for the call to finish, then raises. errno is carried back.
+/// An interrupt (Thread#raise/kill) requests unblocking, waits for the call to
+/// finish, then raises. errno is carried back.
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_call_without_gvl(f: *const c_void, d1: *mut c_void, ubf: *const c_void, d2: *mut c_void) -> *mut c_void {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
+    rb_nogvl(f, d1, ubf, d2, 0)
+}
+
+unsafe fn without_gvl(f: NativeFn, d1: *mut c_void, ubf: *const c_void, d2: *mut c_void, defer: bool) -> R<(*mut c_void, c_int)> {
+    use std::os::unix::thread::JoinHandleExt;
+    let errno = *__errno_location();
     let t = th();
-    let g: unsafe extern "C" fn(*mut c_void) -> *mut c_void = std::mem::transmute(f);
-    let pair = std::os::unix::net::UnixStream::pair();
-    let Ok((mut rd, wr)) = pair else {
-        // no fds left: call in place as before
-        jdruby_gc::blocking_enter(t.head_ptr());
-        let r = g(d1);
-        jdruby_gc::blocking_leave(t.head_ptr());
-        return r;
-    };
-    let (fa, da) = (f as usize, d1 as usize);
-    let h = std::thread::spawn(move || {
-        let g: unsafe extern "C" fn(*mut c_void) -> *mut c_void = unsafe { std::mem::transmute(fa as *const c_void) };
-        let r = unsafe { g(da as *mut c_void) } as usize;
+    if defer {
+        if sched_native_interrupted(sched_current()) {
+            return Ok((std::ptr::null_mut(), 0));
+        }
+    } else {
+        sched_check_interrupt(t, true)?;
+    }
+    let _roots = root_scope();
+    let (rd, wr) = UnixStream::pair()
+        .map_err(|e| t.raise(vm().c.thread_error, format!("cannot create completion socket: {e}")))?;
+    let (send, events) = mpsc::channel();
+    let (reply, responses) = mpsc::channel();
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let thread = sched_locals(sched_current()).0;
+    let worker = NativeWorker { wake: wr, send, reply: responses, interrupted: interrupted.clone(), thread };
+    let wait = NativeWait { wake: rd, events, reply };
+    let io = ubf as isize == -1 && owns_io_interrupt();
+    let da = d1 as usize;
+    let h = std::thread::Builder::new().spawn(move || {
+        if io {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGVTALRM);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+        WORKER.set(Some(worker));
+        unsafe { *__errno_location() = errno };
+        let r = unsafe { f(da as *mut c_void) } as usize;
         let e = unsafe { *__errno_location() };
-        let _ = std::io::Write::write_all(&mut &wr, &[1]);
+        if let Some(worker) = WORKER.take() {
+            worker.notify(NativeEvent::Done);
+        }
         (r, e)
-    });
-    let fd = rd.as_raw_fd();
-    let mut interrupted = false;
+    }).map_err(|e| t.raise(vm().c.thread_error, format!("cannot create native thread: {e}")))?;
+    let fd = wait.wake.as_raw_fd();
+    let mut pending = None;
+    let mut stopping = false;
+    let mut attempts = 0u64;
     loop {
-        match sched_wait_fd(t, fd, 1 /* POLLIN */, None) {
-            Ok(_) => break,
+        // The worker can still be using data on the suspended C stack, or
+        // waiting to re-enter the VM. Always serve callbacks until it exits.
+        // Retry I/O wakeups if a signal raced with syscall entry.
+        let retry = stopping && io && owns_io_interrupt();
+        if retry {
+            let rc = libc::pthread_kill(h.as_pthread_t() as libc::pthread_t, libc::SIGVTALRM);
+            attempts += 1;
+            if trace_ubf() && attempts.is_power_of_two() {
+                eprintln!("jdruby ubf: fd={fd} pthread_kill={rc} attempt={attempts}");
+            }
+        }
+        let deadline = retry.then(|| Instant::now() + Duration::from_millis(10));
+        match wait.poll(t, deadline, !stopping) {
+            Ok(Some(true)) => break,
+            Ok(Some(false)) => continue,
+            Ok(None) => {}
             Err(_) => {
-                if !interrupted {
-                    interrupted = true;
-                    let p = ubf as isize;
-                    if p != 0 && p != -1 {
-                        let u: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(ubf);
-                        u(d2);
-                    }
-                }
-                // keep the pending exception; the call must finish before we raise
-                let exc = t.clear_pending();
-                let mut b = [0u8; 1];
-                let _ = rd.read(&mut b);
-                t.head.pending = exc;
-                break;
+                let p = root(t.clear_pending());
+                pending.get_or_insert(p);
+            }
+        }
+        if stopping {
+            continue;
+        }
+        stopping = true;
+        interrupted.store(true, Ordering::Release);
+        if trace_ubf() {
+            eprintln!("jdruby ubf: interrupted fd={fd} native_io={io}");
+        }
+        if !ubf.is_null() && ubf as isize != -1 {
+            let u: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(ubf);
+            if catch(|| { u(d2); Value::NIL }).is_err() {
+                pending.get_or_insert(root(t.clear_pending()));
             }
         }
     }
-    let (r, e) = h.join().unwrap_or((0, 0));
-    *__errno_location() = e;
-    if interrupted {
-        throw_pending();
+    let (result, errno) = h.join().map_err(|_| t.raise(vm().c.thread_error, "native callback failed"))?;
+    if stopping && trace_ubf() {
+        eprintln!("jdruby ubf: native worker done fd={fd} attempts={attempts}");
     }
-    r as *mut c_void
-}
-fn throw_pending() -> ! {
-    ok::<()>(Err(Exc));
-    unreachable!()
+    if let Some(value) = pending {
+        t.head.pending = value;
+        return Err(Exc);
+    }
+    if !defer {
+        sched_check_interrupt(t, true)?;
+    }
+    Ok((result as *mut c_void, errno))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_call_without_gvl2(f: *const c_void, d1: *mut c_void, u: *const c_void, d2: *mut c_void) -> *mut c_void {
-    rb_thread_call_without_gvl(f, d1, u, d2)
+    rb_nogvl(f, d1, u, d2, 1 /* RB_NOGVL_INTR_FAIL */)
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_nogvl(f: *const c_void, d1: *mut c_void, u: *const c_void, d2: *mut c_void, _fl: c_int) -> *mut c_void {
-    rb_thread_call_without_gvl(f, d1, u, d2)
+pub unsafe extern "C" fn rb_nogvl(f: *const c_void, d1: *mut c_void, u: *const c_void, d2: *mut c_void, fl: c_int) -> *mut c_void {
+    if !VM_OWNER.get() || f.is_null() {
+        *__errno_location() = libc::EINVAL;
+        return std::ptr::null_mut();
+    }
+    // Drop sockets, channels, join handles and GC roots before non-local
+    // exit to the C caller's catch frame.
+    let (result, errno) = ok(without_gvl(std::mem::transmute(f), d1, u, d2, fl & 1 != 0));
+    *__errno_location() = errno;
+    result
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_call_with_gvl(f: *const c_void, d: *mut c_void) -> *mut c_void {
-    let t = th();
-    jdruby_gc::blocking_leave(t.head_ptr());
-    let g: unsafe extern "C" fn(*mut c_void) -> *mut c_void = std::mem::transmute(f);
-    let r = g(d);
-    jdruby_gc::blocking_enter(t.head_ptr());
-    r
+    if f.is_null() {
+        *__errno_location() = libc::EINVAL;
+        return std::ptr::null_mut();
+    }
+    let callback: NativeFn = std::mem::transmute(f);
+    if VM_OWNER.get() {
+        // Ruby 4 allows direct use while already holding the GVL.
+        return callback(d);
+    }
+    let errno = *__errno_location();
+    let response = WORKER.with_borrow(|slot| {
+        let worker = slot.as_ref()?;
+        worker.notify(NativeEvent::Call(callback, d as usize, errno));
+        worker.reply.recv().ok()
+    });
+    let (result, errno) = response.unwrap_or((0, libc::EPERM));
+    *__errno_location() = errno;
+    result as *mut c_void
 }
 #[no_mangle]
 pub unsafe extern "C" fn ruby_thread_has_gvl_p() -> c_int {
-    1
+    c_int::from(VM_OWNER.get())
 }
 #[no_mangle]
 pub unsafe extern "C" fn ruby_native_thread_p() -> c_int {
-    1
+    c_int::from(VM_OWNER.get() || WORKER.with_borrow(Option::is_some))
 }
 /// Nonzero when the native stack is near its limit (gc.c ruby_stack_check; json 3.3
 /// checks it before recursing). compat5
@@ -108,11 +293,12 @@ pub unsafe extern "C" fn ruby_stack_check() -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_current() -> Value {
-    ok(call(th(), vm().c.thread, intern("current"), &[]))
+    *sched_locals(sched_current())
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_main() -> Value {
-    ok(call(th(), vm().c.thread, intern("main"), &[]))
+    let local = ivar_get(rb_thread_current(), intern("__ractor_main"));
+    if local.is_nil() { *sched_locals(Value::NIL) } else { local }
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_local_aref(t: Value, id: ID) -> Value {
@@ -123,30 +309,50 @@ pub unsafe extern "C" fn rb_thread_local_aset(t: Value, id: ID, v: Value) -> Val
     ok(call(th(), t, intern("[]="), &[id2sym(id), v]))
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_thread_schedule() {}
+pub unsafe extern "C" fn rb_thread_schedule() {
+    ok(sched_pass(th()));
+}
 #[no_mangle]
-pub unsafe extern "C" fn rb_thread_check_ints() {}
+pub unsafe extern "C" fn rb_thread_check_ints() {
+    ok(sched_check_interrupt(th(), true));
+    ok(sched_tick(th()));
+}
 #[no_mangle]
-pub unsafe extern "C" fn rb_thread_interrupted(_t: Value) -> c_int {
-    0
+pub unsafe extern "C" fn rb_thread_interrupted(t: Value) -> c_int {
+    if VM_OWNER.get() {
+        return c_int::from(is_a(t, vm().c.thread) && sched_native_interrupted(ivar_get(t, intern("__ctx"))));
+    }
+    // The caller is allowed to check this inside a blocking region. Do
+    // not dereference Ruby values or scheduler state on a worker.
+    c_int::from(WORKER.with_borrow(|slot| {
+        slot.as_ref().is_some_and(|w| w.thread == t.0 && w.interrupted.load(Ordering::Acquire))
+    }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_alone() -> c_int {
-    1
+    let me = rb_thread_current();
+    if me != rb_thread_main() {
+        return 0;
+    }
+    let all = ivar_get(vm().c.thread, intern("__all"));
+    let key = intern("__ractor");
+    let ractor = ivar_get(me, key);
+    let ctx = intern("__ctx");
+    c_int::from(!is_array(all) || !ary_ref(all).iter().any(|&other| {
+        other != me && ivar_get(other, key) == ractor && sched_alive(ivar_get(other, ctx))
+    }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_wait_fd(fd: c_int) -> c_int {
-    let _ = jdruby_runtime::sched_wait_fd(th(), fd, 1, None);
-    1
+    rb_wait_for_single_fd(fd, 1, std::ptr::null_mut())
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_fd_writable(fd: c_int) -> c_int {
-    let _ = jdruby_runtime::sched_wait_fd(th(), fd, 4, None);
-    1
+    rb_wait_for_single_fd(fd, 4, std::ptr::null_mut())
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_sleep(sec: c_int) {
-    std::thread::sleep(std::time::Duration::from_secs(sec.max(0) as u64));
+    ok(call(th(), vm().c.kernel, intern("sleep"), &[Value::fixnum(sec as i64)]));
 }
 #[repr(C)]
 pub struct Timeval {
@@ -155,23 +361,59 @@ pub struct Timeval {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_wait_for(tv: Timeval) {
-    std::thread::sleep(std::time::Duration::from_micros((tv.sec * 1_000_000 + tv.usec).max(0) as u64));
+    let seconds = tv.sec as f64 + tv.usec as f64 * 0.000001;
+    let duration = Duration::try_from_secs_f64(seconds).ok();
+    if duration.and_then(|d| Instant::now().checked_add(d)).is_none() {
+        raise(vm().c.argument_error, "invalid time interval");
+    }
+    ok(call(th(), vm().c.kernel, intern("sleep"), &[float_new(seconds)]));
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_run(t: Value) -> Value {
-    t
+    ok(call(th(), t, intern("run"), &[]))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_wakeup(t: Value) -> Value {
-    t
+    ok(call(th(), t, intern("wakeup"), &[]))
+}
+
+// Keep the entry point private. The callback's argument can be an opaque
+// pointer or a Ruby VALUE, in which case it must survive until the child runs.
+struct ThreadEntry {
+    function: Option<unsafe extern "C" fn(*mut c_void) -> Value>,
+    arg: *mut c_void,
+    object: Value,
+}
+impl Payload for ThreadEntry {
+    fn trace(&mut self, v: &mut jdruby_gc::Visitor) {
+        v.visit_slot(&mut self.object);
+    }
+}
+fn native_entry(t: &mut Thread, p: Value, _: &[Value], _: Value) -> R {
+    let data = rproc(p).extra;
+    let Some(entry) = typed::<ThreadEntry>(data) else {
+        return Err(t.raise(vm().c.thread_error, "invalid native thread"));
+    };
+    let Some(function) = entry.function.take() else {
+        return Err(t.raise(vm().c.thread_error, "native thread already started"));
+    };
+    let arg = if entry.object.is_nil() { entry.arg } else { entry.object.0 as *mut c_void };
+    catch(|| unsafe { function(arg) })
+}
+unsafe fn native_thread(f: *const c_void, arg: *mut c_void) -> R {
+    let _roots = root_scope();
+    let Some(start) = START_NATIVE_THREAD.get().filter(|_| !f.is_null()) else {
+        return Err(th().raise(vm().c.thread_error, "invalid native thread"));
+    };
+    let object = if jdruby_gc::is_heap_object(arg as u64) { root(Value(arg as u64)) } else { Value::NIL };
+    let entry = ThreadEntry { function: Some(std::mem::transmute(f)), arg, object };
+    let data = root(typed_new(vm().c.object, Kind::Data, Box::new(entry)));
+    let block = root(native_proc(native_entry, data, 0, false));
+    start(th(), block)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_thread_create(f: *const c_void, arg: *mut c_void) -> Value {
-    let _ = catch(|| {
-        let g: unsafe extern "C" fn(*mut c_void) -> Value = std::mem::transmute(f);
-        g(arg)
-    });
-    Value::NIL
+    ok(native_thread(f, arg))
 }
 fn mutex_class() -> Value {
     path_lookup("Thread::Mutex").or_else(|| path_lookup("Mutex")).unwrap_or(Value::NIL)
@@ -209,7 +451,7 @@ pub unsafe extern "C" fn rb_mutex_synchronize(m: Value, f: *const c_void, arg: V
     crate::method::rb_ensure(f, arg, unlock as *const c_void, m)
 }
 
-// ---- Ractor (single ractor: everything is shareable) ------------------------------------
+// ---- Ractor (local storage is in data.rs alongside GC callbacks) ------------------------
 #[no_mangle]
 pub unsafe extern "C" fn rb_ext_ractor_safe(_f: bool) {}
 #[no_mangle]
@@ -217,20 +459,26 @@ pub unsafe extern "C" fn rb_ext_resolve_symbol(_f: *const c_char, _s: *const c_c
     std::ptr::null_mut()
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_ractor_main_p_() -> c_int {
-    1
+pub unsafe extern "C" fn rb_ractor_main_p_() -> bool {
+    ivar_get(rb_thread_current(), intern("__ractor")).is_nil()
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_ractor_shareable_p(_v: Value) -> c_int {
-    1
+pub unsafe extern "C" fn rb_ractor_shareable_p(v: Value) -> bool {
+    RACTOR_SHAREABLE.get().map_or(!v.is_heap(), |check| check(v))
+}
+fn ractor_make_shareable(v: Value, copy: bool) -> Value {
+    let Some(make) = MAKE_RACTOR_SHAREABLE.get() else {
+        raise(vm().c.runtime_error, "Ractor is not initialized")
+    };
+    ok(make(th(), v, copy))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_ractor_make_shareable(v: Value) -> Value {
-    v
+    ractor_make_shareable(v, false)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_ractor_make_shareable_copy(v: Value) -> Value {
-    v
+    ractor_make_shareable(v, true)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_ractor_stdin() -> Value {
@@ -244,48 +492,17 @@ pub unsafe extern "C" fn rb_ractor_stdout() -> Value {
 pub unsafe extern "C" fn rb_ractor_stderr() -> Value {
     gvar_raw("$stderr")
 }
-static mut RLOCALS: Vec<(usize, *mut c_void)> = Vec::new();
-#[repr(C)]
-pub struct RactorLocalKey {
-    pub id: usize,
+#[no_mangle]
+pub unsafe extern "C" fn rb_ractor_stdin_set(io: Value) {
+    set_standard_stream(0, io);
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_ractor_local_storage_ptr_newkey(_t: *const c_void) -> *mut RactorLocalKey {
-    Box::into_raw(Box::new(RactorLocalKey { id: RLOCALS.len() + 1 }))
+pub unsafe extern "C" fn rb_ractor_stdout_set(io: Value) {
+    set_standard_stream(1, io);
 }
 #[no_mangle]
-pub unsafe extern "C" fn rb_ractor_local_storage_ptr(k: *mut RactorLocalKey) -> *mut c_void {
-    RLOCALS.iter().find(|(i, _)| *i == (*k).id).map(|x| x.1).unwrap_or(std::ptr::null_mut())
-}
-#[no_mangle]
-pub unsafe extern "C" fn rb_ractor_local_storage_ptr_set(k: *mut RactorLocalKey, p: *mut c_void) {
-    RLOCALS.retain(|(i, _)| *i != (*k).id);
-    RLOCALS.push(((*k).id, p));
-}
-static mut RVALS: Vec<(usize, Value)> = Vec::new();
-#[no_mangle]
-pub unsafe extern "C" fn rb_ractor_local_storage_value_newkey() -> *mut RactorLocalKey {
-    Box::into_raw(Box::new(RactorLocalKey { id: 1_000_000 + RVALS.len() + 1 }))
-}
-#[no_mangle]
-pub unsafe extern "C" fn rb_ractor_local_storage_value(k: *mut RactorLocalKey) -> Value {
-    RVALS.iter().find(|(i, _)| *i == (*k).id).map(|x| x.1).unwrap_or(Value::NIL)
-}
-#[no_mangle]
-pub unsafe extern "C" fn rb_ractor_local_storage_value_lookup(k: *mut RactorLocalKey, out: *mut Value) -> bool {
-    match RVALS.iter().find(|(i, _)| *i == (*k).id) {
-        Some(x) => {
-            *out = x.1;
-            true
-        }
-        None => false,
-    }
-}
-#[no_mangle]
-pub unsafe extern "C" fn rb_ractor_local_storage_value_set(k: *mut RactorLocalKey, v: Value) {
-    RVALS.retain(|(i, _)| *i != (*k).id);
-    RVALS.push(((*k).id, v));
-    crate::data::rb_gc_register_mark_object(v);
+pub unsafe extern "C" fn rb_ractor_stderr_set(io: Value) {
+    set_standard_stream(2, io);
 }
 
 // ---- IO ---------------------------------------------------------------------------------
@@ -339,22 +556,47 @@ pub unsafe extern "C" fn rb_io_printf(argc: c_int, argv: *const Value, io: Value
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_io_get_io(io: Value) -> Value {
-    ok(call(th(), io, intern("to_io"), &[]))
+    let result = rb_io_check_io(io);
+    if result.is_nil() { raise(vm().c.type_error, "expected IO"); }
+    result
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_io_check_io(io: Value) -> Value {
-    if io.is_heap() && is_kind(io, Kind::Io) {
-        return io;
-    }
-    ok(call_opt(th(), io, intern("to_io"), &[])).unwrap_or(Value::NIL)
+    if crate::object::type_of(io) == crate::object::T_FILE { return io; }
+    let result = ok(call_opt(th(), io, intern("to_io"), &[])).unwrap_or(Value::NIL);
+    if !result.is_nil() { crate::object::rb_check_type(result, crate::object::T_FILE); }
+    result
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_io_taint_check(io: Value) -> Value {
+    ok(check_frozen(th(), io));
     io
+}
+
+fn native_fd(io: Value) -> Option<c_int> {
+    let state = vm().hooks.io_descriptor?(io)?;
+    if !state.initialized { raise(vm().c.io_error, "uninitialized stream"); }
+    Some(state.fd)
+}
+
+/// The OpenSSL gem uses this even after the IO has been closed. Neither
+/// the FD lookup nor the status query may dispatch an overridden method.
+#[no_mangle]
+pub unsafe extern "C" fn rb_io_closed_p(io: Value) -> Value {
+    let Some(fd) = native_fd(io) else { raise(vm().c.type_error, "expected IO") };
+    Value::from_bool(fd < 0)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_io_descriptor(io: Value) -> c_int {
-    ok(call(th(), io, intern("fileno"), &[])).as_fixnum() as c_int
+    if let Some(fd) = native_fd(io) {
+        if fd < 0 { raise(vm().c.io_error, "closed stream"); }
+        return fd;
+    }
+    if let Some(v) = ok(call_opt(th(), io, intern("fileno"), &[])) {
+        return crate::num::rb_num2int(v) as c_int;
+    }
+    let _ = th().type_error(format!("expected IO or #fileno, {} given", class_name(obj_class(io))));
+    crate::jmp::throw()
 }
 /// rb_array_len: an inline function in CRuby's rarray.h, referenced as a symbol by
 /// extensions built without inlining (rbs).
@@ -392,73 +634,52 @@ pub unsafe extern "C" fn ruby_vm_destruct(_vm: *mut c_void) -> c_int {
     run_vm_at_exit();
     0
 }
-/// `rb_io_t` as include/ruby/io.h lays it out (fields an extension reads).
-#[repr(C)]
-pub struct RbIoT {
-    self_: Value,
-    stdio_file: *mut c_void,
-    fd: c_int,
-    mode: c_int,
-    pathv: Value,
-    enc: *mut c_void,
-    enc2: *mut c_void,
-    ecflags: c_int,
-    ecopts: Value,
+/// RFILE is a borrowed view, valid while the IO remains reachable. A
+/// closed IO has a negative fd. An uninitialized IO has a null fptr.
+#[no_mangle]
+pub unsafe extern "C" fn rb_jd_rfile(io: Value) -> *mut RbFile {
+    let Some(get) = vm().hooks.io_rfile else { raise(vm().c.type_error, "expected IO") };
+    ok(get(th(), io))
 }
-static mut FPTRS: Vec<(u64, *mut RbIoT)> = Vec::new();
-/// GetOpenFile/RB_IO_POINTER: a stable `rb_io_t` per IO object (one per object,
-/// refreshed on every call: fd, readable/writable mode, path). jdruby IO objects
-/// keep their state in Rust, so this is a snapshot for code that reads `fptr->fd`.
+/// Keep the symbol for extensions built against earlier JDRuby headers.
 #[no_mangle]
 pub unsafe extern "C" fn rb_jd_io_fptr(io: Value) -> *mut RbIoT {
-    let t = th();
-    let io = if io.is_heap() && is_kind(io, Kind::Io) { io } else { ok(call(t, io, intern("to_io"), &[])) };
-    let list = &mut *(&raw mut FPTRS);
-    let p = match list.iter().find(|e| e.0 == io.0) {
-        Some(e) => e.1,
-        None => {
-            let b = Box::into_raw(Box::new(RbIoT { self_: io, stdio_file: std::ptr::null_mut(), fd: -1, mode: 0, pathv: Value::NIL, enc: std::ptr::null_mut(), enc2: std::ptr::null_mut(), ecflags: 0, ecopts: Value::NIL }));
-            list.push((io.0, b));
-            b
-        }
-    };
-    if ok(call(t, io, intern("closed?"), &[])).truthy() {
-        raise(vm().c.io_error, "closed stream");
-    }
-    let f = &mut *p;
-    f.fd = ok(call(t, io, intern("fileno"), &[])).as_fixnum() as c_int;
-    // FMODE_READABLE|FMODE_WRITABLE|FMODE_SYNC; ext code only tests these bits
-    f.mode = 0x1 | 0x2 | if ok(call(t, io, intern("sync"), &[])).truthy() { 0x8 } else { 0 };
-    p
+    let f = (*rb_jd_rfile(rb_io_taint_check(io))).fptr;
+    rb_io_check_closed(f);
+    f
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_io_check_initialized(f: *mut RbIoT) {
+    if f.is_null() { raise(vm().c.io_error, "uninitialized stream"); }
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_io_check_closed(f: *mut RbIoT) {
+    rb_io_check_initialized(f);
+    // An alias may have closed this descriptor since the last RFILE
+    // lookup. Check the owner before acting on a cached descriptor.
+    let current = (*rb_jd_rfile((*f).self_)).fptr;
+    if current != f || (*current).fd < 0 { raise(vm().c.io_error, "closed stream"); }
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_io_check_readable(f: *mut RbIoT) {
+    rb_io_check_closed(f);
+    if (*f).mode & 1 == 0 { raise(vm().c.io_error, "not opened for reading"); }
+}
+#[no_mangle]
+pub unsafe extern "C" fn rb_io_check_writable(f: *mut RbIoT) {
+    rb_io_check_closed(f);
+    if (*f).mode & 2 == 0 { raise(vm().c.io_error, "not opened for writing"); }
 }
 /// io.c rb_io_set_nonblock: O_NONBLOCK on the descriptor (was a no-op macro: nio4r
 /// ByteBuffer#read_from then blocked the whole VM in read(2)). compat5
 #[no_mangle]
 pub unsafe extern "C" fn rb_io_set_nonblock(f: *mut RbIoT) {
-    if f.is_null() || (*f).fd < 0 {
-        return;
-    }
-    extern "C" {
-        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    }
-    // Linux: F_GETFL 3, F_SETFL 4, O_NONBLOCK 0o4000
+    rb_io_check_closed(f);
     let fd = (*f).fd;
-    let fl = fcntl(fd, 3);
-    if fl >= 0 && fl & 0o4000 == 0 {
-        fcntl(fd, 4, fl | 0o4000);
+    let fl = fcntl(fd, libc::F_GETFL);
+    if fl >= 0 && fl & libc::O_NONBLOCK == 0 {
+        fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
     }
-}
-#[no_mangle]
-pub unsafe extern "C" fn rb_io_check_closed_(io: Value) {
-    let _ = io;
-}
-#[no_mangle]
-pub unsafe extern "C" fn rb_io_check_readable_(io: Value) {
-    let _ = io;
-}
-#[no_mangle]
-pub unsafe extern "C" fn rb_io_check_writable_(io: Value) {
-    let _ = io;
 }
 /// rb_io_wait(io, events, timeout): waits through IO#wait(events, timeout), so the other
 /// green threads run meanwhile (it returned "ready" at once: pg's wait_for_notify spun in
@@ -486,23 +707,37 @@ pub unsafe extern "C" fn rb_io_maybe_wait_writable(e: c_int, io: Value, t: Value
     maybe_wait(e, io, 4, t)
 }
 /// rb_wait_for_single_fd(fd, RB_WAITFD_IN/PRI/OUT (1/2/4 = poll bits), struct timeval *):
-/// ready events, 0 on timeout, -1 when interrupted; other green threads run meanwhile.
+/// Ready events, 0 on timeout, -1 on failure. Exceptions propagate to the
+/// C caller's tag as they would for any other blocking Ruby API.
 #[no_mangle]
 pub unsafe extern "C" fn rb_wait_for_single_fd(fd: c_int, ev: c_int, tv: *mut c_void) -> c_int {
+    if fd < 0 && tv.is_null() {
+        *__errno_location() = libc::EBADF;
+        return -1;
+    }
     let dl = if tv.is_null() {
         None
     } else {
         let p = tv as *const i64;
         let d = std::time::Duration::from_secs((*p).max(0) as u64) + std::time::Duration::from_micros((*p.add(1)).max(0) as u64);
-        Some(std::time::Instant::now() + d)
+        Instant::now().checked_add(d)
     };
-    match jdruby_runtime::sched_wait_fd(th(), fd, ev as i16, dl) {
-        Ok(r) => {
-            let r = r as c_int;
-            if r & 0x38 != 0 { ev } else { r & ev }
-        }
-        Err(_) => -1,
+    let rev = ok(sched_wait_fd(th(), fd, ev as i16, dl));
+    if rev & libc::POLLNVAL != 0 {
+        *__errno_location() = libc::EBADF;
+        return -1;
     }
+    let mut ready = 0;
+    if rev & (libc::POLLIN | libc::POLLRDNORM | libc::POLLRDBAND | libc::POLLHUP | libc::POLLERR) != 0 {
+        ready |= 1;
+    }
+    if rev & (libc::POLLOUT | libc::POLLWRNORM | libc::POLLWRBAND | libc::POLLERR) != 0 {
+        ready |= 4;
+    }
+    if rev & libc::POLLPRI != 0 {
+        ready |= 2;
+    }
+    if rev & libc::POLLERR != 0 { ready | ev } else { ready }
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_io_extract_encoding_option(_o: Value, _e: *mut c_void, _e2: *mut c_void, _f: *mut c_int) -> c_int {

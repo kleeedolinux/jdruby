@@ -22,6 +22,7 @@
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 mod baseline;
+pub mod coverage;
 mod ic_const;
 
 use jdruby_abi::*;
@@ -41,7 +42,7 @@ const NOH: u32 = u32::MAX;
 // configuration
 
 /// 0 = interpreter only, 1 = tiered (default: interpret, compile hot code),
-/// 2 = compile everything up front (the driver does not use this crate then).
+/// 2 = compile up front, retaining the HIR for calls observed by a TracePoint.
 pub fn tier() -> u32 {
     static T: OnceLock<u32> = OnceLock::new();
     *T.get_or_init(|| std::env::var("JDRUBY_TIER").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
@@ -427,11 +428,22 @@ fn kw_perm(p: &jdruby_ir::Params) -> Vec<usize> {
 /// Builds the metas of every function of `prog` (code is decoded lazily, on
 /// the first call). The runtime must be initialised (symbols are interned).
 pub fn load(prog: Program) -> &'static Module {
-    load_with(prog, None)
+    load_with(prog, None, std::ptr::null(), std::ptr::null())
+}
+
+/// Link a fresh eval module to its lexical scope before it starts running.
+///
+/// # Safety
+/// `parent` must be null or permanent function metadata describing the
+/// binding's environment used for lowering and execution.
+pub unsafe fn load_eval(prog: Program, parent: *const FuncMeta) -> &'static Module {
+    load_with(prog, None, std::ptr::null(), parent)
 }
 
 /// `load`; `alias`: the stub this lazy-def program's entry replaces (cg24).
-fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Module {
+fn load_with(mut prog: Program, alias: Option<&'static IFunc>, eager_file: *const StrRef, eval_parent: *const FuncMeta) -> &'static Module {
+    prog.register_locals.sort_unstable_by_key(|(fi, _)| *fi);
+    prog.outer_names.sort_unstable_by_key(|(fi, _)| *fi);
     shrink_prog(&mut prog);
     if hir_drop_on() {
         // cg26: a lazy def's stub body (`nil`) is only read by a compile of
@@ -444,7 +456,10 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
     }
     LAZYDEF_STATS[0].fetch_add(prog.lazy.len(), Relaxed);
     let alias = alias.and_then(|a| prog.entry.map(|e| (e.0, a as *const IFunc as usize)));
-    let syms: Vec<Value> = prog.symbols.iter().map(|s| Value(intern(s))).collect();
+    let syms: Vec<Value> = prog.symbols.iter().enumerate().map(|(i, s)| match prog.encoded_symbol(i) {
+        Some((b, enc)) => unsafe { rt::jd_rt_intern_encoded(b.as_ptr(), b.len(), enc.as_ptr(), enc.len()) },
+        None => Value(intern(s)),
+    }).collect();
     let m: &'static mut Module = Box::leak(Box::new(Module {
         prog: jdruby_ir::ProgCell::new(prog),
         funcs: Box::new([]),
@@ -469,6 +484,16 @@ fn load_with(mut prog: Program, alias: Option<&'static IFunc>) -> &'static Modul
     let once = once_bodies(&m.prog);
     m.file_ref = StrRef { ptr: m.prog.file.as_ptr(), len: m.prog.file.len() };
     install_funcs(m, &once);
+    if let Some(e) = m.prog.entry.filter(|id| m.prog.funcs[id.0 as usize].kind == FuncKind::Eval) {
+        m.funcs[m.fidx[e.0 as usize] as usize].meta.parent = eval_parent;
+    }
+    if !eager_file.is_null() {
+        // A regexp literal (including /o) is keyed by module identity.
+        // Entering with tracing must preserve that identity.
+        for f in &mut m.funcs {
+            f.meta.file = eager_file;
+        }
+    }
     load_finish(m)
 }
 
@@ -524,11 +549,26 @@ fn mk_ifunc(m: &Module, fi: usize, once: bool, pn: Option<*const u64>) -> IFunc 
     let mp = m as *const Module;
     let file: *const StrRef = &m.file_ref;
     let f = &m.prog.funcs[fi];
+    // Lazy method bodies inherit the source kind of their defining stub.
+    let evaluated = m.prog.entry.is_some_and(|e| m.prog.funcs[e.0 as usize].kind == FuncKind::Eval)
+        || m.alias.is_some_and(|(_, stub)| unsafe { (*(stub as *const IFunc)).meta.flags & jdruby_abi::FUNC_EVAL_SOURCE != 0 });
     {
         let pr = &f.params;
         let perm = kw_perm(pr);
         let kw_names = arr(perm.iter().map(|&i| m.syms[pr.kw[i].0 .0 as usize].0).collect());
-        let env_names = arr(f.env_slots.iter().map(|s| intern(s)).collect());
+        let outer = &m.prog.outer_names;
+        let captures = outer.binary_search_by_key(&(fi as u32), |(id, _)| *id)
+            .map_or(&[][..], |i| outer[i].1.as_slice());
+        let writes = env_write_words(m.prog.slot_writes(fi), f.env_slots.len());
+        let has_writes = writes.len() != 0;
+        let mut names = Vec::with_capacity(f.env_slots.len() + usize::from(!captures.is_empty()) + captures.len() + writes.len());
+        names.extend(f.env_slots.iter().map(|s| intern(s)));
+        if !captures.is_empty() {
+            names.push(captures.len() as u64);
+            names.extend(captures.iter().map(|(name, write, assignments)| intern(name) | outer_var_flags(*write, *assignments)));
+        }
+        names.extend(writes);
+        let env_names = arr(names);
         let param_names = match pn {
             Some(p) => p,
             None => param_names_of(pr),
@@ -581,6 +621,10 @@ fn mk_ifunc(m: &Module, fi: usize, once: bool, pn: Option<*const u64>) -> IFunc 
                 env_slots: f.env_slots.len() as u32,
                 env_names,
                 flags: (if f.full_env { FUNC_FULL_ENV } else { 0 })
+                    | (if !captures.is_empty() { FUNC_OUTER_VARS } else { 0 })
+                    | (if has_writes { FUNC_ENV_WRITES } else { 0 })
+                    | (if evaluated { jdruby_abi::FUNC_EVAL_SOURCE } else { 0 })
+                    | (if f.kind == FuncKind::Method && !pr.block && !pr.forward_all && !pr.uses_block { jdruby_abi::FUNC_IGNORES_BLOCK } else { 0 })
                     | (if jdruby_ir::blkesc::blk_noescape(&m.prog, fi, f) { jdruby_abi::FUNC_BLK_NOESCAPE } else { 0 })
                     | (if jdruby_ir::blkesc::blk_lazy_env(&m.prog, fi, f) { jdruby_abi::FUNC_BLK_LAZY_ENV } else { 0 }),
                 param_names,
@@ -625,16 +669,10 @@ fn mk_ifunc(m: &Module, fi: usize, once: bool, pn: Option<*const u64>) -> IFunc 
 /// The rest of `load_with` once the `IFunc`s exist.
 fn load_finish(m: &'static mut Module) -> &'static Module {
     let mp = m as *const Module;
-    // compat9: Ractor isolation (Proc#__jd_outer_vars); the names are not needed in the HIR
-    for (fi, names) in std::mem::take(&mut m.prog.get_mut().outer_names) {
-        if let Some(g) = m.func_opt(fi as usize) {
-            jdruby_runtime::outer_names_set(&g.meta, &names);
-        } else if let Some(f) = m.prog.funcs.get(fi as usize) {
-            // no IFunc yet (cg32 compact stub): by shape (runtime binding.rs)
-            let sig = jdruby_runtime::outer_sig_of(&m.prog.file, f.line, &f.name, f.kind as u8, f.env_slots.len() as u32, f.params.req, f.params.opt);
-            jdruby_runtime::outer_names_set_sig(sig, &names);
-        }
-    }
+    // Captures live on the block's FuncMeta, including after HIR release,
+    // relowering or promotion. Compact def stubs have no block bodies yet.
+    m.prog.get_mut().outer_names = Vec::new();
+    m.prog.get_mut().env_writes = Vec::new();
     if hir_drop_on() {
         // cg26: parameter names live on as interned symbols in the metas
         // (`param_names`); nothing reads the strings after this point
@@ -657,7 +695,7 @@ fn load_finish(m: &'static mut Module) -> &'static Module {
             }
         }
     }
-    if sym_drop_on() {
+    if sym_drop_on() && m.prog.encoded_symbols.is_empty() {
         // cg29: symbol names live on in the symbol table (`m.syms`); the
         // strings come back from there for a compile (`restore_syms`)
         m.prog.get_mut().symbols = Vec::new();
@@ -668,29 +706,20 @@ fn load_finish(m: &'static mut Module) -> &'static Module {
         m.midx = g.len() as u32;
         g.push(mp as usize);
     }
-    // nearest lexical ancestor owning an env (= whose env is env.parent)
+    // Eval roots already have their binding's parent from load_with.
     for fi in 0..m.nfuncs() {
         if m.fidx[fi] & FI_STUB != 0 {
             continue; // a method
         }
         let f = &m.prog.funcs[fi];
-        if !matches!(f.kind, FuncKind::Block | FuncKind::Lambda | FuncKind::Eval) {
-            continue;
-        }
-        let mut cur = f.parent;
-        while let Some(c) = cur {
-            let pf = &m.prog.funcs[c.0 as usize];
-            if !pf.env_slots.is_empty() {
-                let p = match m.alias {
-                    // the method's frames run under the stub's meta
-                    Some((e, a)) if e == c.0 => unsafe { &(*(a as *const IFunc)).meta as *const FuncMeta },
-                    _ => &m.func(c.0 as usize).meta as *const FuncMeta,
-                };
-                let i = m.fidx[fi] as usize;
-                m.funcs[i].meta.parent = p;
-                break;
-            }
-            cur = pf.parent;
+        if let Some(c) = m.prog.binding_parent(f) {
+            let p = match m.alias {
+                // the method's frames run under the stub's meta
+                Some((e, a)) if e == c.0 => unsafe { &(*(a as *const IFunc)).meta as *const FuncMeta },
+                _ => &m.func(c.0 as usize).meta as *const FuncMeta,
+            };
+            let i = m.fidx[fi] as usize;
+            m.funcs[i].meta.parent = p;
         }
     }
     m
@@ -721,7 +750,7 @@ pub unsafe fn run_entry_blk(m: &'static Module, th: *mut ThreadHead, self_: Valu
     let e = m.prog.entry.map(|e| e.0 as usize).unwrap_or(0);
     m.eval_env.set(Value(0));
     let r = enter(m.func(e), th, self_, 0, std::ptr::null(), blk, data);
-    (r, m.eval_env.get())
+    (r, m.eval_env.replace(Value(0)))
 }
 
 // ---------------------------------------------------------------------------
@@ -908,6 +937,8 @@ enum Op {
     IsNil(R, R),
     IsType(R, R, u8),
     Line(u32),
+    Position(u32),
+    Coverage(jdruby_ir::coverage::Counter),
     Poll,
     /// Inlined-callee virtual frames (only met in resumed compiled code).
     FrameSet(u32),
@@ -939,6 +970,8 @@ struct Code {
     senv: usize,
     /// Why the Env stays on the heap (stats: 1 full_env, 2 large, 3 deopt, 4 kind).
     senv_why: u8,
+    /// Computed only if TracePoint subscribes to a method or block entry.
+    trace_call_pc: AtomicU32,
 }
 
 impl Code {
@@ -1148,12 +1181,13 @@ fn decode(m: &Module, fi: usize) -> Code {
                 Inst::Int(d, x) if Value::fixable(*x) => Op::Imm(*d, Value::fixnum(*x)),
                 Inst::Sym(d, s) => Op::Imm(*d, m.syms[s.0 as usize]),
                 Inst::Float(d, x) if Value::flonum(*x).is_some() => Op::Imm(*d, Value::flonum(*x).unwrap()),
-                Inst::Str { dst, s, binary, frozen } => {
+                Inst::Str { dst, s, binary, frozen, mutable } => {
                     let b = &p.strings[s.0 as usize];
                     if *frozen && fstr_cache() && b.len() <= u32::MAX as usize {
                         Op::FStr(*dst, Box::new(FStrLit { n: b.len() as u32, fl: (*binary as u32) | 2, p: b.as_ptr(), c: UnsafeCell::new(Value::UNDEF) }))
                     } else {
-                        Op::Str(*dst, Box::new(StrLit { p: b.as_ptr(), n: b.len(), fl: (*binary as u64) | ((*frozen as u64) << 1) }))
+                        let fl = (*binary as u64) | ((*frozen as u64) << 1) | ((*mutable as u64) << 3);
+                        Op::Str(*dst, Box::new(StrLit { p: b.as_ptr(), n: b.len(), fl }))
                     }
                 }
                 Inst::Regexp { dst, src, opts, site } if *opts & jdruby_ir::RE_STATIC != 0 && rt::assume::re_cache() => {
@@ -1211,6 +1245,7 @@ fn decode(m: &Module, fi: usize) -> Code {
                 Inst::IsNil { dst, src } => Op::IsNil(*dst, *src),
                 Inst::IsType { dst, src, ty } => Op::IsType(*dst, *src, *ty as u8),
                 Inst::Line(n) => Op::Line(*n),
+                Inst::Position(n) => Op::Position(*n),
                 Inst::Poll => Op::Poll,
                 Inst::FrameSet { slot } => Op::FrameSet(slot.unwrap_or(NOH)),
                 Inst::FramePush { slot, func, recv, data } => {
@@ -1274,7 +1309,11 @@ fn decode(m: &Module, fi: usize) -> Code {
     } else {
         hand.shrink_to_fit();
     }
-    Code { ops, hand, starts, nregs, nslots, senv, senv_why }
+    let mut code = Code { ops, hand, starts, nregs, nslots, senv, senv_why, trace_call_pc: AtomicU32::new(NOH) };
+    if rt::COVERAGE_ON.load(Relaxed) && !m.is_deopt() {
+        coverage::instrument(m, fi, &mut code, &kills);
+    }
+    code
 }
 
 impl IFunc {
@@ -1511,7 +1550,7 @@ unsafe fn resolve_stub(f: &'static IFunc) -> Result<(), String> {
     let hook = m.lazy_hook.get().ok_or_else(|| format!("jdruby: {name} ({}:{}) is lowered on its first call, but its file has no source (JDRUBY_LAZY_DEF=0 lowers everything at load)", m.prog.file, d.line))?;
     let p = hook(&d).map_err(|e| format!("jdruby: {name} ({}:{}) is lowered on its first call and failed: {e} (JDRUBY_LAZY_DEF=0 lowers everything at load)", m.prog.file, d.line))?;
     let e = p.entry.map(|e| e.0 as usize).ok_or("jdruby: lazy def without entry")?;
-    let sub = load_with(p, Some(f));
+    let sub = load_with(p, Some(f), std::ptr::null(), std::ptr::null());
     let _ = sub.refetch.set(Box::new((m as *const Module as usize, d.clone())));
     let real = sub.func(e);
     if lazy_check() {
@@ -1910,15 +1949,6 @@ fn restore_lazy(f: &IFunc) -> bool {
         g.rel.store(REL_NEVER, Relaxed);
         LAZY_STATS[1].fetch_add(1, Relaxed);
     }
-    // compat9: closures inside the restored bodies (Proc#__jd_outer_vars)
-    for (gi, names) in p.outer_names.iter() {
-        if let Some(g) = m.func_opt(*gi as usize) {
-            jdruby_runtime::outer_names_set(&g.meta, names);
-        } else if let Some(f) = p.funcs.get(*gi as usize) {
-            let sig = jdruby_runtime::outer_sig_of(&p.file, f.line, &f.name, f.kind as u8, f.env_slots.len() as u32, f.params.req, f.params.opt);
-            jdruby_runtime::outer_names_set_sig(sig, names);
-        }
-    }
     // the last lazy body of the module: the cached program is dead
     if !left {
         c.pop();
@@ -2157,6 +2187,10 @@ static PROMOTED: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync
 /// trampoline, which interprets while tracing (so events fire).
 static TRAMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[path = "eager_trace.rs"]
+mod eager_trace;
+pub use eager_trace::{jd_interp_trace_enter, jd_interp_trace_event, jd_interp_trace_mask, register_eager};
+
 /// TracePoint/Coverage switched on (`on`) or off (runtime trace hook):
 /// compiled methods fire no events, so while tracing their method entries
 /// go back to the interpreter; when tracing ends they get their code again.
@@ -2164,6 +2198,7 @@ static TRAMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 pub fn trace_changed(on: bool) {
     // only events the interpreter fires itself need interpreted code (cg25)
     let on = on && tracing_code();
+    eager_trace::MASK.store(if on { rt::TRACE_MASK.load(Relaxed) } else { 0 }, Relaxed);
     if TRAMPED.swap(on, Relaxed) == on {
         return;
     }
@@ -2446,7 +2481,7 @@ fn promote(f: &'static IFunc) -> bool {
     // no promotion while tracing (TracePoint): compiled code fires no events
     let rej = if cur_tier() != 1 || HOOKS.get().is_none() {
         0
-    } else if tracing_code() {
+    } else if tracing_code() || coverage::measuring(f.module()) {
         1
     } else if f.module().is_deopt() {
         2
@@ -2615,6 +2650,11 @@ struct Cx {
     nregs: usize,
     /// Base of the bind-args / scratch area.
     scratch: usize,
+    /// First TracePoint#binding for this activation, if requested. Each
+    /// callback receives a wrapper sharing its lexical environments.
+    trace_binding: Value,
+    /// End of argument/default initialisation for a pending call hook.
+    trace_call_pc: u32,
     /// The activation was taken over by compiled code (OSR): `run`'s result
     /// is final (the frame is already unlinked).
     osr_done: bool,
@@ -2740,6 +2780,45 @@ unsafe fn send_with(cx: &Cx, s: &SendOp, recv: Value, blk: &mut Value) -> Value 
     })
 }
 
+#[cold]
+unsafe fn trace_frame_event(cx: &mut Cx, event: u32, value: Value) -> Value {
+    if !rt::trace_on(event) && cx.trace_binding.is_nil() {
+        return NIL;
+    }
+    let table = &cx.m.prog.register_locals;
+    if cx.fr == cx.own {
+        if let Ok(pos) = table.binary_search_by_key(&(cx.fi as u32), |(fi, _)| *fi) {
+            return rt::trace_interpreted(cx.th, event, cx.fr, value, cx.regs, cx.nregs, &table[pos].1, &mut cx.trace_binding);
+        }
+    }
+    rt::jd_rt_trace(cx.th, event, cx.fr, value)
+}
+
+/// The lowerer emits a Poll after method parameters or a jump to the
+/// redo target after block parameters. Each default rejoins at the else
+/// target of its BranchUndef. Start there to skip any control flow of the
+/// default itself. Only called when an entry event is being observed.
+#[cold]
+fn trace_call_pc(code: &Code, event: u32) -> u32 {
+    use rt::trace_ev::{B_CALL, CALL};
+    if !matches!(event, CALL | B_CALL) {
+        return NOH;
+    }
+    let cached = code.trace_call_pc.load(Relaxed);
+    if cached != NOH {
+        return cached;
+    }
+    let start = code.ops.iter().rev().find_map(|op| match op {
+        Op::BrUndef(_, _, target) => Some(*target as usize),
+        _ => None,
+    }).unwrap_or(0);
+    let pc = code.ops.iter().enumerate().skip(start)
+        .find(|(_, op)| matches!((event, op), (CALL, Op::Poll) | (B_CALL, Op::Jump(_))))
+        .map_or(NOH, |(pc, _)| pc as u32);
+    code.trace_call_pc.store(pc, Relaxed);
+    pc
+}
+
 unsafe fn exec(
     f: &'static IFunc,
     code: &Code,
@@ -2785,6 +2864,8 @@ unsafe fn exec(
         fi,
         nregs: code.nregs,
         scratch: code.nregs,
+        trace_binding: NIL,
+        trace_call_pc: NOH,
         osr_done: false,
     };
     let pr = &pf.params;
@@ -2833,22 +2914,28 @@ unsafe fn exec(
             m.eval_env.set(cx.myenv);
         }
     }
-    // TracePoint :call/:b_call/:class and their exits (one relaxed load when off)
-    let tev = if bound && rt::TRACE_MASK.load(Relaxed) != 0 { trace_events(pf.kind) } else { (0, 0) };
-    let r = if tev.0 != 0 && rt::jd_rt_trace(th, tev.0, fr, NIL).is_undef() {
+    // TracePoint :call/:b_call/:class and their exits can be enabled
+    // independently, including by this activation or a thread it resumes.
+    let entry_ev = if bound && rt::TRACE_MASK.load(Relaxed) != 0 { trace_events(pf.kind).0 } else { 0 };
+    if entry_ev != 0 && rt::trace_on(entry_ev) {
+        cx.trace_call_pc = trace_call_pc(code, entry_ev);
+    }
+    let r = if entry_ev != 0 && cx.trace_call_pc == NOH && trace_frame_event(&mut cx, entry_ev, NIL).is_undef() {
         UNDEF_EXIT
     } else if bound {
         match f.bl.load(Relaxed) {
             0 | 1 => run(f, code, &mut cx, 0),
+            _ if cx.trace_call_pc != NOH => run(f, code, &mut cx, 0),
             b => std::mem::transmute::<usize, baseline::BlFn>(b)(&mut cx, 0),
         }
     } else {
         UNDEF_EXIT
     };
-    let r = if tev.1 != 0 && !cx.osr_done {
+    let exit_ev = if bound && rt::TRACE_MASK.load(Relaxed) != 0 { trace_events(pf.kind).1 } else { 0 };
+    let r = if (exit_ev != 0 || !cx.trace_binding.is_nil()) && !cx.osr_done && cx.trace_call_pc == NOH {
         let rv = if r.0 == UNDEF_EXIT.0 || r.is_undef() { NIL } else { r };
         (*th).frame = fr;
-        if rt::jd_rt_trace(th, tev.1, fr, rv).is_undef() { UNDEF_EXIT } else { r }
+        if trace_frame_event(&mut cx, exit_ev, rv).is_undef() { UNDEF_EXIT } else { r }
     } else {
         r
     };
@@ -3034,13 +3121,19 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
             }
             Op::IsNil(d, s) => cx.s(*d, Value::from_bool(cx.g(*s).0 == NIL_BITS)),
             Op::IsType(d, s, t) => cx.s(*d, Value::from_bool(is_type(cx.g(*s), *t))),
+            Op::Position(n) => (*cx.fr).line = *n,
             Op::Line(n) => {
                 (*cx.fr).line = *n;
                 if rt::trace_on(rt::trace_ev::LINE) {
-                    chk!(rt::jd_rt_trace(th, rt::trace_ev::LINE, cx.fr, NIL));
+                    chk!(trace_frame_event(cx, rt::trace_ev::LINE, NIL));
                 }
             }
+            Op::Coverage(counter) => coverage::hit(cx, *counter),
             Op::Poll => {
+                if (pc - 1) as u32 == cx.trace_call_pc {
+                    cx.trace_call_pc = NOH;
+                    chk!(trace_frame_event(cx, rt::trace_ev::CALL, NIL));
+                }
                 if std::ptr::read_volatile(&(*th).interrupt) != 0 {
                     chk!(rt::jd_rt_poll(th));
                 }
@@ -3077,6 +3170,10 @@ unsafe fn run(f: &'static IFunc, code: &Code, cx: &mut Cx, pc0: usize) -> Value 
                 }
             }
             Op::Jump(t) => {
+                if (pc - 1) as u32 == cx.trace_call_pc {
+                    cx.trace_call_pc = NOH;
+                    chk!(trace_frame_event(cx, rt::trace_ev::B_CALL, NIL));
+                }
                 let t = *t as usize;
                 if t < pc {
                     if back_edge(f) {
@@ -3143,7 +3240,7 @@ fn back_edge(f: &'static IFunc) -> bool {
 unsafe fn osr(f: &'static IFunc, code: &Code, cx: &mut Cx, pc: usize) -> Option<Value> {
     poll_jit();
     // tracing (TracePoint): stay in the interpreter, which fires the events
-    if f.module().is_deopt() || tracing_code() {
+    if f.module().is_deopt() || tracing_code() || coverage::measuring(f.module()) {
         return None;
     }
     let bb = code.starts.binary_search(&(pc as u32)).ok()?;
@@ -3419,6 +3516,8 @@ unsafe fn resume_n<const N: usize>(
         fi,
         nregs: code.nregs,
         scratch: code.nregs + pf.params.slot_count() as usize,
+        trace_binding: NIL,
+        trace_call_pc: NOH,
         osr_done: false,
     };
     let r = run(f, code, &mut cx, pc);
@@ -3551,6 +3650,11 @@ unsafe fn gen(cx: &Cx, i: &Inst) -> Value {
         Inst::StrConcat { dst, parts } => set!(*dst, cx.with_argv(parts, |av| rt::jd_rt_str_concat(th, parts.len() as _, av))),
         Inst::StrToSym { dst, src } => set!(*dst, rt::jd_rt_str_to_sym(th, cx.g(*src))),
         Inst::Regexp { dst, src, opts, site } => set!(*dst, rt::assume::jd_rt_regexp_lit(th, cx.g(*src), ((*site as u64) << 32) | *opts as u64)),
+        Inst::RegexpOnceEnter { dst, site } => set!(*dst, rt::assume::jd_rt_regexp_once_enter(th, *site as u64)),
+        Inst::RegexpOnceFinish { state, site, src } => {
+            rt::assume::jd_rt_regexp_once_finish(th, *site as u64, cx.g(*state), src.map_or(NIL, |r| cx.g(r)));
+            NIL
+        }
         // cg32: a compact stub is defined by reference (no IFunc until used)
         Inst::DefMethod { dst, name, func } => match cx.m.lits().stub_ref(func.0 as usize) {
             Some(r) => set!(*dst, rt::jd_rt_def_method(th, fr, cx.sym(*name), tramp as JdFn, r)),

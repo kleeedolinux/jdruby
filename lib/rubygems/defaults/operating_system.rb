@@ -2,8 +2,8 @@
 # JDRuby: default gem specifications ship with jdruby's lib/ (lib/jdruby/gems), so
 # Gem.bin_path("bundler", "bundle", Bundler::VERSION) resolves the default bundler like
 # CRuby's specifications/default does (bundler/shared_helpers.rb bundle_bin_path, used by
-# `require "bundler/setup"` and `bundle exec`). Only bundler is listed: the other stdlib
-# default gems need no executables, and their files are found through $LOAD_PATH anyway.
+# `require "bundler/setup"` and `bundle exec`). Other default gem specs describe
+# the stdlib files that satisfy dependencies of the bundled gems.
 module Gem
   JDRUBY_DEFAULT_GEMS_DIR = File.expand_path("../../jdruby/gems", __dir__)
 
@@ -19,18 +19,15 @@ module Gem
   JDRUBY_LIB_DIR = File.expand_path("../..", __dir__)
 
   class << self
-    # Activated gems go after -I/RUBYLIB entries, as in CRuby (there: before site_ruby).
-    # jdruby's $LOAD_PATH has no sitelibdir, so RubyGems' own lookup returned nil and gems
-    # were unshifted in front of -I (puma's `ruby -Ilib bin/puma` loaded lib/puma twice).
-    # They go after jdruby's own lib/ (its replacements of stdlib/bundled libraries that
-    # cannot work here, e.g. lib/power_assert.rb, must win over the bundled gem: test-unit
-    # activates power_assert-3.x, which needs RubyVM) and before the stdlib directory.
+    # Preserve -I/RUBYLIB and JDRuby's own replacements before activated gems.
+    # In particular, test-unit activates power_assert, whose upstream copy
+    # needs RubyVM. Fall back to RubyGems' prelude marker without our lib/.
     def load_path_insert_index
+      own = $LOAD_PATH.index { |p| File.expand_path(p.to_s) == JDRUBY_LIB_DIR }
+      return own + 1 if own
       $LOAD_PATH.each_with_index do |path, i|
         return i if path.instance_variable_defined?(:@gem_prelude_index)
       end
-      own = $LOAD_PATH.index { |p| File.expand_path(p.to_s) == JDRUBY_LIB_DIR }
-      return own + 1 if own
       $LOAD_PATH.index(RbConfig::CONFIG["sitelibdir"])
     end
 

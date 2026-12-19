@@ -13,7 +13,23 @@ fn mf(th: &mut Thread, a: &[Value], i: usize) -> R<f64> {
 }
 fn domain(th: &mut Thread, name: &str) -> Exc {
     let c = const_get_own(vm().c.math, intern("DomainError")).unwrap();
-    th.raise(c, format!("Numerical argument is out of domain - \"{}\"", name))
+    th.raise(c, format!("Numerical argument is out of domain - {}", name))
+}
+/// Split a very large Integer into a finite mantissa and a power of two
+/// before converting it to double for a logarithm.
+fn log_operand(th: &mut Thread, v: Value, name: &str) -> R<(f64, f64)> {
+    let (x, exp) = if is_bignum(v) && rbig(v).n.bits() > 1023 {
+        use num_traits::ToPrimitive;
+        let n = &rbig(v).n;
+        let shift = n.bits() - 64;
+        ((n >> shift).to_f64().unwrap(), shift as f64)
+    } else {
+        (mf(th, &[v], 0)?, 0.0)
+    };
+    if x < 0.0 {
+        return Err(domain(th, name));
+    }
+    Ok((x, exp))
 }
 
 // ---- Process ----------------------------------------------------------------------------
@@ -22,36 +38,8 @@ pub fn set_last_status(s: i64) {
     LAST_STATUS.with(|c| c.set(s));
 }
 fn clock_gettime(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-    let id = expect_int(th, a[0])?;
-    let unit = if a.len() > 1 && !a[1].is_nil() { if a[1].is_static_sym() { sym_str(a[1]).to_string() } else { let s = inspect_str(th, a[1])?; return Err(th.arg_error(format!("unexpected unit: {s}"))) } } else { "float_second".into() };
-    let t = if id == 0 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
-    } else {
-        let mut ts = libc_timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { clock_gettime_sys(if id == 2 || id == 3 { id as i32 } else { 1 }, &mut ts) };
-        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-    };
-    Ok(match unit.as_str() {
-        "nanosecond" => fix(t.as_nanos() as i64),
-        "microsecond" => fix(t.as_micros() as i64),
-        "millisecond" => fix(t.as_millis() as i64),
-        "second" => fix(t.as_secs() as i64),
-        "float_millisecond" => float_new(t.as_secs_f64() * 1e3),
-        "float_microsecond" => float_new(t.as_secs_f64() * 1e6),
-        "float_second" => float_new(t.as_secs_f64()),
-        u => return Err(th.arg_error(format!("unexpected unit: {u}"))),
-    })
+    crate::process::clock(th, a, false)
 }
-#[repr(C)]
-struct libc_timespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
-extern "C" {
-    #[link_name = "clock_gettime"]
-    fn clock_gettime_sys(id: i32, ts: *mut libc_timespec) -> i32;
-}
-
 pub use crate::time::{time_at, time_at_ns};
 
 // ---- Set (core in Ruby 4.0) -----------------------------------------------------------
@@ -65,7 +53,12 @@ fn set_h(s: Value) -> Value {
     h
 }
 pub fn set_from(th: &mut Thread, v: &[Value]) -> R {
-    let s = new_object(vm().c.set);
+    set_new_with(th, vm().c.set, v)
+}
+fn set_new_with(th: &mut Thread, cls: Value, v: &[Value]) -> R {
+    let _scope = root_scope();
+    root_all(v);
+    let s = root(new_object(cls));
     let h = set_h(s);
     for &x in v {
         hash_set(th, h, x, Value::TRUE)?;
@@ -74,6 +67,114 @@ pub fn set_from(th: &mut Thread, v: &[Value]) -> R {
 }
 fn set_items(s: Value) -> Vec<Value> {
     hash_pairs(set_h(s)).into_iter().map(|p| p.0).collect()
+}
+fn set_empty_like(s: Value) -> Value {
+    let result = new_object(obj_class(s));
+    rhash(set_h(result)).h.cmp_id = rhash(set_h(s)).h.cmp_id;
+    result
+}
+fn set_replace(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    check_frozen(th, s)?;
+    let h = set_h(s);
+    if rhash(h).h.iter_lev > 0 {
+        return Err(th.runtime_error("can't replace set during iteration"));
+    }
+    if is_a(a[0], vm().c.set) {
+        hash_copy_into(h, set_h(a[0]));
+    } else {
+        let items = set_arg_items(th, a[0])?;
+        let _g = root_scope();
+        root_all(&items);
+        hash_clear(h);
+        for x in items {
+            hash_set(th, h, x, Value::TRUE)?;
+        }
+    }
+    Ok(s)
+}
+fn set_binary(th: &mut Thread, s: Value, other: Value, op: char) -> R {
+    let _scope = root_scope();
+    let out = root(set_empty_like(s));
+    let h = set_h(out);
+    let src = set_h(s);
+    if op != '&' {
+        hash_copy_into(h, src);
+    }
+    let items = set_arg_items(th, other)?;
+    root_all(&items);
+    for x in items {
+        match op {
+            '&' if hash_get(th, src, x)?.is_none() => continue,
+            '-' => { hash_delete(th, h, x)?; }
+            '^' if hash_get(th, src, x)?.is_some() => { hash_delete(th, h, x)?; }
+            _ => { hash_set(th, h, x, Value::TRUE)?; }
+        }
+    }
+    Ok(out)
+}
+fn set_classify(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
+    need_block!(th, b, s, "classify", &[]);
+    let out = hash_new();
+    hash_each(th, set_h(s), |th, x, _| {
+        let key = yield1(th, b, x)?;
+        let subset = match hash_get(th, out, key)? {
+            Some(v) => v,
+            None => {
+                let v = set_empty_like(s);
+                hash_set(th, out, key, v)?;
+                v
+            }
+        };
+        hash_set(th, set_h(subset), x, Value::TRUE)?;
+        Ok(())
+    })?;
+    Ok(out)
+}
+fn set_divide(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
+    need_block!(th, b, s, "divide", &[]);
+    if proc_arity(b) != 2 {
+        let groups = set_classify(th, s, &[], b)?;
+        let subsets: Vec<Value> = hash_pairs(groups).into_iter().map(|p| p.1).collect();
+        return set_from(th, &subsets);
+    }
+    // A pair joins a group only when the relation holds in both
+    // directions. Union-find keeps the grouping linear in memory.
+    fn root_index(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let items = set_items(s);
+    // The block may remove objects from the receiver while we visit pairs.
+    let _scope = root_scope();
+    root_all(&items);
+    let mut parent: Vec<usize> = (0..items.len()).collect();
+    for (i, &x) in items.iter().enumerate() {
+        for (j, &y) in items.iter().enumerate().skip(i + 1) {
+            if yield_(th, b, &[x, y])?.truthy() && yield_(th, b, &[y, x])?.truthy() {
+                let a = root_index(&mut parent, i);
+                let b = root_index(&mut parent, j);
+                parent[b] = a;
+            }
+        }
+    }
+    let groups = hash_new();
+    for (i, &x) in items.iter().enumerate() {
+        let key = usz(root_index(&mut parent, i));
+        let group = match hash_get(th, groups, key)? {
+            Some(group) => group,
+            None => {
+                let group = set_empty_like(s);
+                hash_set(th, groups, key, group)?;
+                group
+            }
+        };
+        hash_set(th, set_h(group), x, Value::TRUE)?;
+    }
+    let subsets: Vec<Value> = hash_pairs(groups).into_iter().map(|p| p.1).collect();
+    set_from(th, &subsets)
 }
 fn set_filter(th: &mut Thread, s: Value, b: Value, keep: bool, bang: bool) -> R {
     if b.is_nil() {
@@ -96,17 +197,24 @@ fn set_arg_items(th: &mut Thread, v: Value) -> R<Vec<Value>> {
     if is_kind(v, Kind::Object) && is_a(v, vm().c.set) {
         return Ok(set_items(v));
     }
-    // set_merge_enum_into: anything with #each_entry, else "value must be enumerable"
-    if !is_kind(v, Kind::Array) {
-        if !respond_to(v, intern("each_entry"), true) {
-            return Err(th.arg_error("value must be enumerable"));
-        }
-        if !respond_to(v, intern("each"), true) {
-            let e = call_str(th, v, "enum_for", &[intern("each_entry")])?;
-            return crate::enumerable::to_vec(th, e);
-        }
+    if is_array(v) {
+        return Ok(ary(v).clone());
     }
-    crate::enumerable::to_vec(th, v)
+    let each_entry = intern("each_entry");
+    let each = if respond_to(v, each_entry, true) {
+        each_entry
+    } else if respond_to(v, sym::EACH, true) {
+        sym::EACH
+    } else {
+        return Err(th.arg_error("value must be enumerable"));
+    };
+    let _scope = root_scope();
+    let out = root(ary_new(vec![]));
+    iterate(th, v, each, &[], &mut |_, args| {
+        ary_push(out, pack_args(args));
+        Ok(Value::NIL)
+    })?;
+    Ok(ary(out).clone())
 }
 /// Set#subset? & co: the argument must be a Set (ArgumentError "value must be a set")
 fn set_arg_set(th: &mut Thread, v: Value) -> R<()> {
@@ -117,89 +225,131 @@ fn set_arg_set(th: &mut Thread, v: Value) -> R<()> {
 }
 
 // ---- GC module surface (CRuby gc.c / gc.rb names over jdruby_gc's counters) -------------
-mod gcs {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    pub static DISABLED: AtomicBool = AtomicBool::new(false);
-    pub static MEASURE: AtomicBool = AtomicBool::new(true);
-    pub static AUTO_COMPACT: AtomicBool = AtomicBool::new(false);
-    pub static PROFILER: AtomicBool = AtomicBool::new(false);
-    pub fn get(b: &AtomicBool) -> bool {
-        b.load(Relaxed)
+mod gc_compact;
+mod gc_heap;
+mod gc_profile;
+
+/// GC methods implemented in CRuby's gc.rb have named parameters, whereas
+/// the methods defined directly by its native GC use anonymous parameters.
+pub(crate) fn gc_parameters(m: &RMe, lambda: bool) -> Option<Value> {
+    if m.kind != MeKind::Builtin {
+        return None;
     }
-    pub fn set(b: &AtomicBool, v: bool) -> bool {
-        b.swap(v, Relaxed)
+    let (gc, os) = (vm().c.gc, vm().c.object_space);
+    let gc_method = m.owner == gc || m.owner == class_of(gc);
+    let os_method = (m.owner == os || m.owner == class_of(os)) && m.orig_name == intern("garbage_collect");
+    if !gc_method && !os_method {
+        return None;
     }
+    let req = if lambda { "req" } else { "opt" };
+    let params: &[(&str, &str)] = match sym_str(m.orig_name) {
+        "garbage_collect" | "start" => &[("key", "full_mark"), ("key", "immediate_mark"), ("key", "immediate_sweep")],
+        "stat_heap" => &[("opt", "heap_name"), ("opt", "hash_or_key")],
+        "latest_gc_info" | "stat" => &[("opt", "hash_or_key")],
+        "config" => &[("opt", "hash")],
+        "stress=" | "measure_total_time=" => &[(req, "flag")],
+        "auto_compact=" => &[("req", "")],
+        "verify_compaction_references" => &[("rest", "")],
+        _ if m.arity == 0 => &[],
+        _ => return None,
+    };
+    let _scope = root_scope();
+    let result = root(ary_new(Vec::with_capacity(params.len())));
+    for &(kind, name) in params {
+        let mut pair = vec![intern(kind)];
+        if !name.is_empty() {
+            pair.push(intern(name));
+        }
+        let param = ary_new(pair);
+        ary_push(result, if name.is_empty() && kind == "req" { freeze(param) } else { param });
+    }
+    Some(result)
 }
+
 /// GC.stat keys (all Integer, like rb_gc_stat's size_t values).
 fn gc_stat_pairs() -> Vec<(&'static str, i64)> {
     let st = jdruby_gc::stats();
-    let ms = (st.total_pause_ns / 1_000_000) as i64;
+    let ms = ((st.measured_mark_ns + st.measured_sweep_ns) / 1_000_000) as i64;
     let count = (st.young_collections + st.full_collections) as i64;
-    let pages = (st.heap_bytes / 65536) as i64;
+    let pages = st.blocks as i64;
     let live = st.allocated_objects.saturating_sub(st.freed_objects) as i64;
     vec![
         ("count", count),
         ("time", ms),
-        ("marking_time", ms),
-        ("sweeping_time", 0),
+        ("marking_time", (st.measured_mark_ns / 1_000_000) as i64),
+        ("sweeping_time", (st.measured_sweep_ns / 1_000_000) as i64),
         ("heap_allocated_pages", pages),
-        ("heap_empty_pages", 0),
+        ("heap_empty_pages", st.empty_blocks as i64),
         ("heap_allocatable_slots", 0),
         ("heap_available_slots", live),
         ("heap_live_slots", live),
         ("heap_free_slots", 0),
         ("heap_final_slots", 0),
-        ("heap_marked_slots", st.last_marked as i64),
+        ("heap_marked_slots", (st.last_marked as i64).min(live)),
         ("heap_eden_pages", pages),
         ("total_allocated_pages", pages),
         ("total_freed_pages", st.released_blocks as i64),
         ("total_allocated_objects", st.allocated_objects as i64),
         ("total_freed_objects", st.freed_objects as i64),
-        ("malloc_increase_bytes", 0),
+        ("malloc_increase_bytes", st.external_growth as i64),
         ("malloc_increase_bytes_limit", 0),
         ("minor_gc_count", st.young_collections as i64),
         ("major_gc_count", st.full_collections as i64),
-        ("compact_count", 0),
+        ("compact_count", st.compact_count as i64),
         ("read_barrier_faults", 0),
-        ("total_moved_objects", 0),
+        ("total_moved_objects", st.moved_objects as i64),
         ("remembered_wb_unprotected_objects", 0),
         ("remembered_wb_unprotected_objects_limit", 0),
-        ("old_objects", 0),
+        ("old_objects", st.old_objects as i64),
         ("old_objects_limit", 0),
-        ("oldmalloc_increase_bytes", 0),
+        ("oldmalloc_increase_bytes", st.old_external_growth as i64),
         ("oldmalloc_increase_bytes_limit", 0),
     ]
 }
+/// Both GC.start and GC.verify_compaction_references are keyword-only.
+/// Validate the entire call before beginning a collection.
+fn gc_keywords<const N: usize>(th: &mut Thread, args: &[Value], names: [&str; N]) -> R<[Option<Value>; N]> {
+    let (args, kw) = kwargs(th, args);
+    check_args(th, &args, 0, 0)?;
+    let mut options = [None; N];
+    if let Some(h) = kw {
+        let keys = names.map(intern);
+        let mut unknown = Vec::new();
+        for (key, value) in hash_pairs(h) {
+            if let Some(i) = keys.iter().position(|&name| key == name) {
+                options[i] = Some(value);
+            } else {
+                unknown.push(inspect_str(th, key)?);
+            }
+        }
+        if !unknown.is_empty() {
+            let plural = if unknown.len() > 1 { "s" } else { "" };
+            return Err(th.arg_error(format!("unknown keyword{plural}: {}", unknown.join(", "))));
+        }
+    }
+    Ok(options)
+}
+
+fn gc_start(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    let [full, mark, sweep] = gc_keywords(th, a, ["full_mark", "immediate_mark", "immediate_sweep"])?
+        .map(|value| value.is_none_or(Value::truthy));
+    jdruby_gc::start(full, mark, sweep);
+    fin::run_pending(th)?;
+    Ok(Value::NIL)
+}
 fn init_gc_surface(gc: Value) {
-    def_s(gc, "start", -1, |th, _, _, _| { let _ = th.take_kw(); jdruby_gc::collect(true); fin::run_pending(th)?; Ok(Value::NIL) });
-    def(gc, "garbage_collect", -1, |th, _, _, _| { let _ = th.take_kw(); jdruby_gc::collect(true); fin::run_pending(th)?; Ok(Value::NIL) });
+    def_s(gc, "start", -1, gc_start);
+    def(gc, "garbage_collect", -1, gc_start);
     def_s(gc, "count", 0, |_, _, _, _| { let st = jdruby_gc::stats(); Ok(fix((st.young_collections + st.full_collections) as i64)) });
-    // the collector cannot be switched off; the flag is tracked for the API
-    def_s(gc, "enable", 0, |_, _, _, _| Ok(bool_v(gcs::set(&gcs::DISABLED, false))));
-    def_s(gc, "disable", 0, |_, _, _, _| Ok(bool_v(gcs::set(&gcs::DISABLED, true))));
+    def_s(gc, "enable", 0, |_, _, _, _| Ok(bool_v(jdruby_gc::set_disabled(false))));
+    def_s(gc, "disable", 0, |_, _, _, _| Ok(bool_v(jdruby_gc::set_disabled(true))));
     def_s(gc, "stress", 0, |_, s, _, _| { let v = ivar_get(s, intern("__stress")); Ok(if v.is_nil() { Value::FALSE } else { v }) });
-    def_s(gc, "stress=", 1, |_, s, a, _| { ivar_set_raw(s, intern("__stress"), a[0]); Ok(a[0]) });
-    def_s(gc, "auto_compact", 0, |_, _, _, _| Ok(bool_v(gcs::get(&gcs::AUTO_COMPACT))));
-    def_s(gc, "auto_compact=", 1, |_, _, a, _| { gcs::set(&gcs::AUTO_COMPACT, a[0].truthy()); Ok(a[0]) });
-    def_s(gc, "measure_total_time", 0, |_, _, _, _| Ok(bool_v(gcs::get(&gcs::MEASURE))));
-    def_s(gc, "measure_total_time=", 1, |_, _, a, _| { gcs::set(&gcs::MEASURE, a[0].truthy()); Ok(a[0]) });
-    def_s(gc, "total_time", 0, |_, _, _, _| Ok(fix(jdruby_gc::total_pause_ns() as i64)));
-    def_s(gc, "compact", 0, |th, _, _, _| { jdruby_gc::collect(true); let h = hash_new(); for k in ["considered", "moved", "moved_up", "moved_down"] { hash_set(th, h, intern(k), hash_new())?; } Ok(h) });
-    def_s(gc, "latest_gc_info", -1, |th, _, a, _| {
-        let h = hash_new();
-        for (k, v) in [("major_by", Value::NIL), ("need_major_by", Value::NIL), ("gc_by", intern("method")), ("have_finalizer", Value::FALSE), ("immediate_sweep", Value::TRUE), ("state", intern("none")), ("weak_references_count", Value::fixnum(0)), ("retained_weak_references_count", Value::fixnum(0))] {
-            hash_set(th, h, intern(k), v)?;
-        }
-        match a.first() {
-            None => Ok(h),
-            Some(&k) if is_hash(k) => { for (x, y) in hash_pairs(h) { hash_set(th, k, x, y)?; } Ok(k) }
-            Some(&k) if k.is_static_sym() || is_kind(k, Kind::Symbol) => match hash_get(th, h, k)? {
-                Some(v) => Ok(v),
-                None => { let n = to_s_string(th, k)?; Err(th.arg_error(format!("unknown key: {}", n))) }
-            },
-            Some(_) => Err(th.type_error("non-hash or symbol given")),
-        }
+    def_s(gc, "stress=", 1, |_, s, a, _| {
+        ivar_set_raw(s, intern("__stress"), a[0]);
+        jdruby_gc::set_stress(a[0].truthy());
+        Ok(a[0])
     });
+    gc_compact::install(gc);
     def_s(gc, "stat", -1, |th, _, a, _| {
         check_args(th, a, 0, 1)?;
         // gcx3: the key Rails reads around every instrumented event, without the heap lock
@@ -231,119 +381,33 @@ fn init_gc_surface(gc: Value) {
             Some(_) => Err(th.type_error("non-hash or symbol given")),
         }
     });
-    // GC.stat_heap: CRuby's five size pools (slot sizes 40..640) with its keys; JDGC has no
-    // size pools, so only slot_size is meaningful (counters read 0)
-    def_s(gc, "stat_heap", -1, |th, _, a, _| {
-        check_args(th, a, 0, 2)?;
-        const KEYS: [&str; 11] = ["slot_size", "heap_live_slots", "heap_free_slots", "heap_final_slots", "heap_eden_pages", "heap_eden_slots", "total_allocated_pages", "force_major_gc_count", "force_incremental_marking_finish_count", "total_allocated_objects", "total_freed_objects"];
-        let one = |th: &mut Thread, i: i64| -> R<Value> {
-            let h = hash_new();
-            let _g = root_scope();
-            root(h);
-            for k in KEYS {
-                hash_set(th, h, intern(k), fix(if k == "slot_size" { 40 << i } else { 0 }))?;
-            }
-            Ok(h)
-        };
-        match a.first().copied() {
-            None | Some(Value::NIL) => {
-                let all = hash_new();
-                let _g = root_scope();
-                root(all);
-                for i in 0..5 {
-                    let h = one(th, i)?;
-                    hash_set(th, all, fix(i), h)?;
-                }
-                Ok(all)
-            }
-            Some(i) => {
-                let i = expect_int(th, i)?;
-                if !(0..5).contains(&i) {
-                    return Err(th.arg_error("size pool index out of range"));
-                }
-                let h = one(th, i)?;
-                match a.get(1).copied() {
-                    Some(k) if k.is_static_sym() => match KEYS.iter().find(|x| intern(x) == k) {
-                        Some(x) => Ok(fix(if *x == "slot_size" { 40 << i } else { 0 })),
-                        None => Err(th.arg_error(format!("unknown key: {}", sym_str(k)))),
-                    },
-                    _ => Ok(h),
-                }
-            }
-        }
-    });
+    def_s(gc, "stat_heap", -1, gc_heap::stat_heap);
     def_s(gc, "config", -1, |th, _, a, _| {
         check_args(th, a, 0, 1)?;
-        let cur = |th: &mut Thread| -> R<Value> { let h = hash_new(); hash_set(th, h, intern("implementation"), str_from("jdruby"))?; Ok(h) };
-        match a.first().copied() {
-            None | Some(Value::NIL) => cur(th),
-            Some(h) if is_hash(h) => {
-                if hash_get(th, h, intern("implementation"))?.is_some() {
-                    return Err(th.arg_error("Attempting to set read-only key \"Implementation\""));
-                }
-                cur(th)
+        let options = arg(a, 0);
+        let implementation = intern("implementation");
+        let full_mark = intern("rgengc_allow_full_mark");
+        if is_hash(options) {
+            // Ruby's gc.rb checks the read-only option using Hash#include?
+            // before the native collector reads the hash entries.
+            if call_public(th, options, intern("include?"), &[implementation], Value::NIL, false)?.truthy() {
+                return Err(th.arg_error("Attempting to set read-only key \"Implementation\""));
             }
-            Some(_) => Err(th.arg_error("argument must be a Hash")),
-        }
-    });
-    let prof = define_module_under(gc, "Profiler");
-    def_s(prof, "enabled?", 0, |_, _, _, _| Ok(bool_v(gcs::get(&gcs::PROFILER))));
-    def_s(prof, "enable", 0, |_, _, _, _| { gcs::set(&gcs::PROFILER, true); Ok(Value::NIL) });
-    def_s(prof, "disable", 0, |_, _, _, _| { gcs::set(&gcs::PROFILER, false); Ok(Value::NIL) });
-    def_s(prof, "clear", 0, |_, _, _, _| Ok(Value::NIL));
-    def_s(prof, "result", 0, |_, _, _, _| Ok(str_from("")));
-    def_s(prof, "report", -1, |_, _, _, _| Ok(Value::NIL));
-    def_s(prof, "raw_data", 0, |_, _, _, _| Ok(ary_new(vec![])));
-    def_s(prof, "total_time", 0, |_, _, _, _| Ok(float_new(0.0)));
-}
-/// ObjectSpace::WeakKeyMap: keys compared by eql?/hash; values held while the key is
-/// (jdruby keeps both strongly: the collector has no ephemeron support).
-fn init_weak_key_map(os: Value) {
-    let wk = define_class_under(os, "WeakKeyMap", vm().c.object);
-    fn h(th: &mut Thread, s: Value) -> R<Value> {
-        let h = ivar_get(s, intern("__h"));
-        if is_hash(h) {
-            return Ok(h);
-        }
-        let _ = th;
-        let h = hash_new();
-        ivar_set_raw(s, intern("__h"), h);
-        Ok(h)
-    }
-    fn collectable(v: Value) -> bool {
-        v.is_heap() && !is_float(v) && !(v.is_static_sym())
-    }
-    def(wk, "[]=", 2, |th, s, a, _| {
-        if !collectable(a[0]) {
-            return Err(th.arg_error("WeakKeyMap keys must be garbage collectable"));
-        }
-        let m = h(th, s)?;
-        hash_set(th, m, a[0], a[1])?;
-        Ok(a[1])
-    });
-    def(wk, "[]", 1, |th, s, a, _| { let m = h(th, s)?; Ok(hash_get(th, m, a[0])?.unwrap_or(Value::NIL)) });
-    def(wk, "key?", 1, |th, s, a, _| { let m = h(th, s)?; Ok(bool_v(hash_get(th, m, a[0])?.is_some())) });
-    def(wk, "getkey", 1, |th, s, a, _| {
-        let m = h(th, s)?;
-        for (k, _) in hash_pairs(m) {
-            if call_str(th, k, "eql?", &[a[0]])?.truthy() {
-                return Ok(k);
+            if let Some(value) = hash_get(th, options, full_mark)? {
+                jdruby_gc::set_allow_full_mark(value.truthy());
             }
+        } else if call_public(th, options, sym::NEQ, &[Value::NIL], Value::NIL, false)?.truthy() {
+            return Err(raise_value(th, new_object_kind(vm().c.argument_error, Kind::Exception)));
         }
-        Ok(Value::NIL)
+        let _scope = root_scope();
+        let result = root(hash_new());
+        hash_set(th, result, full_mark, bool_v(jdruby_gc::allow_full_mark()))?;
+        // The default profile uses JDGC's automatic major and promotion
+        // policy. CRuby exposes its name as a shared frozen ASCII string.
+        hash_set(th, result, implementation, fstring(b"default", ENC_ASCII))?;
+        Ok(result)
     });
-    def(wk, "delete", 1, |th, s, a, b| {
-        let m = h(th, s)?;
-        if hash_get(th, m, a[0])?.is_some() {
-            return call_str(th, m, "delete", a);
-        }
-        if b.truthy() {
-            return yield1(th, b, a[0]);
-        }
-        Ok(Value::NIL)
-    });
-    def(wk, "clear", 0, |th, s, _, _| { let m = h(th, s)?; call_str(th, m, "clear", &[])?; Ok(s) });
-    def(wk, "inspect", 0, |th, s, _, _| { let m = h(th, s)?; Ok(str_from(format!("#<ObjectSpace::WeakKeyMap size={}>", hash_len(m)))) });
+    gc_profile::install(gc);
 }
 pub fn init(args: &[String]) {
     let c = &vm().c;
@@ -374,22 +438,20 @@ pub fn init(args: &[String]) {
     def_mf(m, "sqrt", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if x < 0.0 { return Err(domain(th, "sqrt")); } Ok(float_new(x.sqrt())) });
     def_mf(m, "log", -1, |th, _, a, _| {
         check_args(th, a, 1, 2)?;
-        let x = if is_bignum(a[0]) { int_to_f64(a[0]) } else { mf(th, a, 0)? };
-        if x < 0.0 {
-            return Err(domain(th, "log"));
-        }
+        let (x, e) = log_operand(th, a[0], "log")?;
+        let log_x = x.ln() + e * std::f64::consts::LN_2;
         if a.len() > 1 {
-            let b = mf(th, a, 1)?;
-            return Ok(float_new(x.ln() / b.ln()));
+            let (b, be) = log_operand(th, a[1], "log")?;
+            return Ok(float_new(log_x / (b.ln() + be * std::f64::consts::LN_2)));
         }
-        Ok(float_new(x.ln()))
+        Ok(float_new(log_x))
     });
-    def_mf(m, "log2", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if x < 0.0 { return Err(domain(th, "log2")); } Ok(float_new(x.log2())) });
-    def_mf(m, "log10", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if x < 0.0 { return Err(domain(th, "log10")); } Ok(float_new(x.log10())) });
-    def_mf(m, "asin", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if !(-1.0..=1.0).contains(&x) { return Err(domain(th, "asin")); } Ok(float_new(x.asin())) });
-    def_mf(m, "acos", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if !(-1.0..=1.0).contains(&x) { return Err(domain(th, "acos")); } Ok(float_new(x.acos())) });
+    def_mf(m, "log2", 1, |th, _, a, _| { let (x, e) = log_operand(th, a[0], "log2")?; Ok(float_new(x.log2() + e)) });
+    def_mf(m, "log10", 1, |th, _, a, _| { let (x, e) = log_operand(th, a[0], "log10")?; Ok(float_new(x.log10() + e * std::f64::consts::LOG10_2)) });
+    def_mf(m, "asin", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if x.abs() > 1.0 { return Err(domain(th, "asin")); } Ok(float_new(x.asin())) });
+    def_mf(m, "acos", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if x.abs() > 1.0 { return Err(domain(th, "acos")); } Ok(float_new(x.acos())) });
     def_mf(m, "acosh", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if x < 1.0 { return Err(domain(th, "acosh")); } Ok(float_new(x.acosh())) });
-    def_mf(m, "atanh", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if !(-1.0..=1.0).contains(&x) { return Err(domain(th, "atanh")); } Ok(float_new(x.atanh())) });
+    def_mf(m, "atanh", 1, |th, _, a, _| { let x = mf(th, a, 0)?; if x.abs() > 1.0 { return Err(domain(th, "atanh")); } Ok(float_new(x.atanh())) });
     def_mf(m, "atan2", 2, |th, _, a, _| { let (y, x) = (mf(th, a, 0)?, mf(th, a, 1)?); Ok(float_new(y.atan2(x))) });
     def_mf(m, "hypot", 2, |th, _, a, _| { let (y, x) = (mf(th, a, 0)?, mf(th, a, 1)?); Ok(float_new(y.hypot(x))) });
     def_mf(m, "pow", 2, |th, _, a, _| { let (y, x) = (mf(th, a, 0)?, mf(th, a, 1)?); Ok(float_new(y.powf(x))) });
@@ -410,27 +472,28 @@ pub fn init(args: &[String]) {
     gvar_readonly("$$", |_| Ok(fix(std::process::id() as i64)));
     // ObjectSpace / GC
     let os = c.object_space;
-    def_mf(os, "garbage_collect", -1, |th, _, _, _| { jdruby_gc::collect(true); fin::run_pending(th)?; Ok(Value::NIL) });
+    def_mf(os, "garbage_collect", -1, gc_start);
     def_mf(os, "count_objects", -1, crate::kernel::os_count_objects);
     def_mf(os, "each_object", -1, crate::kernel::os_each_object);
     def_mf(os, "define_finalizer", -1, fin::define);
     def_mf(os, "undefine_finalizer", 1, fin::undefine);
+    def_mf(os, "_id2ref", 1, os_id2ref);
     crate::weakmap::init(); // ObjectSpace::WeakMap (weak keys and values)
     // Signal
     let sg = c.signal;
-    const SIGS: [(&str, i64); 35] = [("EXIT", 0), ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ILL", 4), ("TRAP", 5), ("ABRT", 6), ("IOT", 6), ("BUS", 7), ("FPE", 8), ("KILL", 9), ("USR1", 10), ("SEGV", 11), ("USR2", 12), ("PIPE", 13), ("ALRM", 14), ("TERM", 15), ("STKFLT", 16), ("CHLD", 17), ("CLD", 17), ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22), ("URG", 23), ("XCPU", 24), ("XFSZ", 25), ("VTALRM", 26), ("PROF", 27), ("WINCH", 28), ("IO", 29), ("POLL", 29), ("PWR", 30), ("SYS", 31)];
-    def_mf(sg, "list", 0, |th, _, _, _| { let h = hash_new(); for (n, v) in SIGS { hash_set(th, h, str_from(n), fix(v))?; } Ok(h) });
-    def_mf(sg, "signame", 1, |th, _, a, _| { let n = expect_int(th, a[0])?; Ok(SIGS.iter().find(|x| x.1 == n).map_or(Value::NIL, |x| str_from(x.0))) });
+    use crate::sys::SIGNALS as SIGS;
+    def_mf(sg, "list", 0, |th, _, _, _| { let h = hash_new(); for &(n, v) in SIGS { hash_set(th, h, str_from(n), fix(v as i64))?; } Ok(h) });
+    def_mf(sg, "signame", 1, |th, _, a, _| { let n = expect_int(th, a[0])?; Ok(SIGS.iter().find(|x| x.1 as i64 == n).map_or(Value::NIL, |x| str_from(x.0))) });
     let trap: RFn = |th, _, a, b| {
         check_args(th, a, 1, 2)?;
         // signal.c trap_signm: Integer / Symbol / String (#to_str), "SIG" prefix optional
-        let all = |n: &str| SIGS.iter().map(|x| (x.0, x.1)).find(|x| x.0 == n);
+        let all = |n: &str| SIGS.iter().map(|x| (x.0, x.1 as i64)).find(|x| x.0 == n);
         let (name, num): (String, i64) = if is_integer(a[0]) {
             let n = expect_int(th, a[0])?;
             if !(0..65).contains(&n) {
                 return Err(th.arg_error(format!("invalid signal number ({})", n)));
             }
-            let nm = SIGS.iter().find(|x| x.1 == n).map(|x| x.0.to_string()).unwrap_or_else(|| n.to_string());
+            let nm = SIGS.iter().find(|x| x.1 as i64 == n).map(|x| x.0.to_string()).unwrap_or_else(|| n.to_string());
             (nm, n)
         } else {
             let s = if a[0].is_static_sym() || is_symbol(a[0]) {
@@ -489,19 +552,17 @@ pub fn init(args: &[String]) {
         };
         hash_set(th, store, key, stored)?;
         // aliases share the number (CLD/CHLD, IOT/ABRT, POLL/IO)
-        for (n2, v2) in SIGS.iter().map(|x| (x.0, x.1)).chain([("IO", 29), ("POLL", 29)]) {
-            if v2 == num && n2 != name {
+        for &(n2, v2) in SIGS {
+            if v2 as i64 == num && n2 != name {
                 hash_set(th, store, str_from(n2), stored)?;
             }
         }
         if num == 0 {
             // trap(:EXIT): runs at exit before the at_exit handlers
-            static mut EXIT_HOOK: bool = false;
-            if unsafe { !EXIT_HOOK } {
-                unsafe { EXIT_HOOK = true };
-                let top = vm().main_obj;
-                let pr = call_str(th, top, "eval", &[str_from("proc { Signal.__jd_run_trap(0) }")])?;
+            if !ivar_get(vm().c.signal, intern("__exit_hook")).truthy() {
+                let pr = native_proc(|th, _, _, _| call_str(th, vm().c.signal, "__jd_run_trap", &[fix(0)]), Value::NIL, 0, false);
                 crate::kernel::pin_at_exit(pr);
+                ivar_set_raw(vm().c.signal, intern("__exit_hook"), Value::TRUE);
             }
         } else {
             os_trap(th, num as i32, if stored.is_nil() { str_from("IGNORE") } else { stored })?;
@@ -514,7 +575,7 @@ pub fn init(args: &[String]) {
     def_s(sg, "__jd_sigpipe", 0, |_, _, _, _| Ok(fix(SIG_RFD.load(std::sync::atomic::Ordering::Relaxed) as i64)));
     // the dispatcher thread hands the signal to the main thread, which runs the handler
     def_s(sg, "__jd_queue_main", 1, |th, _, a, _| {
-        let n = expect_int(th, a[0])? as i32;
+        let n = crate::io::io_int(th, a[0])?;
         jdruby_runtime::sched::sched_queue_main_trap(n);
         Ok(Value::NIL)
     });
@@ -529,7 +590,7 @@ pub fn init(args: &[String]) {
         let traps = ivar_get(vm().c.signal, intern("__traps"));
         let mut h = Value::NIL;
         if is_hash(traps) {
-            let name = SIGS.iter().find(|x| x.1 == n).map(|x| x.0).unwrap_or("");
+            let name = SIGS.iter().find(|x| x.1 as i64 == n).map(|x| x.0).unwrap_or("");
             for k in [str_from(name), str_from(n.to_string())] {
                 if let Some(v) = hash_get(th, traps, k)? {
                     h = v;
@@ -555,58 +616,59 @@ pub fn init(args: &[String]) {
         Ok(Value::NIL)
     });
     init_gc_surface(c.gc);
-    init_weak_key_map(os);
-    // ENV: a Hash snapshot with write-through for []=/delete
+    crate::weakmap::init_weak_key_map(os);
+    // Keep the process's original bytes in the snapshot. Encoding.default_internal
+    // can change independently of the locale at any point during execution.
     let env = hash_new();
     let th = main_thread();
-    for (k, v) in std::env::vars() {
-        let _ = hash_set(th, env, freeze(str_from(&k)), freeze(str_from(&v)));
+    for (k, v) in std::env::vars_os() {
+        use std::os::unix::ffi::OsStringExt;
+        let _ = hash_set(th, env, freeze(str_from_vec(k.into_vec(), ENC_UTF8)), freeze(str_from_vec(v.into_vec(), ENC_UTF8)));
     }
     let esc = singleton_class_of(env).unwrap();
     def(esc, "[]=", 2, |th, s, a, _| {
-        let k = expect_string(th, a[0])?;
-        // std::env::set_var panics on these; CRuby raises (ruby/spec core/env/element_set)
-        if k.contains('\0') {
-            return Err(th.arg_error("bad environment variable name: contains null byte"));
-        }
-        if a[1].is_nil() {
-            if !k.is_empty() && !k.contains('=') {
-                unsafe { std::env::remove_var(&k) };
-            }
-            hash_delete(th, s, a[0])?;
-            env_changed(&k);
-            return Ok(Value::NIL);
-        }
-        let v = expect_string(th, a[1])?;
-        if v.contains('\0') {
-            return Err(th.arg_error("bad environment variable value: contains null byte"));
-        }
-        if k.is_empty() || k.contains('=') {
-            return Err(th.raise(crate::exception::errno_class(libc::EINVAL), format!("Invalid argument - setenv({})", k)));
-        }
-        unsafe { std::env::set_var(&k, &v) };
-        hash_set(th, s, freeze(str_from(&k)), freeze(str_from(&v)))?;
-        env_changed(&k);
-        Ok(a[1])
+        let _g = root_scope();
+        let key = root(env_key(th, a[0])?);
+        env_store(th, s, key, a[1])
     });
-    def(esc, "store", 2, |th, s, a, _| call_str(th, s, "[]=", a));
+    def_alias(esc, "store", "[]=");
+    def(esc, "rehash", 0, |_, _, _, _| Ok(Value::NIL));
     def(esc, "delete", 1, |th, s, a, b| {
-        let ks = if is_string(a[0]) { a[0] } else { expect_str(th, a[0])? };
-        let k = expect_string(th, ks)?;
-        if !k.is_empty() && !k.contains(['=', '\0']) { unsafe { std::env::remove_var(&k) }; }
-        let r = hash_delete(th, s, ks)?;
-        env_changed(&k);
-        match r {
-            Some(v) => Ok(v),
-            // env_delete_m: the block gets the name when there was no such variable
-            None if b.truthy() => yield1(th, b, ks),
+        let _g = root_scope();
+        let key = root(env_key(th, a[0])?);
+        match env_remove(th, s, key)? {
+            Some(v) => env_string(th, v),
+            None if b.truthy() => yield1(th, b, key),
             None => Ok(Value::NIL),
         }
     });
-    // the other mutating Hash methods run on a copy whose result becomes ENV and the
-    // process environment (children, getenv): ENV.replace in Bundler.with_unbundled_env
-    for (m, ar) in [("replace", 1), ("update", -1), ("merge!", -1), ("clear", 0), ("shift", 0),
-                    ("delete_if", 0), ("reject!", 0), ("select!", 0), ("filter!", 0), ("keep_if", 0)] {
+    def(esc, "merge!", -1, |th, s, a, b| env_update(th, s, a, b, false));
+    def_alias(esc, "update", "merge!");
+    def(esc, "replace", 1, |th, s, a, _| env_update(th, s, a, Value::NIL, true));
+    def(esc, "shift", 0, |th, s, _, _| {
+        let Some((k, v)) = hash_pairs(s).first().copied() else { return Ok(Value::NIL) };
+        let _g = root_scope();
+        let key = root(env_string(th, k)?);
+        let value = root(env_string(th, v)?);
+        env_remove(th, s, k)?;
+        Ok(ary_new(vec![key, value]))
+    });
+    for m in ["each_pair", "each_key", "each_value", "keys", "values", "to_a"] {
+        def(esc, m, 0, |th, s, a, b| {
+            let me = rme(frame_me(th.frame()));
+            let name = if me.orig_name.is_nil() { me.name } else { me.orig_name };
+            if b.is_nil() && sym_str(name).starts_with("each") {
+                return crate::util::enum_for(th, s, sym_str(name), a);
+            }
+            let _g = root_scope();
+            let h = root(env_snapshot(th, s)?);
+            let result = call_blk(th, h, name, a, b)?;
+            Ok(if result == h { s } else { result })
+        });
+    }
+    def_alias(esc, "each", "each_pair");
+    // Apply deletions after the block, leaving the original byte values intact.
+    for (m, ar) in [("clear", 0), ("delete_if", 0), ("reject!", 0), ("select!", 0), ("filter!", 0), ("keep_if", 0)] {
         def(esc, m, ar, |th, s, a, b| {
             let me = rme(frame_me(th.frame()));
             let name = if me.orig_name.is_nil() { me.name } else { me.orig_name };
@@ -618,7 +680,11 @@ pub fn init(args: &[String]) {
             let _g = root_scope();
             let h = root({ let h = hash_new(); hash_copy_into(h, s); h });
             let r = call_blk(th, h, name, a, b)?;
-            env_sync(th, s, h)?;
+            for (k, _) in hash_pairs(s) {
+                if hash_get(th, h, k)?.is_none() {
+                    env_remove(th, s, k)?;
+                }
+            }
             Ok(if r == h { s } else { r })
         });
     }
@@ -633,8 +699,11 @@ pub fn init(args: &[String]) {
             let mut args = a.to_vec();
             let n = if many { args.len() } else { args.len().min(1) };
             for x in args.iter_mut().take(n) {
-                if !is_string(*x) {
-                    *x = root(expect_str(th, *x)?);
+                *x = root(env_key(th, *x)?);
+            }
+            if matches!(sym_str(name), "[]" | "fetch") && args.len() == 1 {
+                if let Some(v) = hash_get(th, s, args[0])? {
+                    return env_string(th, v);
                 }
             }
             if sym_str(name) == "slice" {
@@ -642,6 +711,7 @@ pub fn init(args: &[String]) {
                 let out = hash_new();
                 for (i, &k) in args.iter().enumerate() {
                     if let Some(v) = hash_get(th, s, k)? {
+                        let v = env_string(th, v)?;
                         hash_set(th, out, a[i], v)?;
                     }
                 }
@@ -685,24 +755,29 @@ pub fn init(args: &[String]) {
     def(esc, "to_s", 0, |_, _, _, _| Ok(str_from("ENV")));
     def(esc, "to_h", 0, |th, s, _, b| {
         let _g = root_scope();
-        let h = root(hash_new());
-        hash_copy_into(h, s);
+        let h = root(env_snapshot(th, s)?);
         if b.truthy() {
             return call_blk(th, h, intern("to_h"), &[], b);
         }
         Ok(h)
     });
     // a copy, as CRuby (Bundler.with_env: backup = ENV.to_hash; ENV.replace(env) ... restore)
-    def(esc, "to_hash", 0, |_, s, _, _| { let h = hash_new(); hash_copy_into(h, s); Ok(h) });
+    def(esc, "to_hash", 0, |th, s, _, _| env_snapshot(th, s));
     const_set(c.object, intern("ENV"), env);
     // ARGV / program globals
     let argv = ary_collect(args.iter().map(|a| str_from(a)));
     const_set(c.object, intern("ARGV"), argv);
     gvar_define("$*", argv, None, None);
-    let prog = str_from(vm().args.first().cloned().unwrap_or_else(|| "-".into()));
+    let prog = freeze(str_from(vm().args.first().cloned().unwrap_or_else(|| "-".into())));
+    ivar_set_raw(c.process, intern("__argv0"), prog);
     gvar_define("$0", prog, None, Some(|th, v| {
-        let s = expect_str(th, v)?;
-        gstore("$0", freeze(str_from_vec(str_bytes(s).to_vec(), str_enc(s))));
+        let title = crate::process::set_title(th, v)?;
+        let name = if is_frozen(title) && obj_class(title) == vm().c.string {
+            title
+        } else {
+            freeze(str_from_vec(str_bytes(title).to_vec(), str_enc(title)))
+        };
+        gstore("$0", name);
         Ok(())
     }));
     gvar_alias(intern("$PROGRAM_NAME"), intern("$0"));
@@ -722,6 +797,7 @@ pub fn init(args: &[String]) {
     gvar_alias(intern("$-d"), intern("$DEBUG"));
     gvar_define("$VERBOSE", Value::FALSE, None, Some(|_, v| {
         gstore("$VERBOSE", if v.is_nil() { v } else { bool_v(v.truthy()) });
+        crate::kernel::update_unused_block_warnings();
         Ok(())
     }));
     gvar_alias(intern("$-v"), intern("$VERBOSE"));
@@ -730,7 +806,19 @@ pub fn init(args: &[String]) {
     gvar_define("$%default_rs", default_rs, None, None);
     gvar_define("$/", default_rs, None, Some(|th, v| str_global_set(th, v, "$/", "$/", true)));
     gvar_define("$-0", Value::NIL, Some(|_| Ok(gvar_raw("$/"))), Some(|th, v| str_global_set(th, v, "$-0", "$/", true)));
-    gvar_define("$LOAD_PATH", ary_collect(default_load_path().into_iter().map(str_from)), None, None);
+    // RubyGems uses this marker to locate the default search path. The
+    // site directory and everything following it are prelude entries.
+    // -I, RUBYLIB and explicitly supplied JDRUBY_LIB paths precede them.
+    let mut prelude = false;
+    let paths = default_load_path().into_iter().map(|path| {
+        prelude |= path.ends_with("/lib/jdruby/site");
+        let entry = str_from(path);
+        if prelude {
+            ivar_set_raw(entry, intern("@gem_prelude_index"), Value::TRUE);
+        }
+        entry
+    });
+    gvar_define("$LOAD_PATH", ary_collect(paths), None, None);
     // features CRuby 4.0 provides at boot (core/kernel/require_spec "provided features")
     let provided = ["enumerator.so", "thread.rb", "fiber.so", "rational.so", "complex.so", "pathname.so", "ruby2_keywords.rb", "set.rb"];
     gvar_define("$LOADED_FEATURES", ary_collect(provided.into_iter().map(str_from)), None, None);
@@ -757,6 +845,16 @@ pub fn init(args: &[String]) {
     gvar_readonly("$-a", |_| Ok(Value::FALSE));
     gvar_readonly("$-l", |_| Ok(Value::FALSE));
     gvar_readonly("$-p", |_| Ok(Value::FALSE));
+    gvar_define("$-i", Value::NIL, Some(|th| {
+        match const_get_own(vm().c.object, intern("ARGF")) {
+            Some(argf) => call_str(th, argf, "inplace_mode", &[]),
+            None => Ok(Value::NIL),
+        }
+    }), Some(|th, value| {
+        let argf = jdruby_runtime::entry::const_get_in(th, vm().c.object, intern("ARGF"), false)?;
+        call_str(th, argf, "inplace_mode=", &[value])?;
+        Ok(())
+    }));
     gvar_readonly("$FILENAME", |th| {
         let o = vm().c.object;
         match const_get_own(o, intern("ARGF")) {
@@ -816,10 +914,14 @@ pub fn init(args: &[String]) {
     let set = c.set;
     include_module(main_thread(), set, c.enumerable).ok();
     def_private(set, "initialize", -1, |th, s, a, b| {
+        check_args(th, a, 0, 1)?;
         let h = set_h(s);
         if let Some(&src) = a.first() {
             if !src.is_nil() {
-                for x in set_arg_items(th, src)? {
+                let _scope = root_scope();
+                let items = set_arg_items(th, src)?;
+                root_all(&items);
+                for x in items {
                     let x = if b.truthy() { yield1(th, b, x)? } else { x };
                     hash_set(th, h, x, Value::TRUE)?;
                 }
@@ -827,7 +929,16 @@ pub fn init(args: &[String]) {
         }
         Ok(Value::NIL)
     });
-    def_s(set, "[]", -1, |th, _, a, _| set_from(th, a));
+    def_private(set, "initialize_copy", 1, |th, s, a, _| {
+        if s == a[0] { return Ok(s); }
+        check_frozen(th, s)?;
+        if obj_class(s) != obj_class(a[0]) { return Err(th.type_error("initialize_copy should take same class object")); }
+        let h = hash_new();
+        hash_copy_into(h, set_h(a[0]));
+        ivar_set_raw(s, intern("__h"), h);
+        Ok(s)
+    });
+    def_s(set, "[]", -1, |th, c, a, _| set_new_with(th, c, a));
     for (n, ar, f) in [
         ("select!", 0, (|th: &mut Thread, s: Value, _a: &[Value], b: Value| set_filter(th, s, b, true, true)) as RFn),
         ("filter!", 0, |th, s, _, b| set_filter(th, s, b, true, true)),
@@ -836,16 +947,20 @@ pub fn init(args: &[String]) {
         ("delete_if", 0, |th, s, _, b| set_filter(th, s, b, false, false)),
         ("collect!", 0, |th, s, _, b| { need_block!(th, b, s, "collect!", &[]); check_frozen(th, s)?; let items = ary_collect(set_items(s).into_iter()); let h = set_h(s); let out = ary_new(vec![]); for x in ary_ref(items).clone() { let v = yield1(th, b, x)?; ary_push(out, v); } hash_clear(h); for v in ary_ref(out).clone() { hash_set(th, h, v, Value::TRUE)?; } Ok(s) }),
         ("subtract", 1, |th, s, a, _| { check_frozen(th, s)?; let h = set_h(s); for x in set_arg_items(th, a[0])? { hash_delete(th, h, x)?; } Ok(s) }),
-        ("classify", 0, |th, s, _, b| { need_block!(th, b, s, "classify", &[]); let out = hash_new(); for x in set_items(s) { let k = yield1(th, b, x)?; let cur = match hash_get(th, out, k)? { Some(v) => v, None => { let n = set_from(th, &[])?; hash_set(th, out, k, n)?; n } }; let ch = set_h(cur); hash_set(th, ch, x, Value::TRUE)?; } Ok(out) }),
-        ("divide", 0, |th, s, _, b| { need_block!(th, b, s, "divide", &[]); let h = call_blk(th, s, intern("classify"), &[], b)?; let vals: Vec<Value> = hash_pairs(h).into_iter().map(|p| p.1).collect(); set_from(th, &vals) }),
+        ("classify", 0, set_classify),
+        ("divide", 0, set_divide),
         ("flatten", 0, |th, s, _, _| {
             // depth-first; a Set reached again on the current path is recursive (CRuby)
             fn walk(th: &mut Thread, oh: Value, s: Value, path: &mut Vec<Value>) -> R<()> {
+                check_native_stack(th)?;
                 if path.contains(&s) {
                     return Err(th.arg_error("tried to flatten recursive Set"));
                 }
                 path.push(s);
-                for x in set_items(s) {
+                let _scope = root_scope();
+                let items = set_items(s);
+                root_all(&items);
+                for x in items {
                     if is_kind(x, Kind::Object) && is_a(x, vm().c.set) {
                         walk(th, oh, x, path)?;
                     } else {
@@ -872,7 +987,7 @@ pub fn init(args: &[String]) {
             Ok(s)
         }),
         ("join", -1, |th, s, a, _| { let arr = ary_collect(set_items(s).into_iter()); call_str(th, arr, "join", a) }),
-        ("compare_by_identity", 0, |th, s, _, _| { let h = set_h(s); call_str(th, h, "compare_by_identity", &[])?; Ok(s) }),
+        ("compare_by_identity", 0, |th, s, _, _| { check_frozen(th, s)?; let h = set_h(s); call_str(th, h, "compare_by_identity", &[])?; Ok(s) }),
         ("compare_by_identity?", 0, |th, s, _, _| { let h = set_h(s); call_str(th, h, "compare_by_identity?", &[]) }),
         ("filter_map", 0, |th, s, _, b| { need_block!(th, b, s, "filter_map", &[]); let out = ary_new(vec![]); for x in set_items(s) { let v = yield1(th, b, x)?; if v.truthy() { ary_push(out, v); } } Ok(out) }),
         ("min", -1, |th, s, a, b| { let arr = ary_collect(set_items(s).into_iter()); call_blk(th, arr, intern("min"), a, b) }),
@@ -882,9 +997,9 @@ pub fn init(args: &[String]) {
         ("reset", 0, |th, s, _, _| { let h = set_h(s); call_str(th, h, "rehash", &[])?; Ok(s) }),
         ("add", 1, (|th: &mut Thread, s: Value, a: &[Value], _b: Value| { check_frozen(th, s)?; let h = set_h(s); hash_set(th, h, a[0], Value::TRUE)?; Ok(s) }) as RFn),
         ("<<", 1, |th, s, a, _| { check_frozen(th, s)?; let h = set_h(s); hash_set(th, h, a[0], Value::TRUE)?; Ok(s) }),
-        ("add?", 1, |th, s, a, _| { let h = set_h(s); if hash_get(th, h, a[0])?.is_some() { return Ok(Value::NIL); } hash_set(th, h, a[0], Value::TRUE)?; Ok(s) }),
-        ("delete", 1, |th, s, a, _| { let h = set_h(s); hash_delete(th, h, a[0])?; Ok(s) }),
-        ("delete?", 1, |th, s, a, _| { let h = set_h(s); Ok(if hash_delete(th, h, a[0])?.is_some() { s } else { Value::NIL }) }),
+        ("add?", 1, |th, s, a, _| { check_frozen(th, s)?; let h = set_h(s); if hash_get(th, h, a[0])?.is_some() { return Ok(Value::NIL); } hash_set(th, h, a[0], Value::TRUE)?; Ok(s) }),
+        ("delete", 1, |th, s, a, _| { check_frozen(th, s)?; let h = set_h(s); hash_delete(th, h, a[0])?; Ok(s) }),
+        ("delete?", 1, |th, s, a, _| { check_frozen(th, s)?; let h = set_h(s); Ok(if hash_delete(th, h, a[0])?.is_some() { s } else { Value::NIL }) }),
         ("include?", 1, |th, s, a, _| { let h = set_h(s); Ok(bool_v(hash_get(th, h, a[0])?.is_some())) }),
         ("member?", 1, |th, s, a, _| { let h = set_h(s); Ok(bool_v(hash_get(th, h, a[0])?.is_some())) }),
         ("===", 1, |th, s, a, _| { let h = set_h(s); Ok(bool_v(hash_get(th, h, a[0])?.is_some())) }),
@@ -892,18 +1007,17 @@ pub fn init(args: &[String]) {
         ("length", 0, |_, s, _, _| Ok(usz(hash_len(set_h(s))))),
         ("count", -1, |th, s, a, b| { if a.is_empty() && b.is_nil() { return Ok(usz(hash_len(set_h(s)))); } let m = find_method(vm().c.enumerable, intern("count")).unwrap(); invoke(th, s, m, a, b, false) }),
         ("empty?", 0, |_, s, _, _| Ok(bool_v(hash_len(set_h(s)) == 0))),
-        ("each", 0, |th, s, _, b| { need_block!(th, b, s, "each", &[]); for x in set_items(s) { yield1(th, b, x)?; } Ok(s) }),
+        ("each", 0, |th, s, _, b| {
+            need_block!(th, b, s, "each", &[]);
+            hash_each(th, set_h(s), |th, x, _| yield1(th, b, x).map(|_| ()))?;
+            Ok(s)
+        }),
         ("to_a", 0, |_, s, _, _| Ok(ary_new(set_items(s)))),
         ("to_set", 0, |_, s, _, _| Ok(s)),
-        ("dup", 0, |th, s, _, _| set_from(th, &set_items(s))),
-        ("|", 1, |th, s, a, _| { let mut v = set_items(s); v.extend(set_arg_items(th, a[0])?); set_from(th, &v) }),
-        ("union", 1, |th, s, a, _| { let mut v = set_items(s); v.extend(set_arg_items(th, a[0])?); set_from(th, &v) }),
-        ("+", 1, |th, s, a, _| { let mut v = set_items(s); v.extend(set_arg_items(th, a[0])?); set_from(th, &v) }),
-        ("merge", -1, |th, s, a, _| { let h = set_h(s); for &o in a { for x in set_arg_items(th, o)? { hash_set(th, h, x, Value::TRUE)?; } } Ok(s) }),
-        ("&", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let o = set_from(th, &items)?; let oh = set_h(o); let mut v = vec![]; for x in set_items(s) { if hash_get(th, oh, x)?.is_some() { v.push(x); } } set_from(th, &v) }),
-        ("intersection", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let o = set_from(th, &items)?; let oh = set_h(o); let mut v = vec![]; for x in set_items(s) { if hash_get(th, oh, x)?.is_some() { v.push(x); } } set_from(th, &v) }),
-        ("-", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let o = set_from(th, &items)?; let oh = set_h(o); let mut v = vec![]; for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { v.push(x); } } set_from(th, &v) }),
-        ("difference", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let o = set_from(th, &items)?; let oh = set_h(o); let mut v = vec![]; for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { v.push(x); } } set_from(th, &v) }),
+        ("|", 1, |th, s, a, _| set_binary(th, s, a[0], '|')),
+        ("merge", -1, |th, s, a, _| { check_frozen(th, s)?; let h = set_h(s); for &o in a { for x in set_arg_items(th, o)? { hash_set(th, h, x, Value::TRUE)?; } } Ok(s) }),
+        ("&", 1, |th, s, a, _| set_binary(th, s, a[0], '&')),
+        ("-", 1, |th, s, a, _| set_binary(th, s, a[0], '-')),
         ("subset?", 1, |th, s, a, _| { set_arg_set(th, a[0])?; let oh = set_h(a[0]); for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
         ("intersect?", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let sh = set_h(s); for x in items { if hash_get(th, sh, x)?.is_some() { return Ok(Value::TRUE); } } Ok(Value::FALSE) }),
         ("disjoint?", 1, |th, s, a, _| { let items = set_arg_items(th, a[0])?; let sh = set_h(s); for x in items { if hash_get(th, sh, x)?.is_some() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
@@ -913,22 +1027,35 @@ pub fn init(args: &[String]) {
         ("proper_superset?", 1, |th, s, a, _| { set_arg_set(th, a[0])?; let ge = call_str(th, a[0], "<=", &[s])?; Ok(bool_v(ge.truthy() && hash_len(set_h(s)) > hash_len(set_h(a[0])))) }),
         ("<=>", 1, |th, s, a, _| { if !is_a(a[0], vm().c.set) { return Ok(Value::NIL); } let le = call_str(th, s, "<=", a)?.truthy(); let ge = call_str(th, a[0], "<=", &[s])?.truthy(); Ok(match (le, ge) { (true, true) => fix(0), (true, false) => fix(-1), (false, true) => fix(1), _ => Value::NIL }) }),
         ("<=", 1, |th, s, a, _| { let oh = set_h(a[0]); for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
-        ("^", 1, |th, s, a, _| {
-            let out = call_str(th, s, "dup", &[])?;
-            for x in crate::enumerable::to_vec(th, a[0])? {
-                if call_str(th, s, "include?", &[x])?.truthy() { call_str(th, out, "delete", &[x])?; } else { call_str(th, out, "add", &[x])?; }
-            }
-            Ok(out)
-        }),
+        ("^", 1, |th, s, a, _| set_binary(th, s, a[0], '^')),
         ("superset?", 1, |th, s, a, _| { set_arg_set(th, a[0])?; let sh = set_h(s); for x in set_items(a[0]) { if hash_get(th, sh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
         (">=", 1, |th, s, a, _| { let sh = set_h(s); for x in set_items(a[0]) { if hash_get(th, sh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
-        ("==", 1, |th, s, a, _| { if !(is_kind(a[0], Kind::Object) && is_a(a[0], vm().c.set)) { return Ok(Value::FALSE); } if hash_len(set_h(s)) != hash_len(set_h(a[0])) { return Ok(Value::FALSE); } let oh = set_h(a[0]); for x in set_items(s) { if hash_get(th, oh, x)?.is_none() { return Ok(Value::FALSE); } } Ok(Value::TRUE) }),
-        ("hash", 0, |th, s, _, _| { let mut h: u64 = 7; for x in set_items(s) { h = h.wrapping_add(key_hash(th, x, false)?); } Ok(Value::fixnum((h >> 2) as i64)) }),
+        ("==", 1, |th, s, a, _| {
+            let other = a[0];
+            if s == other { return Ok(Value::TRUE); }
+            if !is_a(other, vm().c.set) { return Ok(Value::FALSE); }
+            let (left, right) = (set_h(s), set_h(other));
+            if hash_len(left) == 0 && hash_len(right) == 0 { return Ok(Value::TRUE); }
+            if rhash(left).h.cmp_id != rhash(right).h.cmp_id { return Ok(Value::FALSE); }
+            call(th, left, sym::EQ, &[right])
+        }),
+        ("hash", 0, |th, s, _, _| {
+            let h = recursive_hash(s, || {
+                let mut h: u64 = 7;
+                for x in set_items(s) { h = h.wrapping_add(key_hash(th, x, false)?); }
+                Ok(h)
+            })?;
+            Ok(Value::fixnum((h >> 2) as i64))
+        }),
         ("eql?", 1, |th, s, a, b| call_blk(th, s, sym::EQ, a, b)),
-        ("inspect", 0, |th, s, _, _| { let items = set_items(s); let mut parts = vec![]; for x in items { parts.push(inspect_str(th, x)?); } Ok(str_from(format!("Set[{}]", parts.join(", ")))) }),
+        ("inspect", 0, |th, s, _, _| with_recursion_guard(th, s, "Set[...]", |th| {
+            let mut parts = vec![];
+            for x in set_items(s) { parts.push(inspect_str(th, x)?); }
+            Ok(str_from(format!("Set[{}]", parts.join(", "))))
+        })),
         ("to_s", 0, |th, s, _, _| call(th, s, sym::INSPECT, &[])),
-        ("clear", 0, |_, s, _, _| { hash_clear(set_h(s)); Ok(s) }),
-        ("replace", 1, |th, s, a, _| { check_frozen(th, s)?; let items = set_arg_items(th, a[0])?; let _g = root_scope(); root_all(&items); let h = set_h(s); hash_clear(h); for x in items { hash_set(th, h, x, Value::TRUE)?; } Ok(s) }),
+        ("clear", 0, |th, s, _, _| { check_frozen(th, s)?; hash_clear(set_h(s)); Ok(s) }),
+        ("replace", 1, set_replace),
         ("freeze", 0, |_, s, _, _| { freeze(set_h(s)); Ok(freeze(s)) }),
     ] {
         def(set, n, ar, f);
@@ -943,13 +1070,8 @@ pub fn init(args: &[String]) {
     let _ = call(th, c.object, intern("autoload"), &[intern("Pathname"), str_from("jdruby/pathname")]);
     let _ = call(th, c.object, intern("autoload"), &[intern("ARGF"), str_from("jdruby/argf")]);
     let _ = call(th, c.object, intern("autoload"), &[intern("Ractor"), str_from("jdruby/ractor")]);
-    // compat9: the first Ractor.new turns on the global-variable isolation check (runtime vm.rs)
-    def(c.kernel, "__jd_ractor_seen", 0, |_, _, _, _| {
-        if !RACTOR_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            vm().const_serial += 1; // compat11: drop the constant caches (reads are checked)
-        }
-        Ok(Value::NIL)
-    });
+    // The native Ractor constructor enables these checks before scheduling
+    // the first worker and invalidates old constant caches once.
     let _ = jdruby_runtime::vm::RACTOR_ISO_HOOK.set(|th, kind, base, name, v| {
         let r = const_get_own(vm().c.object, intern("Ractor")).unwrap_or(Value::NIL);
         if r.is_nil() {
@@ -996,7 +1118,7 @@ pub fn init(args: &[String]) {
         let m = define_module("JDSyslog");
         def_s(m, "openlog", 3, |th, _, a, _| {
             let id = std::ffi::CString::new(expect_string(th, a[0])?.replace('\0', "")).unwrap();
-            let (o, f) = (expect_int(th, a[1])? as i32, expect_int(th, a[2])? as i32);
+            let (o, f) = (crate::io::io_int(th, a[1])?, crate::io::io_int(th, a[2])?);
             // openlog keeps the pointer: the ident lives until the next openlog
             static mut IDENT: Option<std::ffi::CString> = None;
             unsafe {
@@ -1006,13 +1128,13 @@ pub fn init(args: &[String]) {
             Ok(Value::NIL)
         });
         def_s(m, "syslog", 2, |th, _, a, _| {
-            let pri = expect_int(th, a[0])? as i32;
+            let pri = crate::io::io_int(th, a[0])?;
             let msg = std::ffi::CString::new(expect_string(th, a[1])?.replace('\0', "")).unwrap();
             unsafe { libc::syslog(pri, c"%s".as_ptr(), msg.as_ptr()) };
             Ok(Value::NIL)
         });
         def_s(m, "closelog", 0, |_, _, _, _| { unsafe { libc::closelog() }; Ok(Value::NIL) });
-        def_s(m, "setlogmask", 1, |th, _, a, _| { let v = expect_int(th, a[0])? as i32; Ok(fix(unsafe { libc::setlogmask(v) } as i64)) });
+        def_s(m, "setlogmask", 1, |th, _, a, _| { let v = crate::io::io_int(th, a[0])?; Ok(fix(unsafe { libc::setlogmask(v) } as i64)) });
         call(th, vm().c.kernel, intern("require"), &[str_from("jdruby/syslog_ext")])?;
         Ok(())
     });
@@ -1098,37 +1220,107 @@ fn os_trap(th: &mut Thread, sig: i32, h: Value) -> R<()> {
     }
     Ok(())
 }
-/// ENV := `h` (validated String pairs) and the process environment to match.
-fn env_sync(th: &mut Thread, env: Value, h: Value) -> R<()> {
-    let mut pairs = Vec::new();
-    for (k, v) in hash_pairs(h) {
-        let ks = expect_string(th, k)?;
-        let vs = expect_string(th, v)?;
-        if ks.contains('\0') || vs.contains('\0') {
-            return Err(th.arg_error("bad environment variable name: contains null byte"));
-        }
-        if ks.is_empty() || ks.contains('=') {
-            return Err(th.raise(crate::exception::errno_class(libc::EINVAL), format!("Invalid argument - setenv({})", ks)));
-        }
-        pairs.push((ks, vs));
+fn env_key(th: &mut Thread, v: Value) -> R {
+    let key = expect_str(th, v)?;
+    if str_bytes(key).contains(&0) {
+        return Err(th.arg_error("bad environment variable name: contains null byte"));
     }
-    let want: std::collections::HashMap<&str, &str> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy().into_owned();
-        if !want.contains_key(k.as_str()) && !k.is_empty() && !k.contains(['=', '\0']) {
-            unsafe { std::env::remove_var(&k) };
-            env_changed(&k);
+    if str_enc(key) == ENC_UTF8 || str_bytes(key).is_ascii() {
+        return Ok(key);
+    }
+    Ok(str_from_vec(str_bytes(key).to_vec(), ENC_UTF8))
+}
+fn env_string(th: &mut Thread, v: Value) -> R {
+    if crate::string::DEF_INT.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
+        return Ok(v);
+    }
+    Ok(freeze(crate::io::external_name(th, str_bytes(v).to_vec(), ENC_UTF8)?))
+}
+fn env_snapshot(th: &mut Thread, env: Value) -> R {
+    let _g = root_scope();
+    let h = root(hash_new());
+    if crate::string::DEF_INT.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
+        hash_copy_into(h, env);
+    } else {
+        for (k, v) in hash_pairs(env) {
+            let key = root(env_string(th, k)?);
+            let value = root(env_string(th, v)?);
+            hash_set(th, h, key, value)?;
         }
     }
-    hash_clear(env);
-    for (k, v) in &pairs {
-        if std::env::var(k).ok().as_deref() != Some(v.as_str()) {
-            unsafe { std::env::set_var(k, v) };
-            env_changed(k);
-        }
-        hash_set(th, env, freeze(str_from(k)), freeze(str_from(v)))?;
+    Ok(h)
+}
+fn env_remove(th: &mut Thread, env: Value, k: Value) -> R<Option<Value>> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = str_bytes(k).as_slice();
+    if !name.is_empty() && !name.contains(&b'=') && !name.contains(&0) {
+        unsafe { std::env::remove_var(std::ffi::OsStr::from_bytes(name)) };
+        if name == b"TZ" { env_changed("TZ"); }
     }
-    Ok(())
+    hash_delete(th, env, k)
+}
+fn env_store(th: &mut Thread, env: Value, k: Value, value: Value) -> R {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    if value.is_nil() {
+        env_remove(th, env, k)?;
+        return Ok(Value::NIL);
+    }
+    let _guard = root_scope();
+    let value = root(expect_str(th, value)?);
+    // value.to_str can mutate the key. Validate both just before set_var.
+    let (key, bytes) = (str_bytes(k).as_slice(), str_bytes(value).as_slice());
+    if key.contains(&0) {
+        return Err(th.arg_error("bad environment variable name: contains null byte"));
+    }
+    if bytes.contains(&0) {
+        return Err(th.arg_error("bad environment variable value: contains null byte"));
+    }
+    if key.is_empty() || key.contains(&b'=') {
+        return Err(th.raise(crate::exception::errno_class(libc::EINVAL), format!("Invalid argument - setenv({})", str_lossy(k))));
+    }
+    let raw_key = OsStr::from_bytes(key);
+    let raw_val = OsStr::from_bytes(bytes);
+    if std::env::var_os(raw_key).as_deref() != Some(raw_val) {
+        unsafe { std::env::set_var(raw_key, raw_val) };
+        if key == b"TZ" { env_changed("TZ"); }
+    }
+    if hash_get(th, env, k)?.is_none_or(|old| str_bytes(old).as_slice() != bytes) {
+        let stored_key = root(freeze(str_from_vec(key.to_vec(), ENC_UTF8)));
+        let stored_value = root(freeze(str_from_vec(bytes.to_vec(), ENC_UTF8)));
+        hash_set(th, env, stored_key, stored_value)?;
+    }
+    Ok(value)
+}
+/// CRuby commits each pair as it is visited. ENV.replace removes omitted
+/// keys only after the replacement hash was traversed without an error.
+fn env_update(th: &mut Thread, env: Value, args: &[Value], block: Value, replace: bool) -> R {
+    if replace && args[0] == env { return Ok(env); }
+    let _g = root_scope();
+    let mut removed: std::collections::HashMap<Vec<u8>, Value> = if replace {
+        hash_pairs(env).into_iter().map(|(k, _)| (str_bytes(k).to_vec(), root(k))).collect()
+    } else {
+        Default::default()
+    };
+    for &arg in args {
+        if arg == env { continue; }
+        let h = root(expect_hash(th, arg)?);
+        hash_each(th, h, |th, k, mut v| {
+            let _scope = root_scope();
+            let key = root(env_key(th, k)?);
+            if block.truthy() {
+                if let Some(old) = hash_get(th, env, key)? {
+                    let prev = root(env_string(th, old)?);
+                    v = root(yield_(th, block, &[k, prev, v])?);
+                }
+            }
+            env_store(th, env, key, v)?;
+            if replace { removed.remove(str_bytes(key).as_slice()); }
+            Ok(())
+        })?;
+    }
+    for (_, k) in removed { env_remove(th, env, k)?; }
+    Ok(env)
 }
 /// ENV["TZ"] changes must reach localtime_r (glibc reads TZ once unless tzset is called)
 fn env_changed(k: &str) {
@@ -1137,12 +1329,14 @@ fn env_changed(k: &str) {
             fn tzset();
         }
         unsafe { tzset() };
+        crate::time::timezone_changed();
     }
 }
 
 /// Default `$LOAD_PATH` (see lib/README.md):
 /// 1. `$JDRUBY_LIB` (':'-separated) when set;
-/// 2. installed layout next to the executable: `<exe>/../lib/jdruby/{site,jdruby,4.0}`;
+/// 2. installed layout under `<prefix>/lib/jdruby` and native extensions
+///    in the executable's sibling directory `jdruby-ext`;
 /// 3. development layout: this repo's `lib/` (jdruby's own replacements, found via the
 ///    build-time manifest dir) and the synced reference stdlib `<repo>/../stdlib-4.0`
 ///    (written by `tools/stdlib_sync.sh`).
@@ -1154,8 +1348,8 @@ pub fn default_load_path() -> Vec<String> {
         return v.clone();
     }
     let mut out: Vec<String> = vec![];
-    let mut add = |p: PathBuf| {
-        if p.is_dir() {
+    let mut add = |p: PathBuf, optional: bool| {
+        if optional || p.is_dir() {
             let s = std::fs::canonicalize(&p).unwrap_or(p).to_string_lossy().into_owned();
             if !out.contains(&s) {
                 out.push(s);
@@ -1164,18 +1358,36 @@ pub fn default_load_path() -> Vec<String> {
     };
     if let Ok(v) = std::env::var("JDRUBY_LIB") {
         for d in v.split(':').filter(|d| !d.is_empty()) {
-            add(PathBuf::from(d));
+            add(PathBuf::from(d), false);
         }
     }
-    if let Some(prefix) = std::env::current_exe().ok().and_then(|e| e.parent().and_then(|b| b.parent()).map(|p| p.to_path_buf())) {
-        for sub in ["site", "jdruby", "4.0"] {
-            add(prefix.join("lib").join("jdruby").join(sub));
-        }
+    if let Some(bin) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
+        let lib = bin.parent().unwrap_or(&bin).join("lib/jdruby");
+        // A site library can be installed after startup. Keep its slot
+        // in the search order even before the directory exists.
+        add(lib.join("site"), true);
+        add(lib.join("jdruby"), false);
+        add(lib.join("jdruby-ext"), false);
+        add(bin.join("jdruby-ext"), false);
+        add(lib.join("4.0"), false);
     }
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    add(repo.join("lib"));
-    add(repo.join("..").join("stdlib-4.0"));
+    add(repo.join("lib"), false);
+    add(repo.join("..").join("stdlib-4.0"), false);
     out
+}
+
+fn os_id2ref(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    crate::kernel::warn_deprecated(th, "ObjectSpace._id2ref is deprecated")?;
+    let id = expect_integer(th, a[0])?;
+    let Some(n) = int_to_i64(id) else {
+        return Err(th.range_error(format!("{} is not an id value", int_to_s(id, 10))));
+    };
+    let obj = object_from_id(th, n)?;
+    if ractor_seen() && !crate::conc::ractor_shareable(obj) {
+        return Err(th.range_error(format!("{n} is the id of an unshareable object on multi-ractor")));
+    }
+    Ok(obj)
 }
 
 /// ObjectSpace.define_finalizer / undefine_finalizer (compat4: they were no-ops, so
@@ -1196,6 +1408,7 @@ pub mod fin {
     }
     static mut ENTRIES: Vec<Entry> = Vec::new();
     static mut PENDING: Vec<(Value, Vec<Value>)> = Vec::new();
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static ONCE: std::sync::Once = std::sync::Once::new();
     fn entries() -> &'static mut Vec<Entry> {
         unsafe { &mut *(&raw mut ENTRIES) }
@@ -1235,6 +1448,7 @@ pub mod fin {
                 i += 1;
             } else {
                 let e = es.swap_remove(i);
+                cx.note_finalizer();
                 pending().push((e.id, e.procs));
             }
         }
@@ -1249,20 +1463,46 @@ pub mod fin {
         });
     }
     fn run_all(th: &mut Thread) {
-        let es = std::mem::take(entries());
-        for e in es {
-            pending().push((e.id, e.procs));
+        // A callback can call exit, which invokes shutdown hooks recursively.
+        // Leave this batch to the outer drain instead of spinning on PENDING.
+        if RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+            return;
         }
-        // finalizers registered first run first at exit (CRuby: in table order)
-        pending().reverse();
-        let _ = run_pending(th);
+        // A finalizer can define more finalizers (or even call exit).
+        // Finish a batch before starting the next, in registration order.
+        while !entries().is_empty() || !pending().is_empty() {
+            for e in std::mem::take(entries()) {
+                pending().push((e.id, e.procs));
+            }
+            pending().reverse();
+            let _ = run_pending(th);
+        }
+    }
+    fn attach(obj: Value, procs: Vec<Value>) {
+        let id = object_id(obj);
+        unsafe { jdruby_gc::set_finalizable(obj.as_ptr()) };
+        FIN_WT.touch_if_young(obj);
+        entries().push(Entry { obj, id, procs });
+    }
+    pub fn copy(dst: Value, src: Value) {
+        if hdr(src).flags & FL_FINALIZE != 0 {
+            if let Some(ps) = entries().iter().find(|e| e.obj == src).map(|e| e.procs.clone()) {
+                attach(dst, ps);
+            }
+        }
     }
     pub fn define(th: &mut Thread, _s: Value, a: &[Value], b: Value) -> R {
         if a.is_empty() || a.len() > 2 {
             return Err(th.arg_error(format!("wrong number of arguments (given {}, expected 1..2)", a.len())));
         }
-        let obj = a[0];
-        let p = if a.len() > 1 { a[1] } else { b };
+        let obj = block_escape(a[0]);
+        if !obj.is_heap() {
+            return Err(th.arg_error(format!("cannot define finalizer for {}", class_name(obj_class(obj)))));
+        }
+        if is_frozen(obj) {
+            return Err(raise_frozen(th, obj));
+        }
+        let p = block_escape(if a.len() > 1 { a[1] } else { b });
         if p.is_nil() && a.len() < 2 {
             return Err(th.arg_error("tried to create Proc object without a block"));
         }
@@ -1270,40 +1510,80 @@ pub mod fin {
             let cn = class_name(obj_class(p));
             return Err(th.arg_error(format!("wrong type argument {} (should be callable)", cn)));
         }
-        if !obj.is_heap() {
-            return Err(th.arg_error(format!("cannot define finalizer for {}", class_name(obj_class(obj)))));
-        }
-        if is_frozen(obj) {
-            return Err(raise_frozen(th, obj));
+        if (is_proc(p) && rproc(p).self_ == obj)
+            || typed::<crate::proc_::MethodObj>(p).is_some_and(|m| m.bound && m.recv == obj)
+        {
+            crate::kernel::warn_at_caller(th, "finalizer references object to be finalized", false)?;
         }
         init();
         run_pending(th)?;
-        let id = object_id(obj);
-        unsafe { jdruby_gc::set_finalizable(obj.as_ptr()) };
-        // one entry per call (no search: define_finalizer stays O(1) with many
-        // finalizable objects; an object's procs still run in definition order)
-        FIN_WT.touch_if_young(obj);
-        entries().push(Entry { obj, id, procs: vec![p] });
-        Ok(ary_new(vec![Value::fixnum(0), p]))
+        let result = |handler| freeze(ary_new(vec![Value::fixnum(0), handler]));
+        if hdr(obj).flags & FL_FINALIZE != 0 {
+            // Equality can run Ruby, mutate ENTRIES and trigger GC. Keep the
+            // candidate handlers rooted without borrowing the table across it.
+            let _g = root_scope();
+            let handlers = entries().iter().find(|e| e.obj == obj).map(|e| e.procs.clone()).unwrap_or_default();
+            root_all(&handlers);
+            for old in handlers {
+                if old == p || call(th, old, sym::EQ, &[p])?.truthy() {
+                    return Ok(result(old));
+                }
+            }
+            if let Some(e) = entries().iter_mut().find(|e| e.obj == obj) {
+                e.procs.push(p);
+                return Ok(result(p));
+            }
+        }
+        attach(obj, vec![p]);
+        Ok(result(p))
     }
-    pub fn undefine(_th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-        entries().retain(|e| e.obj != a[0]);
-        Ok(a[0])
+    pub fn undefine(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+        let obj = block_escape(a[0]);
+        if is_frozen(obj) {
+            return Err(raise_frozen(th, obj));
+        }
+        if hdr(obj).flags & FL_FINALIZE != 0 {
+            entries().retain(|e| e.obj != obj);
+            jdruby_gc::fl_clear(obj, FL_FINALIZE);
+        }
+        Ok(obj)
     }
-    /// Runs the procs of objects found dead (exceptions in them are ignored, as in CRuby).
+    /// Drain only from the outermost invocation. A callback can run GC.start
+    /// or define a finalizer, and its exception must not replace the caller's.
     pub fn run_pending(th: &mut Thread) -> R<()> {
-        loop {
-            let Some((id, ps)) = pending().pop() else { return Ok(()) };
+        crate::io::ownership::drain();
+        use std::sync::atomic::Ordering;
+        if pending().is_empty() || RUNNING.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                RUNNING.store(false, Ordering::Release);
+            }
+        }
+        let _guard = Guard;
+        let _outer = root_scope();
+        let saved = root(th.clear_pending());
+        let error = root(th.errinfo);
+        while let Some((id, ps)) = pending().pop() {
             let _g = root_scope();
             root(id);
-            for &p in ps.iter() {
-                root(p);
-            }
+            root_all(&ps);
             for p in ps {
+                th.errinfo = error;
                 if call(th, p, intern("call"), &[id]).is_err() {
+                    let e = root(th.clear_pending());
+                    if is_exception(e) && !gvar_raw("$VERBOSE").is_nil() {
+                        let msg = format_exception(th, e);
+                        let _ = crate::kernel::warn_at_caller(th, &format!("Exception in finalizer\n{}", msg.trim_end()), false);
+                    }
                     th.clear_pending();
                 }
             }
         }
+        th.head.pending = saved;
+        th.errinfo = error;
+        Ok(())
     }
 }

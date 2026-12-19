@@ -6,6 +6,7 @@ D=~/compat12w/bin$N
 S=~/jdruby/compat12
 rm -rf "$D"; mkdir -p "$D/tools" "$D/bench"
 cp "$CARGO_TARGET_DIR/release/jdruby" "$D/jdruby"
+if [ -d "$CARGO_TARGET_DIR/release/jdruby-ext" ]; then cp -r "$CARGO_TARGET_DIR/release/jdruby-ext" "$D/"; fi
 [ -f "$CARGO_TARGET_DIR/release/libjdruby_aot.a" ] && cp "$CARGO_TARGET_DIR/release/libjdruby_aot.a" "$D/"
 cp -r $S/lib "$D/lib"
 cp $S/tools/*.sh $S/tools/*.py $S/tools/*.rb "$D/tools/" 2>/dev/null

@@ -39,14 +39,14 @@ pub fn set_code_hook(f: fn(Value) -> usize) {
     CODE_HOOK.store(f as usize, std::sync::atomic::Ordering::Relaxed);
 }
 unsafe extern "C" fn attr_reader_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
-    if argc == 0 && self_.is_heap() {
+    if argc == 0 && self_.is_heap() && (!ractor_seen() || current_ractor_id() == 1) {
         let m = rme(data);
         return ivar_get_cached(self_, m.extra, &mut m.ic);
     }
     builtin_tramp(th, self_, argc, argv, blk, data)
 }
 unsafe extern "C" fn attr_writer_tramp(th: *mut ThreadHead, self_: Value, argc: usize, argv: *const Value, blk: Value, data: Value) -> Value {
-    if argc == 1 && self_.is_heap() && !hdr(self_).is_frozen() && kind_of_heap(self_) != Kind::Internal as u8 {
+    if argc == 1 && self_.is_heap() && !hdr(self_).is_frozen() && kind_of_heap(self_) != Kind::Internal as u8 && (!ractor_seen() || current_ractor_id() == 1) {
         let m = rme(data);
         let v = *argv;
         ivar_set_cached(self_, m.extra, v, &mut m.ic);
@@ -269,6 +269,13 @@ fn stack_overflow(th: &mut Thread) -> Exc {
     let r = raise_value(th, e);
     th.stack_limit += 256 << 10;
     r
+}
+
+/// Recursive built-ins that descend without going through a Ruby send
+/// need the same stack check as the normal call path.
+#[inline]
+pub fn check_native_stack(th: &mut Thread) -> R<()> {
+    if stack_ok(th) { Ok(()) } else { Err(stack_overflow(th)) }
 }
 
 fn arity_ok(arity: i32, n: usize) -> bool {
@@ -558,12 +565,18 @@ pub fn invoke(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Valu
             if !recv.is_heap() {
                 return Ok(Value::NIL);
             }
-            Ok(ivar_get_cached(recv, m.extra, &mut m.ic))
+            ractor_ivar_check(th, recv, m.extra)?;
+            let value = ivar_get_cached(recv, m.extra, &mut m.ic);
+            if ractor_seen() && current_ractor_id() != 1 && is_class_or_module(recv) {
+                ractor_iso_check(th, 3, recv, m.extra, value)?;
+            }
+            Ok(value)
         }
         MeKind::AttrWriter => {
             if args.len() != 1 {
                 return Err(raise_argc(th, args.len(), 1, 1));
             }
+            ractor_ivar_check(th, recv, m.extra)?;
             if !recv.is_heap() || is_frozen(recv) || kind_of_heap(recv) == Kind::Internal as u8 {
                 ivar_set(th, recv, m.extra, args[0])?;
             } else {
@@ -572,6 +585,9 @@ pub fn invoke(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Valu
             Ok(args[0])
         }
         MeKind::Bmethod => {
+            if m.ic[0] != 0 && m.ic[0] != current_ractor_id() as u64 {
+                return Err(th.runtime_error("defined with an un-shareable Proc in a different Ractor"));
+            }
             // the body is a dedicated copy (define_method): give it the
             // method entry so explicit `super` inside it resolves
             let p = m.extra;
@@ -593,6 +609,11 @@ pub fn invoke(th: &mut Thread, recv: Value, me: Value, args: &[Value], blk: Valu
             }
             call_proc_full(th, p, recv, args, blk, kw, me)
         }
+        MeKind::ZSuper => match method_body(class_of(recv), me) {
+            Some(body) => invoke(th, recv, body, args, blk, kw),
+            None if m.name != sym::METHOD_MISSING => method_missing(th, recv, m.name, args, blk, if kw { CALL_KWARGS } else { 0 }, None),
+            None => Err(raise_no_method(th, recv, m.name, false, None)),
+        },
         MeKind::Undef => Err(raise_no_method(th, recv, m.name, false, None)),
     }
 }
@@ -613,6 +634,10 @@ fn caller_self(th: &Thread) -> Value {
     let f = th.head.frame;
     if f.is_null() { vm().main_obj } else { unsafe { (*f).self_ } }
 }
+
+// public_send and Symbol#to_proc reject protected methods even when the
+// caller is an instance of their owner. Protected sends never fill a cache.
+const CALL_PUBLIC_ONLY: u64 = 1 << 16;
 
 /// Full dispatch: lookup (with optional inline cache), visibility,
 /// method_missing. `flags` are `CALL_*` (SPLAT/BLOCK_PASS already resolved).
@@ -681,10 +706,40 @@ fn hit_call(th: &mut Thread, recv: Value, w: [u64; 4], args: &[Value], blk: Valu
     }
     invoke(th, recv, me, args, blk, kw)
 }
+static WARN_UNUSED_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn enable_unused_block_warnings(enabled: bool) {
+    // Inline caches for calls without a block can also fill the shared
+    // dispatch table. Refresh both when the warning becomes enabled.
+    if enabled && !WARN_UNUSED_BLOCK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        vm().method_serial += 1;
+    } else if !enabled {
+        WARN_UNUSED_BLOCK.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+#[cold]
+fn warn_unused_block(th: &mut Thread, me: Value) -> R<()> {
+    let m = rme(me);
+    if m.kind != MeKind::Compiled || m.warned_unused_block || m.name == sym::INITIALIZE {
+        return Ok(());
+    }
+    let meta = m.meta();
+    if meta.is_null() || unsafe { (*meta).flags } & FUNC_IGNORES_BLOCK == 0 {
+        return Ok(());
+    }
+    m.warned_unused_block = true;
+    let site = backtrace_site(th).map_or_else(String::new, |s| format!("{s}: "));
+    let msg = format!("{site}warning: the block passed to '{}' defined at {}:{} may be ignored\n", crate::exc::me_label(me), meta_file(meta), unsafe { (*meta).line as i32 });
+    call(th, vm().c.warning, intern("warn"), &[str_from(msg)])?;
+    Ok(())
+}
 pub fn dispatch(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: Value, flags: u64, cache: *mut CallCache) -> R {
     let cls = class_of(recv);
     let serial = vm().method_serial;
     let kw = flags & CALL_KWARGS != 0;
+    // Only ordinary sends with a block. Implicit forwarding via super
+    // and Class#new -> initialize should not produce a warning.
+    let check_block = !blk.is_nil() && WARN_UNUSED_BLOCK.load(std::sync::atomic::Ordering::Relaxed);
     // lexical refinements of the calling scope: such sites never fill the cache, so
     // compiled direct calls and cached lookups only ever see unrefined results
     let refs = if refinements_on() { site_refs(th) } else { Value::NIL };
@@ -694,7 +749,11 @@ pub fn dispatch(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: 
         let cc = unsafe { &*cache };
         if cc.words[0] == cls.0 && cc.words[1] == serial {
             crate::cpx::bump(crate::cpx::C::dispatch_hit);
-            return hit_call(th, recv, cc.words, args, blk, kw);
+            let words = cc.words;
+            if check_block {
+                warn_unused_block(th, Value(words[2]))?;
+            }
+            return hit_call(th, recv, words, args, blk, kw);
         }
     }
     // Calls without a site or missing their site can use the per-thread
@@ -703,11 +762,15 @@ pub fn dispatch(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: 
     if !tab.is_null() {
         let t = unsafe { &*tab };
         if t.words[0] == cls.0 && t.words[1] == serial {
+            let words = t.words;
             if !cache.is_null() {
-                unsafe { (*cache).words = t.words };
+                unsafe { (*cache).words = words };
             }
             crate::cpx::bump(crate::cpx::C::dispatch_hit);
-            return hit_call(th, recv, t.words, args, blk, kw);
+            if check_block {
+                warn_unused_block(th, Value(words[2]))?;
+            }
+            return hit_call(th, recv, words, args, blk, kw);
         }
     }
     let cache = if cache.is_null() { tab } else { cache };
@@ -738,11 +801,14 @@ pub fn dispatch(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: 
         Visi::Protected => {
             if flags & CALL_FCALL == 0 {
                 let owner = real_class(rme(me).owner);
-                if !is_a(caller_self(th), owner) {
+                if flags & CALL_PUBLIC_ONLY != 0 || !is_a(caller_self(th), owner) {
                     return method_missing(th, recv, name, args, blk, flags, Some(Visi::Protected));
                 }
             }
         }
+    }
+    if check_block {
+        warn_unused_block(th, me)?;
     }
     // yj6/cg27: compiled direct calls through a filled cache bypass invoke's
     // recv_escape; a Proc-class site caches only methods a frame block may
@@ -926,7 +992,11 @@ fn strip_empty_kw(args: &[Value], flags: u64) -> (&[Value], u64) {
 
 /// `&expr` → Proc (or nil).
 pub fn to_block(th: &mut Thread, b: Value) -> R {
-    if b.is_nil() || is_proc(b) {
+    if b.is_nil() {
+        return Ok(b);
+    }
+    if is_proc(b) {
+        rproc(b).forwarded = true;
         return Ok(b);
     }
     if b.is_static_sym() {
@@ -951,6 +1021,7 @@ pub fn to_block(th: &mut Thread, b: Value) -> R {
         let c = class_name(obj_class(b));
         return Err(th.type_error(format!("can't convert {} to Proc ({}#to_proc gives {})", c, c, class_name(obj_class(p)))));
     }
+    rproc(p).forwarded = true;
     Ok(p)
 }
 fn sym_proc_call(th: &mut Thread, p: Value, args: &[Value], blk: Value) -> R {
@@ -958,7 +1029,8 @@ fn sym_proc_call(th: &mut Thread, p: Value, args: &[Value], blk: Value) -> R {
         return Err(th.arg_error("no receiver given"));
     }
     let name = rproc(p).extra;
-    dispatch(th, args[0], name, &args[1..], blk, 0, std::ptr::null_mut())
+    let kw = th.take_kw();
+    call_public(th, args[0], name, &args[1..], blk, kw)
 }
 /// `&:sym` at a call site with active refinements: extra = [sym, refs].
 fn sym_proc_call_refined(th: &mut Thread, p: Value, args: &[Value], blk: Value) -> R {
@@ -967,11 +1039,13 @@ fn sym_proc_call_refined(th: &mut Thread, p: Value, args: &[Value], blk: Value) 
     }
     let x = ary_ref(rproc(p).extra);
     let (name, refs) = (x[0], x[1]);
+    let kw = th.take_kw();
     let me = match find_method_refined(class_of(args[0]), name, refs) {
         Some(m) if rme(m).visi == Visi::Public => m,
-        _ => return dispatch(th, args[0], name, &args[1..], blk, 0, std::ptr::null_mut()),
+        Some(m) => return method_missing(th, args[0], name, &args[1..], blk, if kw { CALL_KWARGS } else { 0 }, Some(rme(m).visi)),
+        None => return call_public(th, args[0], name, &args[1..], blk, kw),
     };
-    invoke(th, args[0], me, &args[1..], blk, false)
+    invoke(th, args[0], me, &args[1..], blk, kw)
 }
 pub fn sym_to_proc(s: Value) -> Value {
     native_proc(sym_proc_call, s, -2, true)
@@ -992,13 +1066,89 @@ pub fn call_kw(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: V
 }
 /// Public call (`public_send`).
 pub fn call_public(th: &mut Thread, recv: Value, name: Value, args: &[Value], blk: Value, kw: bool) -> R {
-    let f = if kw { CALL_KWARGS } else { 0 };
+    let f = CALL_PUBLIC_ONLY | if kw { CALL_KWARGS } else { 0 };
     let (args, f) = strip_empty_kw(args, f);
     dispatch(th, recv, name, args, blk, f, std::ptr::null_mut())
 }
 pub fn call_str(th: &mut Thread, recv: Value, name: &str, args: &[Value]) -> R {
     call(th, recv, intern(name), args)
 }
+pub fn me_arity(me: Value) -> i32 {
+    let m = rme(me);
+    match m.kind {
+        MeKind::Builtin if !method_implemented(me) => 0,
+        MeKind::AttrReader => 0,
+        MeKind::AttrWriter => 1,
+        MeKind::Bmethod => proc_arity(m.extra),
+        _ if !m.meta().is_null() => {
+            // CRuby rb_method_entry_arity (iseq min/max): optional keywords make it -(req+1)
+            let ps = unsafe { &(*m.meta()).params };
+            let min = (ps.req + ps.post) as i32 + if ps.kw_required > 0 { 1 } else { 0 };
+            let max = (ps.req + ps.opt + ps.post) as i32 + if ps.kw_count > 0 || ps.kwrest_slot >= 0 { 1 } else { 0 };
+            if ps.rest_slot < 0 && min == max { min } else { -(min + 1) }
+        }
+        _ => m.arity,
+    }
+}
+
+/// Like rb_check_funcall, ask a user-defined respond_to? before invoking
+/// a conversion and allow method_missing to provide a dynamic conversion.
+pub fn check_funcall(th: &mut Thread, recv: Value, name: Value, args: &[Value]) -> R<Option<Value>> {
+    // MovedObject's missing method raises on explicit sends, but an
+    // implicit conversion must report that no conversion exists.
+    if is_moved(recv) {
+        return Ok(None);
+    }
+    let k = class_of(recv);
+    let custom = |id| find_method(k, id).filter(|&me| rme(me).kind != MeKind::Builtin);
+    let rt = custom(sym::RESPOND_TO);
+    if let Some(me) = rt {
+        let answer = if me_arity(me) == 1 {
+            warn_respond_to_arity(th, me, name)?;
+            call(th, recv, sym::RESPOND_TO, &[name])?
+        } else {
+            call(th, recv, sym::RESPOND_TO, &[name, Value::TRUE])?
+        };
+        if !answer.truthy() {
+            return Ok(None);
+        }
+    }
+    if find_method(k, name).is_some() {
+        return call(th, recv, name, args).map(Some);
+    }
+    if custom(sym::RESPOND_TO_MISSING).is_some() {
+        if !call(th, recv, sym::RESPOND_TO_MISSING, &[name, Value::TRUE])?.truthy() {
+            return Ok(None);
+        }
+        return call(th, recv, name, args).map(Some);
+    }
+    if custom(sym::METHOD_MISSING).is_none() {
+        return Ok(None);
+    }
+    match call(th, recv, name, args) {
+        Ok(v) => Ok(Some(v)),
+        Err(_) if rt.is_none() && is_exception(th.head.pending) && is_a(th.head.pending, vm().c.no_method_error) => {
+            th.clear_pending();
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cold]
+fn warn_respond_to_arity(th: &mut Thread, me: Value, name: Value) -> R<()> {
+    let w = vm().c.warning;
+    if gvar_raw("$VERBOSE").is_nil() || !call(th, w, sym::AREF, &[intern("deprecated")])?.truthy() {
+        return Ok(());
+    }
+    let site = backtrace_site(th).map_or_else(String::new, |s| format!("{s}: "));
+    let meta = rme(me).meta();
+    let loc = if meta.is_null() { String::new() } else { format!("{}:{}: ", meta_file(meta), unsafe { (*meta).line }) };
+    let msg = format!("{site}warning: {}#respond_to?(:{}) uses the deprecated method signature, which takes one parameter\n{loc}warning: respond_to? is defined here\n", class_name(rme(me).owner), sym_str(name));
+    call(th, w, intern("warn"), &[str_from(msg)])?;
+    Ok(())
+}
+
 /// Calls `name` only if `recv` responds to it (incl. respond_to_missing?).
 pub fn call_opt(th: &mut Thread, recv: Value, name: Value, args: &[Value]) -> R<Option<Value>> {
     if find_method(class_of(recv), name).is_some() {
@@ -1133,6 +1283,9 @@ pub fn expect_f64(th: &mut Thread, v: Value) -> R<f64> {
     if is_string(v) {
         return Err(th.type_error("no implicit conversion to float from string"));
     }
+    if v == Value::TRUE || v == Value::FALSE {
+        return Err(th.type_error(format!("no implicit conversion to float from {}", v.truthy())));
+    }
     match call_opt(th, v, sym::TO_F, &[])? {
         Some(f) if is_float(f) => Ok(float_val(f)),
         _ => Err(th.type_error(format!("can't convert {} into Float", class_name(obj_class(v))))),
@@ -1161,10 +1314,10 @@ pub fn expect_sym(th: &mut Thread, v: Value) -> R {
         return Ok(v);
     }
     if is_string(v) {
-        return Ok(intern_bytes(&rstr(v).s));
+        return Ok(intern_bytes_enc(&rstr(v).s, str_enc(v)));
     }
     match call_opt(th, v, sym::TO_STR, &[])? {
-        Some(s) if is_string(s) => Ok(intern_bytes(&rstr(s).s)),
+        Some(s) if is_string(s) => Ok(intern_bytes_enc(&rstr(s).s, str_enc(s))),
         _ => {
             let ins = inspect_str(th, v)?;
             Err(th.type_error(format!("{} is not a symbol nor a string", ins)))
@@ -1179,12 +1332,12 @@ pub fn check_ary(th: &mut Thread, v: Value) -> R<Option<Value>> {
     if !v.is_heap() {
         return Ok(None);
     }
-    match call_opt(th, v, sym::TO_ARY, &[])? {
+    match check_funcall(th, v, sym::TO_ARY, &[])? {
         Some(a) if is_array(a) => Ok(Some(a)),
         Some(a) if a.is_nil() => Ok(None),
-        Some(_) => {
+        Some(a) => {
             let c = class_name(obj_class(v));
-            Err(th.type_error(format!("can't convert {} to Array ({}#to_ary gives ...)", c, c)))
+            Err(th.type_error(format!("can't convert {} to Array ({}#to_ary gives {})", c, c, class_name(obj_class(a)))))
         }
         None => Ok(None),
     }
@@ -1300,7 +1453,7 @@ pub fn frame_me(fr: *mut Frame) -> Value {
         return Value::NIL;
     }
     let f = unsafe { &*fr };
-    if is_block_frame(f) {
+    if is_block_frame(f) || (!f.meta.is_null() && unsafe { (*f.meta).kind } == FuncKind::Eval && is_proc(f.data)) {
         rproc(f.data).home_me
     } else if is_internal(f.data, INT_ME) {
         f.data
@@ -1366,6 +1519,7 @@ fn fill_proc(v: Value, fr: *mut Frame, code: JdFn, meta: *const FuncMeta, env: V
     if is_block_frame(f) {
         let parent = rproc(f.data);
         p.outer_blk = parent.outer_blk;
+        p.isolated_yield = parent.isolated_yield;
         p.home_me = parent.home_me;
         p.home_meta = parent.home_meta;
         p.depth = parent.depth + 1;
@@ -1381,7 +1535,11 @@ fn fill_proc(v: Value, fr: *mut Frame, code: JdFn, meta: *const FuncMeta, env: V
         // yj8: a proc made by code evaluated on a binding: $~ (and return)
         // go to the binding's home frame (binding.rs binding_svar_home)
         p.home = crate::binding::svar_home_of(fr);
-        p.home_me = if is_internal(f.data, INT_ME) { f.data } else { Value::NIL };
+        p.home_me = frame_me(fr);
+        if is_proc(f.data) {
+            p.home_lambda = rproc(f.data).home_lambda;
+            p.isolated_yield = rproc(f.data).isolated_yield;
+        }
         p.home_meta = f.meta;
         p.depth = 1;
     }
@@ -1702,6 +1860,8 @@ pub unsafe fn stack_proc_make(slot: *mut RProc, fr: *mut Frame, code: JdFn, meta
     p.creator = fr;
     p.lambda = false;
     p.from_method = false;
+    p.forwarded = false;
+    p.isolated_yield = false;
     p.native = None;
     p.extra = Value::NIL;
     p.arity = -1;
@@ -1711,6 +1871,7 @@ pub unsafe fn stack_proc_make(slot: *mut RProc, fr: *mut Frame, code: JdFn, meta
         let parent = rproc(d);
         p.cref = if parent.cref.truthy() { parent.cref } else { cref_of(fr) };
         p.outer_blk = parent.outer_blk;
+        p.isolated_yield = parent.isolated_yield;
         p.home_me = parent.home_me;
         p.home_meta = parent.home_meta;
         p.depth = parent.depth + 1;
@@ -1726,8 +1887,11 @@ pub unsafe fn stack_proc_make(slot: *mut RProc, fr: *mut Frame, code: JdFn, meta
         p.cref = if is_me && rme(d).cref.truthy() { rme(d).cref } else { cref_of(fr) };
         p.outer_blk = f.blk;
         p.home = if is_me { fr } else { crate::binding::svar_home_of(fr) };
-        p.home_me = if is_me { d } else { Value::NIL };
-        p.home_lambda = Value::NIL;
+        p.home_me = if is_me { d } else { frame_me(fr) };
+        p.home_lambda = if is_proc(d) { rproc(d).home_lambda } else { Value::NIL };
+        if is_proc(d) {
+            p.isolated_yield = rproc(d).isolated_yield;
+        }
         p.home_meta = f.meta;
         p.depth = 1;
     }
@@ -2103,6 +2267,13 @@ pub fn eval_data(th: &mut Thread, env: Value, self_: Value, cref: Value) -> Valu
 /// Copy of a proc (for `lambda(&b)`, `define_method`, `instance_exec` crefs).
 pub fn proc_dup(src: Value) -> Value {
     let src = block_escape(src);
+    // A scope with no captured locals has no Env allocation. Give its
+    // copies a shared identity so Proc#== can still distinguish separate
+    // activations of the same closure without keeping the original alive.
+    if rproc(src).env.is_nil() && rproc(src).native.is_none() && rproc(src).extra.is_nil() {
+        static NEXT_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        rproc(src).extra = Value::fixnum(NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    }
     let v = proc_alloc();
     unsafe {
         // copy everything after RBasic (header + ivars stay the new object's)
@@ -2286,9 +2457,9 @@ fn super_cache_on() -> bool {
         on
     })
 }
-fn super_cached(cls: Value, me: Value, owner: Value, name: Value) -> Option<Value> {
+fn super_cached(cls: Value, me: Value) -> Option<Value> {
     if !super_cache_on() {
-        return find_method_after(cls, owner, name);
+        return find_super_method(cls, me);
     }
     let ep = SUPER_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
     let ser = vm().method_serial;
@@ -2300,18 +2471,18 @@ fn super_cached(cls: Value, me: Value, owner: Value, name: Value) -> Option<Valu
         return Some(Value(e[4]));
     }
     crate::cpx::bump(crate::cpx::C::super_cache_miss);
-    let r = find_method_after(cls, owner, name);
+    let r = find_super_method(cls, me);
     if let Some(m) = r {
         *e = [cls.0, me.0, ser, ep, m.0];
     }
     r
 }
-/// find_method_refined (class.rs) over the ancestors of `cls` that come after `owner`.
-fn super_refined_after(cls: Value, owner: Value, name: Value, refs: Value) -> Option<Value> {
+/// find_method_refined (class.rs) after the current method's owner.
+fn super_refined_after(cls: Value, current: Value, name: Value, refs: Value) -> Option<Value> {
     let r = expand_refs(refs);
     let anc: Vec<Value> = ancestors(cls).to_vec();
-    let start = anc.iter().position(|&a| a == owner).map_or(0, |i| i + 1);
-    for &a in &anc[start..] {
+    let start = super_start(&anc, current).unwrap_or(0);
+    for (pos, &a) in anc.iter().enumerate().skip(start) {
         let mut i = r.len() & !1;
         while i >= 2 {
             i -= 2;
@@ -2324,7 +2495,7 @@ fn super_refined_after(cls: Value, owner: Value, name: Value, refs: Value) -> Op
             }
         }
         if let Some(&me) = cdata(a).mtable.get(&name.0) {
-            return if rme(me).kind == MeKind::Undef { None } else { Some(me) };
+            return method_at(&anc, pos, me);
         }
     }
     None
@@ -2478,9 +2649,9 @@ pub fn super_call(th: &mut Thread, fr: *mut Frame, args: &[Value], blk: Value, f
             // superclass method); no using in scope = the cached plain lookup
             let refs = if refinements_on() { site_refs(th) } else { Value::NIL };
             if refs.truthy() {
-                super_refined_after(class_of(self_), owner, name, refs)
+                super_refined_after(class_of(self_), me, name, refs)
             } else {
-                super_cached(class_of(self_), me, owner, name)
+                super_cached(class_of(self_), me)
             }
         }
     };
@@ -2507,6 +2678,12 @@ pub fn super_call(th: &mut Thread, fr: *mut Frame, args: &[Value], blk: Value, f
 pub fn yield_frame(th: &mut Thread, fr: *mut Frame, args: &[Value], flags: u64) -> R {
     let blk = frame_block(fr);
     if blk.is_nil() {
+        if !fr.is_null() && is_block_frame(unsafe { &*fr }) {
+            let p = rproc(unsafe { (*fr).data });
+            if !p.home_meta.is_null() && unsafe { (*p.home_meta).kind } == FuncKind::Eval && p.home_me.is_nil() {
+                return Err(th.raise(vm().c.syntax_error, "Invalid yield"));
+            }
+        }
         return Err(th.raise(vm().c.local_jump_error, "no block given (yield)"));
     }
     crate::cpx::bump(if flags & (CALL_SPLAT | CALL_KWARGS) == 0 { crate::cpx::C::yield_plain } else { crate::cpx::C::yield_flagged });

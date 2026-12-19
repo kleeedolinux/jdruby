@@ -68,6 +68,8 @@ class IO
         return if s.empty?
         if @io
           @io.pwrite(s, @ioff + off)
+        elsif @string_owner
+          IO.__send__(:__buffer_write, @str, off, s)
         elsif @str.encoding == Encoding::BINARY
           @str.bytesplice(off, s.bytesize, s)
         else
@@ -99,7 +101,11 @@ class IO
         m.string_owner = string
         b.__send__(:__setup, m, string.bytesize, EXTERNAL | (string.frozen? ? READONLY : 0))
         begin
-          yield b
+          if string.frozen?
+            yield b
+          else
+            IO.__send__(:__buffer_for, string) { yield b }
+          end
         ensure
           b.__send__(:__force_free)
         end
@@ -110,6 +116,15 @@ class IO
         b
       end
     end
+
+    # IO#read exposes a temporary writable buffer to the fiber scheduler.
+    def self.__scheduler_read(scheduler, io, size)
+      bytes = ("\0" * size).b
+      count = self.for(bytes) { |buffer| scheduler.io_read(io, buffer, 0, 0) }
+      return count if count <= 0
+      bytes.byteslice(0, count)
+    end
+    private_class_method :__scheduler_read
 
     def self.string(length)
       raise LocalJumpError, "no block given" unless block_given?

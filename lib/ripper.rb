@@ -1,9 +1,6 @@
 # frozen_string_literal: true
-# ripper for jdruby: CRuby's Ripper is a C extension built from parse.y, which jdruby does
-# not have. This stub lets `require "ripper"` succeed (so libraries that merely load it
-# work) and makes every parse entry point raise NotImplementedError, so code that really
-# needs Ripper fails loudly. Libraries with a choice should use Prism (the prism gem
-# builds and works under jdruby).
+# With no native prism gem, use the embedded parser for diagnostics and
+# source locations. The Ruby adapter handles tokenization and common nodes.
 #
 # When the prism gem (with its C extension) is loadable, `Ripper` is Prism's
 # Ripper-compatibility layer instead (Prism::Translation::Ripper: lex, sexp, sexp_raw,
@@ -60,43 +57,74 @@ if jd_prism_ripper
   Ripper = Prism::Translation::Ripper unless defined?(::Ripper)
 else
 class Ripper
-  Version = "0.1.0 (jdruby stub)"
-  PARSER_EVENT_TABLE = {}.freeze
-  SCANNER_EVENT_TABLE = {}.freeze
-  PARSER_EVENTS = [].freeze
-  SCANNER_EVENTS = [].freeze
-  EVENTS = [].freeze
-  class Filter
-    def initialize(*) = raise(NotImplementedError, "Ripper is not available in jdruby")
-  end
-  class Lexer < Ripper; end
-  class SexpBuilder < Ripper; end
-  class SexpBuilderPP < SexpBuilder; end
-
-  def self.unsupported = raise(NotImplementedError, "Ripper is not available in jdruby (use Prism)")
-  def self.parse(*) = unsupported
-  def self.lex(*, **) = unsupported
-  def self.tokenize(*, **) = unsupported
-  # nil is Ripper's documented "could not parse" result: callers such as rspec-support
-  # (source.rb:57 raises SyntaxError on nil, which rspec-core's snippet extractor rescues)
-  # degrade gracefully instead of crashing.
-  def self.sexp(*, **) = nil
-  def self.sexp_raw(*, **) = nil
+  Version = "0.1.0"
+  def self.unsupported = raise(NotImplementedError, "this Ripper feature needs the prism gem")
+  def self.parse(*args) = new(*args).parse
   def self.slice(*) = unsupported
-  def self.dedent_string(*) = unsupported
+  def self.dedent_string(string, width)
+    columns = removed = 0
+    while columns < width
+      case string.getbyte(removed)
+      when 32 then columns += 1
+      when 9
+        stop = columns + 8 - (columns % 8)
+        break if stop > width
+        columns = stop
+      else break
+      end
+      removed += 1
+    end
+    string.slice!(0, removed) if removed.positive?
+    removed
+  end
 
   attr_reader :filename, :lineno, :column
   def initialize(src, filename = "(ripper)", lineno = 1)
-    @src, @filename, @lineno, @column = src, filename, lineno, 0
+    @src, @filename = src, filename
+    @first_line = lineno
+    @error_seen = @parsed = false
   end
-  def parse = Ripper.unsupported
-  def error? = false
-  def end_seen? = false
+  def source
+    if @src.respond_to?(:gets)
+      text = +""
+      while (line = @src.gets)
+        text << line
+      end
+      @src = text
+    end
+    @src
+  end
+  private :source
+  def parse
+    return nil if @parsed
+    @parsed = true
+    if event_listener?
+      result = dispatch_events
+    elsif source.include?("__END__")
+      lexer = Lexer.new(source, @filename, @first_line)
+      lexer.lex
+      @end_seen = lexer.end_seen?
+    end
+    __jd_parse_errors(source, @filename, @first_line).each do |line, column, message|
+      @lineno, @column, @error_seen = line, column, true
+      # Prism supplies a diagnostic heading before this Ripper parser event.
+      on_parse_error(message.delete_prefix("invalid method name; a "))
+    end
+    error? ? nil : result
+  ensure
+    @lineno = @column = @current_token = @current_state = nil
+  end
+  def on_parse_error(message) = message
+  private :on_parse_error
+  def error? = @error_seen
+  def end_seen? = !!@end_seen
   def encoding = @src.respond_to?(:encoding) ? @src.encoding : Encoding::UTF_8
   def yydebug = false
   def yydebug=(_v)
   end
-  def state = nil
-  def token = nil
+  def state = @current_state
+  def token = @current_token
 end
+require_relative "ripper/scanner"
+require_relative "ripper/expression"
 end

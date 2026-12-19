@@ -1,509 +1,648 @@
 //! StringIO (built in; `require "stringio"` is a no-op feature), Dir.mktmpdir/tmpdir,
 //! and a small FileUtils.
 use crate::util::*;
+use crate::io::FilePath;
 use jdruby_gc::Visitor;
 use jdruby_runtime::*;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
-pub struct Sio {
-    pub s: Value,
-    pub pos: usize,
-    pub lineno: i64,
-    pub closed_r: bool,
-    pub closed_w: bool,
-    pub append: bool,
-    /// After reopen(other_strio): the StringIO whose state this one shares (strio_copy
-    /// shares the struct, so reads/writes on either move the same position).
-    pub link: Value,
+/// A duplicate/reopened StringIO shares the position, string and mode, but
+/// closing a handle affects only that handle. Store the shared fields in a
+/// single GC object so the collector visits their slots exactly once.
+#[derive(Clone, Copy)]
+struct Handle {
+    data: Value,
+    read: bool,
+    write: bool,
+}
+impl Payload for Handle {
+    fn trace(&mut self, v: &mut Visitor) {
+        v.visit_slot(&mut self.data);
+    }
+    fn clone_payload(&self) -> Option<Box<dyn Payload>> {
+        Some(Box::new(*self))
+    }
+}
+
+struct Sio {
+    s: Value, // nil is a null device (StringIO.new(nil))
+    pos: usize,
+    lineno: i64,
+    readable: bool,
+    writable: bool,
+    append: bool,
+    enc: Option<u64>,
 }
 impl Payload for Sio {
     fn trace(&mut self, v: &mut Visitor) {
         v.visit_slot(&mut self.s);
-        v.visit_slot(&mut self.link);
     }
 }
-fn sio_own(v: Value) -> Option<&'static mut Sio> {
-    let mut x = typed::<Sio>(v)?;
-    for _ in 0..64 {
-        if x.link.is_nil() {
-            break;
-        }
-        match typed::<Sio>(x.link) {
-            Some(y) => x = y,
-            None => break,
-        }
+impl Sio {
+    fn encoding(&self) -> Option<u64> {
+        self.enc.or_else(|| (!self.s.is_nil()).then(|| str_enc(self.s)))
     }
-    Some(x)
-}
-static SIO_CLASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn sio_class() -> Value {
-    Value(SIO_CLASS.load(std::sync::atomic::Ordering::Relaxed))
-}
-fn sio(th: &mut Thread, v: Value) -> R<&'static mut Sio> {
-    match sio_own(v) {
-        Some(x) => Ok(x),
-        None => Err(th.type_error("uninitialized StringIO")),
+    fn bytes(&self) -> &[u8] {
+        if self.s.is_nil() { &[] } else { str_bytes(self.s).as_slice() }
     }
 }
-fn sio_r(th: &mut Thread, v: Value) -> R<&'static mut Sio> {
-    let x = sio(th, v)?;
-    if x.closed_r {
+fn handle(th: &mut Thread, v: Value) -> R<&'static mut Handle> {
+    check_frozen(th, v)?;
+    typed::<Handle>(v).ok_or_else(|| th.type_error("uninitialized StringIO"))
+}
+fn stream(th: &mut Thread, s: Value) -> R<(Handle, &'static mut Sio)> {
+    let h = *handle(th, s)?;
+    let x = typed::<Sio>(h.data).ok_or_else(|| th.raise(vm().c.io_error, "uninitialized stream"))?;
+    Ok((h, x))
+}
+fn sio(th: &mut Thread, s: Value) -> R<&'static mut Sio> {
+    Ok(stream(th, s)?.1)
+}
+fn sio_r(th: &mut Thread, s: Value) -> R<&'static mut Sio> {
+    let (h, x) = stream(th, s)?;
+    if !h.read || !x.readable {
         return Err(th.raise(vm().c.io_error, "not opened for reading"));
     }
     Ok(x)
 }
-fn sio_w(th: &mut Thread, v: Value) -> R<&'static mut Sio> {
-    let x = sio(th, v)?;
-    if x.closed_w {
+fn sio_w(th: &mut Thread, s: Value) -> R<&'static mut Sio> {
+    let (h, x) = stream(th, s)?;
+    if !h.write || !x.writable {
         return Err(th.raise(vm().c.io_error, "not opened for writing"));
-    }
-    if hdr(x.s).flags & FL_FROZEN != 0 {
-        return Err(th.raise(vm().c.io_error, "not modifiable string"));
     }
     Ok(x)
 }
-fn buf(x: &Sio) -> &'static mut StrBuf {
-    &mut rstr(x.s).s
+fn modifiable(th: &mut Thread, st: Value) -> R<()> {
+    if st.is_nil() { return Ok(()); }
+    if is_frozen(st) {
+        return Err(th.raise(vm().c.io_error, "not modifiable string"));
+    }
+    crate::string::modify(th, st)
 }
 fn s_alloc(_th: &mut Thread, c: Value) -> R {
-    Ok(typed_new(c, Kind::Io, Box::new(Sio { s: str_from(""), pos: 0, lineno: 0, closed_r: false, closed_w: false, append: false, link: Value::NIL })))
+    Ok(typed_new(c, Kind::Io, Box::new(Handle { data: Value::NIL, read: false, write: false })))
 }
-fn s_init(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+fn default_encoding() -> u64 {
+    crate::string::DEF_EXT.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn s_init(th: &mut Thread, s: Value, a: &[Value], _: Value) -> R {
     let (a, kw) = kwargs(th, a);
     check_args(th, &a, 0, 2)?;
-    let st = match a.first() {
+    check_frozen(th, s)?;
+    let _g = root_scope();
+    let st = root(match a.first() {
+        Some(v) if v.is_nil() => Value::NIL,
         Some(&v) => expect_str(th, v)?,
-        // CRuby: String.new with Encoding.default_external
-        None => { let s0 = str_from(""); let ec = call(th, vm().c.object, intern("const_get"), &[intern("Encoding")])?; let de = call(th, ec, intern("default_external"), &[])?; call_str(th, s0, "force_encoding", &[de])?; s0 }
-    };
-    let frozen = hdr(st).flags & FL_FROZEN != 0;
-    let pos_mode = a.get(1).copied().filter(|v| !v.is_nil());
-    if pos_mode.is_some() && kw_get(th, kw, "mode")?.is_some_and(|v| !v.is_nil()) {
-        return Err(th.arg_error("mode specified twice"));
-    }
-    // rb_io_extract_modeenc: an encoding both in the mode string and as keyword, b and t both
-    let pos_s = match pos_mode { Some(v) if !is_integer(v) => Some(expect_string(th, v)?), _ => None };
-    let kw_enc = kw_get(th, kw, "encoding")?.or(kw_get(th, kw, "external_encoding")?).is_some_and(|v| !v.is_nil());
-    if kw_enc && pos_s.as_deref().is_some_and(|m| m.contains(':')) {
-        return Err(th.arg_error("encoding specified twice"));
-    }
-    let kwb = kw_get(th, kw, "binmode")?.is_some_and(|v| v.truthy());
-    let kwt = kw_get(th, kw, "textmode")?.is_some_and(|v| v.truthy());
-    if kwb && kwt {
-        return Err(th.arg_error("both textmode and binmode specified"));
-    }
-    let main = pos_s.as_deref().map(|m| m.split(':').next().unwrap_or("").to_string()).unwrap_or_default();
-    if (kwb || kwt) && (main.contains('b') || main.contains('t')) {
-        return Err(th.arg_error(if kwb && main.contains('b') || kwt && main.contains('t') { "binmode specified twice" } else { "both textmode and binmode specified" }));
-    }
-    let pos_v = pos_s.as_ref().map(|m| str_from(m.as_str())).or(pos_mode);
-    let md = crate::io::mode_arg(th, pos_v, kw, if frozen { "r" } else { "r+" })?;
-    if md.w && frozen {
-        return Err(crate::exception::raise_errno_code(th, 13, ""));
-    }
-    let trunc = md.flags & crate::sys::O_TRUNC != 0;
-    if trunc {
-        check_frozen(th, st)?;
-    }
-    let x = sio(th, s)?;
-    x.s = st;
-    wb(s, st);
-    x.pos = 0;
-    x.lineno = 0;
-    x.closed_r = !md.r;
-    x.closed_w = !md.w;
-    x.append = md.flags & crate::sys::O_APPEND != 0;
-    if trunc {
-        call_str(th, st, "clear", &[])?;
-    }
-    // as the reference CRuby 4.0 stringio: an "r:ENC" mode sets external_encoding only (the
-    // String keeps its encoding); "b" in the mode string makes it binary; the binmode: and
-    // encoding: keywords leave both alone
-    ivar_set(th, s, intern("__sio_enc"), Value::NIL)?;
-    if let Some(e) = md.ext {
-        let ev = crate::string::enc_object(e);
-        if pos_s.as_deref().is_some_and(|m| m.contains(':')) {
-            ivar_set(th, s, intern("__sio_enc"), ev)?;
-        } else if main.contains('b') {
-            if frozen { ivar_set(th, s, intern("__sio_enc"), ev)?; } else { call_str(th, st, "force_encoding", &[ev])?; }
+        None => str_from_vec(Vec::new(), default_encoding()),
+    });
+    let default = if !st.is_nil() && is_frozen(st) { "r" } else { "r+" };
+    let md = crate::io::mode_arg(th, a.get(1).copied(), kw, default)?;
+    if !st.is_nil() {
+        if md.w && is_frozen(st) {
+            return Err(crate::exception::raise_errno_code(th, libc::EACCES, ""));
+        }
+        if md.flags & crate::sys::O_TRUNC != 0 {
+            crate::string::modify(th, st)?;
+            str_replace_bytes(st, &[]);
         }
     }
-    // StringIO#initialize returns self (puma: `class IOBuffer < StringIO; def initialize = super.binmode`)
+    let enc = if a.len() == 1 && !st.is_nil() {
+        Some(str_enc(st))
+    } else {
+        let (ext, int) = crate::io::ext_int_to_encs(md.ext, md.int_);
+        int.or(ext)
+    };
+    let state = Sio {
+        s: st, pos: 0, lineno: 0, readable: md.r, writable: md.w,
+        append: md.flags & crate::sys::O_APPEND != 0, enc,
+    };
+    let h = handle(th, s)?;
+    if let Some(current) = typed::<Sio>(h.data) {
+        *current = state;
+        wb(h.data, st);
+    } else {
+        h.data = typed_new(vm().c.object, Kind::Data, Box::new(state));
+        wb(s, h.data);
+    }
+    h.read |= md.r;
+    h.write |= md.w;
+    if md.bom {
+        set_bom(th, s)?;
+    }
     Ok(s)
 }
-fn write_bytes(th: &mut Thread, s: Value, b: &[u8]) -> R<usize> {
+fn s_copy(th: &mut Thread, s: Value, a: &[Value], _: Value) -> R {
+    let other = if typed::<Handle>(a[0]).is_some() {
+        a[0]
+    } else {
+        call_opt(th, a[0], intern("to_strio"), &[])?
+            .filter(|&o| typed::<Handle>(o).is_some())
+            .ok_or_else(|| raise_conv(th, a[0], "StringIO"))?
+    };
+    if s != other {
+        let h = stream(th, other)?.0;
+        *handle(th, s)? = h;
+        wb(s, h.data);
+    }
+    Ok(s)
+}
+fn set_bom(th: &mut Thread, s: Value) -> R {
+    let x = sio(th, s)?;
+    let (len, enc) = crate::io::detect_bom(x.bytes());
+    x.enc = enc;
+    if let Some(e) = enc {
+        x.pos = len;
+        if x.writable && str_enc(x.s) != e {
+            check_frozen(th, x.s)?;
+            crate::string::force_enc(x.s, e);
+        }
+        return Ok(crate::string::enc_object(e));
+    }
+    Ok(Value::NIL)
+}
+fn set_enc(th: &mut Thread, s: Value, enc: u64, binary: bool) -> R {
+    use jdruby_runtime::entry::{FL_CHILLED, FL_CHILLED_SYM};
+    let (h, x) = stream(th, s)?;
+    x.enc = Some(enc);
+    if h.write && x.writable && !x.s.is_nil() && str_enc(x.s) != enc &&
+        (binary || hdr(x.s).flags & (FL_CHILLED | FL_CHILLED_SYM) == 0) {
+        check_frozen(th, x.s)?;
+        crate::string::force_enc(x.s, enc);
+    }
+    Ok(s)
+}
+fn s_set_encoding(th: &mut Thread, s: Value, a: &[Value], _: Value) -> R {
+    let (a, _) = kwargs(th, a);
+    check_args(th, &a, 1, 2)?;
+    let enc = if a[0].is_nil() {
+        default_encoding()
+    } else if is_string(a[0]) {
+        let name = str_lossy(a[0]);
+        crate::string::enc_from_value(th, str_from(name.split(':').next().unwrap_or_default()))?
+    } else {
+        crate::string::enc_from_value(th, a[0])?
+    };
+    set_enc(th, s, enc, false)
+}
+/// StringIO allows seeks up to LONG_MAX. GcVec's capacity is a u32; check
+/// before growing and avoid wrapping its geometric growth at the upper bound.
+fn resize(th: &mut Thread, st: Value, size: usize) -> R<()> {
+    if size >= u32::MAX as usize {
+        return Err(th.arg_error("string size too big"));
+    }
+    let v = str_bytes(st);
+    if size > v.len() && v.capacity() > (u32::MAX as usize / 2) {
+        v.reserve_exact(size - v.len());
+    }
+    v.resize(size, 0);
+    Ok(())
+}
+/// Like rb_str_conv_enc, keep unconvertible bytes when falling back to a
+/// binary string. For writes from text incompatible with the stream, report
+/// the same compatibility error as a string append.
+fn convert(th: &mut Thread, st: Value, enc: u64, write: bool) -> R<(Vec<u8>, u64)> {
+    let src = str_enc(st);
+    let bytes = str_bytes(st).to_vec();
+    if src == enc || enc == ENC_BINARY || (write && enc == ENC_ASCII) ||
+        (src == ENC_BINARY && !bytes.is_ascii()) {
+        return Ok((bytes, src));
+    }
+    match crate::string::transcode(th, &bytes, src, enc, None) {
+        Ok(bytes) => Ok((bytes, enc)),
+        Err(_) if is_a(th.pending(), vm().c.encoding_error) => {
+            th.clear_pending();
+            if write && !matches!(src, ENC_BINARY | ENC_ASCII) {
+                return Err(crate::string::compat_error(th, enc, src));
+            }
+            Ok((bytes, src))
+        }
+        Err(e) => Err(e),
+    }
+}
+fn write_string(th: &mut Thread, s: Value, st: Value) -> R<usize> {
     let x = sio_w(th, s)?;
-    let v = buf(x);
-    if x.append {
-        x.pos = v.len();
+    if x.s.is_nil() { return Ok(0); }
+    let enc = x.encoding().unwrap_or(ENC_BINARY);
+    let src = str_enc(st);
+    let (bytes, converted) = convert(th, st, enc, true)?;
+    if bytes.is_empty() { return Ok(0); }
+    let backing = sio_w(th, s)?.s;
+    modifiable(th, backing)?;
+    let x = sio_w(th, s)?;
+    if x.s != backing || is_frozen(backing) {
+        return Err(th.raise(vm().c.io_error, "not modifiable string"));
     }
-    if x.pos > v.len() {
-        v.resize(x.pos, 0);
+    let len = x.bytes().len();
+    let start = if x.append { len } else { x.pos };
+    let end = start + bytes.len();
+    if start == len {
+        let dst = str_enc(backing);
+        let add = if enc == ENC_BINARY || src == ENC_BINARY { enc } else { converted };
+        let new_enc = crate::string::enc_compat_bytes(dst, x.bytes(), add, &bytes)
+            .ok_or_else(|| crate::string::compat_error(th, dst, add))?;
+        if new_enc != dst { crate::string::force_enc(backing, new_enc); }
     }
-    let end = x.pos + b.len();
-    if end > v.len() {
-        v.resize(end, 0);
-    }
-    v[x.pos..end].copy_from_slice(b);
+    if end > len { resize(th, backing, end)?; }
+    str_bytes(backing)[start..end].copy_from_slice(&bytes);
     x.pos = end;
-    Ok(b.len())
+    Ok(bytes.len())
 }
 fn s_write(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let mut n = 0;
     for &v in a {
-        let st = to_s(th, v)?;
-        let b = rstr(st).s.clone();
-        n += write_bytes(th, s, &b)?;
+        let _g = root_scope();
+        sio_w(th, s)?;
+        let st = root(to_s(th, v)?);
+        n += write_string(th, s, st)?;
     }
     Ok(usz(n))
 }
-/// Encoding of the lines gets/each_line/readlines return: the external one (strio_getline).
-fn line_enc(th: &mut Thread, s: Value) -> R<u64> {
-    let e = ivar_get(s, intern("__sio_enc"));
-    if e.truthy() {
-        return crate::string::enc_from_value(th, e);
+fn line_options(th: &mut Thread, s: Value, a: &[Value]) -> R<crate::io::LineArgs> {
+    sio_r(th, s)?;
+    let args = crate::io::line_args(th, a, true)?;
+    match sio_r(th, s)?.encoding() {
+        Some(enc) => crate::io::prepare_separator(th, args, enc, enc),
+        None => Ok(args),
     }
-    Ok(str_enc(sio(th, s)?.s))
 }
 fn read_line_str(th: &mut Thread, s: Value, a: &[Value]) -> R<Option<Value>> {
-    // (keyword arguments are taken from th.kw first, before any call)
-    let Some(l) = read_line(th, s, a)? else { return Ok(None) };
-    let enc = line_enc(th, s)?;
-    Ok(Some(str_from_vec(l, enc)))
+    let options = line_options(th, s, a)?;
+    next_line(th, s, &options)
 }
-fn read_line(th: &mut Thread, s: Value, a: &[Value]) -> R<Option<Vec<u8>>> {
-    let (a, kw) = kwargs(th, a);
-    let chomp = kw_get(th, kw, "chomp")?.is_some_and(|v| v.truthy());
-    let mut sep: Option<Vec<u8>> = Some(b"\n".to_vec());
-    let mut limit: Option<usize> = None;
-    // prepare_getline_args: (sep), (limit), (sep, limit); one non-String argument is a
-    // separator if it converts with #to_str, a limit (#to_int) otherwise
-    let mut lim_arg: Option<Value> = None;
-    match a.len() {
-        0 => {
-            // the default separator is $/ (nil: the whole rest)
-            let rs = gvar_raw("$/");
-            if rs.is_nil() {
-                sep = None;
-            } else if is_string(rs) && &rstr(rs).s[..] != &b"\n"[..] {
-                sep = Some(rstr(rs).s.clone());
-            }
+/// Returns the record, excluding the separator when chomping, plus the
+/// number of bytes consumed. The caller already applied the character limit.
+fn line_range(bytes: &[u8], sep: Option<&[u8]>, chomp: bool) -> Option<(std::ops::Range<usize>, usize)> {
+    match sep {
+        None => {
+            let cut = if chomp && bytes.ends_with(b"\r\n") { 2 }
+                else if chomp && bytes.ends_with(b"\n") { 1 }
+                else { 0 };
+            Some((0..bytes.len() - cut, bytes.len()))
         }
-        1 => {
-            let v = a[0];
-            if v.is_nil() {
-                sep = None;
-            } else if is_string(v) || (!is_integer(v) && respond_to(v, intern("to_str"), true)) {
-                sep = Some(rstr(expect_str(th, v)?).s.clone());
-            } else {
-                lim_arg = Some(v);
-            }
-        }
-        _ => {
-            let v = a[0];
-            sep = if v.is_nil() { None } else { Some(rstr(expect_str(th, v)?).s.clone()) };
-            if !a[1].is_nil() {
-                lim_arg = Some(a[1]);
-            }
-        }
-    }
-    if let Some(v) = lim_arg {
-        // a negative limit means no limit (CRuby)
-        let l = expect_int(th, v)?;
-        limit = if l < 0 { None } else { Some(l as usize) };
-    }
-    let enc = if limit.is_some() { line_enc(th, s)? } else { ENC_UTF8 };
-    let x = sio_r(th, s)?;
-    let v = buf(x);
-    if x.pos >= v.len() {
-        return Ok(None);
-    }
-    let rest = &v[x.pos..];
-    let para = sep.as_deref() == Some(b"");
-    let mut n = match &sep {
-        None => rest.len(),
-        Some(sp) if para => {
-            // paragraph mode: up to and including a run of newlines
-            match rest.windows(2).position(|w| w == b"\n\n") {
-                Some(i) => {
-                    let mut e = i + 2;
-                    while e < rest.len() && rest[e] == b'\n' {
-                        e += 1;
+        Some([]) => {
+            // Paragraph mode skips initial LF bytes and consumes the full
+            // separating run of LF and CRLF sequences.
+            let start = bytes.iter().position(|&c| c != b'\n')?;
+            for i in start..bytes.len() {
+                if bytes[i] != b'\n' { continue; }
+                let mut end = i + 1;
+                loop {
+                    match &bytes[end..] {
+                        [b'\n', ..] => end += 1,
+                        [b'\r', b'\n', ..] => end += 2,
+                        _ => break,
                     }
-                    let _ = sp;
-                    e
                 }
-                None => rest.len(),
+                if end > i + 1 {
+                    let cut = if chomp { i - usize::from(i > start && bytes[i-1] == b'\r') } else { end };
+                    return Some((start..cut, end));
+                }
             }
+            Some((start..bytes.len(), bytes.len()))
         }
-        Some(sp) => match rest.windows(sp.len()).position(|w| w == &sp[..]) {
-            Some(i) => i + sp.len(),
-            None => rest.len(),
-        },
-    };
-    if let Some(l) = limit {
-        if l < n {
-            // the limit does not split a character: finish the one it falls into
-            let mut i = 0;
-            while i < l {
-                i += crate::string::enc_char_len(enc, rest, i).max(1);
+        Some(sp) => {
+            if let Some(i) = bytes.windows(sp.len()).position(|w| w == sp) {
+                let end = i + sp.len();
+                let cut = if chomp { i - usize::from(sp.len() == 1 && i > 0 && bytes[i-1] == b'\r') } else { end };
+                Some((0..cut, end))
+            } else {
+                Some((0..bytes.len(), bytes.len()))
             }
-            n = i.min(n);
         }
     }
-    let mut line = rest[..n].to_vec();
+}
+fn next_line(th: &mut Thread, s: Value, options: &crate::io::LineArgs) -> R<Option<Value>> {
+    let x = sio_r(th, s)?;
+    if x.pos >= x.bytes().len() { return Ok(None); }
+    let enc = x.encoding().unwrap_or(ENC_BINARY);
+    let mut rest = &x.bytes()[x.pos..];
+    if let Some(limit) = options.limit.filter(|&n| n < rest.len()) {
+        let mut i = 0;
+        while i < limit {
+            i += crate::string::enc_char_len(enc, rest, i).max(1);
+        }
+        rest = &rest[..i.min(rest.len())];
+    }
+    let Some((range, n)) = line_range(rest, options.sep.as_deref(), options.chomp) else { return Ok(None) };
+    let start = x.pos + range.start;
     x.pos += n;
-    x.lineno += 1;
-    if chomp {
-        if let Some(sp) = &sep {
-            if para {
-                while line.last() == Some(&b'\n') {
-                    line.pop();
-                }
-            } else if line.ends_with(sp) {
-                line.truncate(line.len() - sp.len());
-                if sp == b"\n" && line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-            }
-        }
-    }
-    Ok(Some(line))
+    x.lineno = x.lineno.wrapping_add(1);
+    Ok(Some(str_sub_shared(x.s, start, range.len(), enc)))
 }
 fn s_gets(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    let v = read_line_str(th, s, a)?.unwrap_or(Value::NIL);
+    let options = line_options(th, s, a)?;
+    if options.limit == Some(0) {
+        let x = sio_r(th, s)?;
+        if x.s.is_nil() { return Ok(Value::NIL); }
+        return Ok(str_from_vec(vec![], x.encoding().unwrap_or(ENC_BINARY)));
+    }
+    let v = next_line(th, s, &options)?.unwrap_or(Value::NIL);
     set_last_line(th, v);
     Ok(v)
 }
 fn s_each_line(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "each_line", a);
-    zero_limit(th, a, "each_line")?;
-    let kw = th.kw;
-    loop {
-        th.kw = kw;
-        match read_line_str(th, s, a)? {
-            Some(l) => {
-                yield1(th, b, l)?;
-            }
-            None => break,
-        }
+    let options = line_options(th, s, a)?;
+    if options.limit == Some(0) {
+        return Err(th.arg_error("invalid limit: 0 for each_line"));
+    }
+    while let Some(line) = next_line(th, s, &options)? {
+        yield1(th, b, line)?;
     }
     Ok(s)
 }
-/// StringIO#each_line/#readlines with a 0 limit raise like CRuby (it would loop forever).
-fn zero_limit(th: &mut Thread, a: &[Value], m: &str) -> R<()> {
-    if a.iter().any(|v| v.is_fixnum() && v.as_fixnum() == 0) {
-        return Err(th.arg_error(format!("invalid limit: 0 for {}", m)));
-    }
-    Ok(())
-}
 fn s_readlines(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    zero_limit(th, a, "readlines")?;
-    let out = ary_new(vec![]);
-    let kw = th.kw;
-    loop {
-        th.kw = kw;
-        match read_line_str(th, s, a)? {
-            Some(l) => ary_push(out, l),
-            None => break,
-        }
+    let options = line_options(th, s, a)?;
+    if options.limit == Some(0) {
+        return Err(th.arg_error("invalid limit: 0 for readlines"));
+    }
+    let _g = root_scope();
+    let out = root(ary_new(vec![]));
+    while let Some(line) = next_line(th, s, &options)? {
+        ary_push(out, line);
     }
     Ok(out)
 }
-/// read([len[, outbuf]]): with an outbuf the data replaces its contents (emptied at EOF)
-/// and the outbuf is returned (activestorage compute_checksum_in_chunks).
-fn s_read(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
-    // the buffer converts with #to_str (TypeError otherwise) before anything is read
-    let outbuf = match a.get(1) {
-        Some(&o) if !o.is_nil() => Some(expect_str(th, o)?),
-        _ => None,
-    };
-    let r = s_read_new(th, s, &a[..a.len().min(1)], b)?;
-    match outbuf {
-        Some(o) => {
-            check_frozen(th, o)?;
-            if r.is_nil() {
-                str_replace_bytes(o, &[]);
-                return Ok(Value::NIL);
-            }
-            let bytes = str_bytes(r).to_vec();
-            str_replace_bytes(o, &bytes);
-            Ok(o)
-        }
-        _ => Ok(r),
+/// The destination may be the IO's own backing string. Copy data before
+/// resizing in that case, and never borrow the backing across a Ruby call.
+fn copy_into(out: Value, src: Value, start: usize, n: usize, enc: Option<u64>) -> Value {
+    if out.is_nil() {
+        return str_sub_shared(src, start, n, enc.unwrap_or(ENC_BINARY));
     }
+    if src == out {
+        let bytes = str_bytes(src)[start..start + n].to_vec();
+        str_replace_bytes(out, &bytes);
+    } else {
+        str_replace_bytes(out, &str_bytes(src)[start..start + n]);
+    }
+    if let Some(enc) = enc { crate::string::force_enc(out, enc); }
+    out
 }
-fn s_read_new(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+fn s_read(th: &mut Thread, s: Value, a: &[Value], _: Value) -> R {
+    sio_r(th, s)?;
+    check_args(th, a, 0, 2)?;
+    let _g = root_scope();
+    let out = if arg(a, 1).is_nil() {
+        Value::NIL
+    } else {
+        let st = root(expect_str(th, a[1])?);
+        crate::string::modify(th, st)?;
+        st
+    };
+    let n = if arg(a, 0).is_nil() {
+        None
+    } else {
+        let v = expect_int(th, a[0])?;
+        if v < 0 { return Err(th.arg_error(format!("negative length {} given", v))); }
+        if !out.is_nil() { crate::string::modify(th, out)?; }
+        Some(v as usize)
+    };
     let x = sio_r(th, s)?;
-    let v = buf(x);
-    let start = x.pos.min(v.len());
-    match a.first() {
-        Some(&n) if !n.is_nil() => {
-            let n = expect_int(th, n)?;
-            if n < 0 {
-                return Err(th.arg_error(format!("negative length {} given", n)));
-            }
-            let x = sio_r(th, s)?;
-            if start >= v.len() && n > 0 {
-                return Ok(Value::NIL);
-            }
-            let e = (start + n as usize).min(v.len());
-            x.pos = e;
-            Ok(str_from_vec(v[start..e].to_vec(), ENC_BINARY))
+    let pos = x.pos;
+    let rest = x.bytes().len().saturating_sub(pos);
+    if rest == 0 {
+        if let Some(n) = n {
+            if !out.is_nil() { str_replace_bytes(out, &[]); }
+            return if n == 0 { Ok(str_from_vec(Vec::new(), ENC_BINARY)) } else { Ok(Value::NIL) };
         }
-        _ => {
-            x.pos = v.len();
-            Ok(str_from_vec(v[start..].to_vec(), str_enc(x.s)))
-        }
+        if x.s.is_nil() { return Ok(Value::NIL); }
+        return Ok(copy_into(out, x.s, 0, 0, x.encoding()));
     }
-}
-/// readpartial / read_nonblock / sysread: like read(n) but EOF raises (unless exception: false).
-fn s_partial(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
-    let (a, kw) = kwargs(th, a);
-    let exc = kw_get(th, kw, "exception")?.is_none_or(|v| v.truthy());
-    let outbuf = match a.get(1) {
-        Some(&o) if !o.is_nil() => Some(expect_str(th, o)?),
-        _ => None,
+    let enc = if n.is_some() {
+        out.is_nil().then_some(ENC_BINARY)
+    } else if out.is_nil() {
+        x.encoding()
+    } else {
+        Some(str_enc(x.s))
     };
-    let r = s_read(th, s, &a[..a.len().min(1)], b)?;
-    if r.is_nil() {
-        if !exc {
-            return Ok(Value::NIL);
-        }
+    let count = n.unwrap_or(rest).min(rest);
+    x.pos += count;
+    Ok(copy_into(out, x.s, pos, count, enc))
+}
+fn s_pread(th: &mut Thread, s: Value, a: &[Value], _: Value) -> R {
+    check_args(th, a, 2, 3)?;
+    let n = expect_int(th, a[0])?;
+    let offset = expect_int(th, a[1])?;
+    let out = arg(a, 2);
+    if n < 0 { return Err(th.arg_error(format!("negative string size (or size too big): {n}"))); }
+    if n == 0 { return Ok(if out.is_nil() { str_from_vec(Vec::new(), ENC_BINARY) } else { out }); }
+    if offset < 0 {
+        return Err(crate::exception::raise_errno_code(th, libc::EINVAL, &format!("pread: Invalid offset argument: {offset}")));
+    }
+    let pos = offset as usize;
+    if pos >= sio_r(th, s)?.bytes().len() {
         return Err(th.raise(vm().c.eof_error, "end of file reached"));
     }
-    if let Some(o) = outbuf {
-        {
-            let bytes = str_bytes(r).to_vec();
-            str_replace_bytes(o, &bytes);
-            return Ok(o);
-        }
+    let _g = root_scope();
+    let out = if out.is_nil() { out } else {
+        let st = root(expect_str(th, out)?);
+        crate::string::modify(th, st)?;
+        st
+    };
+    let x = sio_r(th, s)?;
+    let rest = x.bytes().len().saturating_sub(pos);
+    if rest == 0 { return Err(th.raise(vm().c.eof_error, "end of file reached")); }
+    Ok(copy_into(out, x.s, pos, rest.min(n as usize), Some(ENC_BINARY)))
+}
+fn s_partial(th: &mut Thread, s: Value, a: &[Value], _: Value) -> R {
+    let kw = th.take_kw();
+    let r = call_kw(th, s, intern("read"), a, Value::NIL, kw)?;
+    if r.is_nil() { return Err(th.raise(vm().c.eof_error, "end of file reached")); }
+    Ok(r)
+}
+fn s_read_nonblock(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    let (a, kw) = kwargs(th, a);
+    check_args(th, &a, 1, 2)?;
+    let r = s_read(th, s, &a, b)?;
+    if r.is_nil() && kw_get(th, kw, "exception")? != Some(Value::FALSE) {
+        return Err(th.raise(vm().c.eof_error, "end of file reached"));
     }
     Ok(r)
 }
 fn s_getc(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     let x = sio_r(th, s)?;
-    let v = buf(x);
-    if x.pos >= v.len() {
-        return Ok(Value::NIL);
-    }
-    let n = utf8_len(v[x.pos]).min(v.len() - x.pos);
-    let r = v[x.pos..x.pos + n].to_vec();
+    if x.pos >= x.bytes().len() { return Ok(Value::NIL); }
+    let start = x.pos;
+    let enc = x.encoding().unwrap_or(ENC_BINARY);
+    let n = crate::string::enc_char_len(enc, x.bytes(), start).max(1).min(x.bytes().len() - start);
     x.pos += n;
-    Ok(str_from_vec(r, ENC_UTF8))
+    Ok(str_sub_shared(x.s, start, n, enc))
 }
-fn s_ungetc(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
-    if a[0].is_nil() {
-        return Ok(Value::NIL);
-    }
-    let b = if is_integer(a[0]) { vec![expect_int(th, a[0])? as u8] } else { rstr(expect_str(th, a[0])?).s.clone() };
+fn next_byte(th: &mut Thread, s: Value) -> R {
     let x = sio_r(th, s)?;
-    let v = buf(x);
-    if x.pos > v.len() {
-        // ungetc past the end pads with NUL bytes up to the position (CRuby)
-        v.resize(x.pos, 0);
-    }
-    if x.pos >= b.len() && v[x.pos - b.len()..x.pos] == b[..] {
-        x.pos -= b.len();
+    let Some(&byte) = x.bytes().get(x.pos) else { return Ok(Value::NIL) };
+    x.pos += 1;
+    Ok(fix(byte as i64))
+}
+fn s_unget(th: &mut Thread, s: Value, c: Value, byte: bool) -> R {
+    let _g = root_scope();
+    let st = root(sio_r(th, s)?.s);
+    modifiable(th, st)?;
+    if st.is_nil() || c.is_nil() { return Ok(Value::NIL); }
+    let enc = str_enc(st);
+    let b = if is_integer(c) {
+        if byte {
+            vec![if c.is_fixnum() { c.as_fixnum() as u8 } else { big_of(c).to_signed_bytes_le()[0] }]
+        } else {
+            let n = expect_int(th, c)?;
+            if i32::try_from(n).is_err() {
+                return Err(th.range_error(format!("integer {n} too {} to convert to `int'", if n < 0 { "small" } else { "big" })));
+            }
+            if n < 0 {
+                vec![n as u8]
+            } else {
+                let ch = call_str(th, c, "chr", &[crate::string::enc_object(enc)])?;
+                str_bytes(expect_str(th, ch)?).to_vec()
+            }
+        }
     } else {
-        let p = x.pos.min(v.len());
-        let mut nv = b.clone();
-        nv.extend_from_slice(&v[p..]);
-        v.truncate(p.saturating_sub(b.len().min(p)));
-        let keep = v.len();
-        v.extend_from_slice(&nv);
-        x.pos = keep;
+        let text = root(expect_str(th, c)?);
+        if byte { str_bytes(text).to_vec() } else { convert(th, text, enc, false)?.0 }
+    };
+    if b.is_empty() { return Ok(Value::NIL); }
+    modifiable(th, st)?;
+    let x = sio_r(th, s)?;
+    if x.s != st || is_frozen(st) {
+        return Err(th.raise(vm().c.io_error, "not modifiable string"));
     }
+    let len = x.bytes().len();
+    let pos = x.pos;
+    let start = pos.saturating_sub(b.len());
+    let size = start + b.len() + len.saturating_sub(pos);
+    if size > len { resize(th, st, size)?; }
+    let dest = str_bytes(st);
+    if pos < len && pos < b.len() { dest.copy_within(pos..len, b.len()); }
+    dest[start..start + b.len()].copy_from_slice(&b);
+    x.pos = start;
     Ok(Value::NIL)
 }
 fn s_seek(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    sio(th, s)?;
+    check_args(th, a, 1, 2)?;
     let off = expect_int(th, a[0])?;
-    let whence = if a.len() > 1 { if is_integer(a[1]) { expect_int(th, a[1])? } else { match sym_str(a[1]) { "SET" => 0, "CUR" => 1, "END" => 2, _ => -1 } } } else { 0 };
-    let x = sio(th, s)?;
-    if x.closed_r && x.closed_w {
+    let (h, x) = stream(th, s)?;
+    if !(h.read || h.write) || !(x.readable || x.writable) {
         return Err(th.raise(vm().c.io_error, "closed stream"));
     }
-    if !(0..=2).contains(&whence) {
-        return Err(crate::exception::raise_errno_code(th, 22, "invalid whence"));
-    }
+    let whence = if arg(a, 1).is_nil() { 0 } else { expect_int(th, a[1])? };
+    let x = sio(th, s)?;
     let base = match whence {
+        0 => 0,
         1 => x.pos as i64,
-        2 => buf(x).len() as i64,
-        _ => 0,
+        2 => x.bytes().len() as i64,
+        _ => return Err(crate::exception::raise_errno_code(th, libc::EINVAL, "invalid whence")),
     };
-    let p = base + off;
-    if p < 0 {
-        return Err(crate::exception::raise_errno_code(th, 22, ""));
-    }
+    let Some(p) = base.checked_add(off).filter(|&p| p >= 0) else {
+        return Err(crate::exception::raise_errno_code(th, libc::EINVAL, ""));
+    };
     x.pos = p as usize;
     Ok(Value::fixnum(0))
+}
+fn s_truncate(th: &mut Thread, s: Value, a: &[Value], _: Value) -> R {
+    sio_w(th, s)?;
+    let n = expect_int(th, a[0])?;
+    if n < 0 { return Err(crate::exception::raise_errno_code(th, libc::EINVAL, "negative length")); }
+    let st = sio_w(th, s)?.s;
+    if st.is_nil() { return Ok(Value::FALSE); }
+    let _g = root_scope();
+    root(st);
+    crate::string::modify(th, st)?;
+    resize(th, st, n as usize)?;
+    Ok(fix(0))
 }
 
 pub fn init() {
     let c = define_class("StringIO", vm().c.object);
-    SIO_CLASS.store(c.0, std::sync::atomic::Ordering::Relaxed);
     include_module(main_thread(), c, vm().c.enumerable).ok();
     cdata(c).alloc = Some(s_alloc);
     def_private(c, "initialize", -1, s_init);
+    def_private(c, "initialize_copy", 1, s_copy);
     const_set(c, intern("VERSION"), freeze(str_from("3.2.0")));
-    def_s(c, "open", -1, |th, c, a, b| {
-        let o = s_alloc(th, c)?;
-        let kw = th.kw;
-        th.kw = kw;
-        s_init(th, o, a, Value::NIL)?;
+    const_set(c, intern("MAX_LENGTH"), fix(i64::MAX));
+    def_s(c, "new", -1, |th, c, a, b| {
+        let kw = th.take_kw();
         if b.truthy() {
-            // strio_s_open: the block's value; afterwards (also on an exception) closed and
-            // #string is nil (strio_finalize)
-            let _g = root_scope();
-            let o = root(o);
-            let r = yield1(th, b, o);
-            if let Some(x) = sio_own(o) {
-                x.closed_r = true;
-                x.closed_w = true;
-            }
-            ivar_set(th, o, intern("__sio_fin"), Value::TRUE)?;
-            return r;
+            let name = class_name(c);
+            let msg = format!("{}warning: {}::new() does not take block; use {}::open() instead\n", crate::io::warn_site(th), name, name);
+            call(th, vm().c.warning, intern("warn"), &[str_from(msg)])?;
         }
-        Ok(o)
+        new_instance(th, c, a, b, kw)
     });
-    // StringIO#reopen(other_strio) shares other's buffer and state (CRuby strio_copy);
-    // reopen(string = "", mode) re-initializes like StringIO.new
+    def_s(c, "open", -1, |th, c, a, b| {
+        let kw = th.take_kw();
+        let _g = root_scope();
+        let o = root(new_instance(th, c, a, b, kw)?);
+        if !b.truthy() { return Ok(o); }
+        let r = yield1(th, b, o);
+        let x = sio(th, o)?;
+        x.s = Value::NIL;
+        x.readable = false;
+        x.writable = false;
+        r
+    });
     def(c, "reopen", -1, |th, s, a, _| {
-        if a.len() == 1 && !is_string(a[0]) && typed::<Sio>(a[0]).is_some() {
-            sio(th, s)?;
-            let o = a[0];
-            if o != s && !sio_own(o).is_some_and(|t| std::ptr::eq(t, typed::<Sio>(s).unwrap())) {
-                typed::<Sio>(s).unwrap().link = o;
-                wb(s, o);
-            }
-            return Ok(s);
+        check_frozen(th, s)?;
+        if a.len() == 1 && !is_string(a[0]) && !th.kw {
+            return s_copy(th, s, a, Value::NIL);
         }
-        // re-initializes the (possibly shared) state, as CRuby's strio_init on ptr
-        s_init(th, s, a, Value::NIL)?;
-        Ok(s)
+        sio(th, s)?;
+        s_init(th, s, a, Value::NIL)
     });
     for (n, ar, f) in [
-        ("string", 0, (|th, s, _, _| { let v = sio(th, s)?.s; if ivar_get(s, intern("__sio_fin")).truthy() { return Ok(Value::NIL); } Ok(v) }) as RFn),
-        ("string=", 1, |th, s, a, _| { let st = expect_str(th, a[0])?; let x = sio(th, s)?; x.s = st; wb(s, st); x.pos = 0; x.lineno = 0; if ivar_get(s, intern("__sio_fin")).truthy() { ivar_set(th, s, intern("__sio_fin"), Value::NIL)?; } Ok(st) }),
+        ("string", 0, (|th, s, _, _| Ok(sio(th, s)?.s)) as RFn),
+        ("string=", 1, |th, s, a, _| {
+            sio(th, s)?;
+            let st = expect_str(th, a[0])?;
+            let (h, x) = stream(th, s)?;
+            x.s = st;
+            wb(h.data, st);
+            x.pos = 0;
+            x.lineno = 0;
+            x.readable = true;
+            x.writable = !is_frozen(st);
+            x.append = false;
+            Ok(st)
+        }),
         ("write", -1, s_write),
-        ("syswrite", -1, s_write),
-        // rb_io_print: no arguments prints $_; the output record separator $\ follows
+        ("syswrite", 1, |th, s, a, _| call_str(th, s, "write", a)),
         ("print", -1, |th, s, a, _| {
             if a.is_empty() {
                 let l = last_line(th);
-                s_write(th, s, &[l], Value::NIL)?;
+                call_str(th, s, "write", &[l])?;
             } else {
-                s_write(th, s, a, Value::NIL)?;
+                call_str(th, s, "write", a)?;
             }
             let ors = gvar_raw("$\\");
-            if ors.truthy() {
-                s_write(th, s, &[ors], Value::NIL)?;
-            }
+            if ors.truthy() { call_str(th, s, "write", &[ors])?; }
             Ok(Value::NIL)
         }),
-        ("<<", 1, |th, s, a, _| { s_write(th, s, a, Value::NIL)?; Ok(s) }),
-        ("puts", -1, |th, s, a, _| { let b = crate::kernel::puts_bytes(th, a)?; write_bytes(th, s, &b)?; Ok(Value::NIL) }),
-        ("printf", -1, |th, s, a, b| { let k = vm().c.kernel; let st = call_blk(th, k, intern("format"), a, b)?; s_write(th, s, &[st], Value::NIL)?; Ok(Value::NIL) }),
-        ("putc", 1, |th, s, a, _| { let b = if is_integer(a[0]) { vec![expect_int(th, a[0])? as u8] } else { let st = expect_str(th, a[0])?; rstr(st).s.iter().take(1).copied().collect() }; write_bytes(th, s, &b)?; Ok(a[0]) }),
+        ("<<", 1, |th, s, a, _| { call_str(th, s, "write", a)?; Ok(s) }),
+        ("puts", -1, |th, s, a, _| {
+            let b = crate::kernel::puts_bytes(th, a)?;
+            if !b.is_empty() { call_str(th, s, "write", &[str_from_vec(b, ENC_UTF8)])?; }
+            Ok(Value::NIL)
+        }),
+        ("printf", -1, |th, s, a, b| {
+            let st = call_blk(th, vm().c.kernel, intern("format"), a, b)?;
+            call_str(th, s, "write", &[st])?;
+            Ok(Value::NIL)
+        }),
+        ("putc", 1, |th, s, a, _| {
+            let st = sio_w(th, s)?.s;
+            modifiable(th, st)?;
+            let v = a[0];
+            let ch = if is_string(v) {
+                let b = str_bytes(v);
+                let n = if b.is_empty() { 0 } else { crate::string::enc_char_len(str_enc(v), b, 0).min(b.len()) };
+                str_from_vec(b[..n].to_vec(), str_enc(v))
+            } else {
+                str_from_vec(vec![expect_int(th, v)? as u8], ENC_BINARY)
+            };
+            write_string(th, s, ch)?;
+            Ok(v)
+        }),
         ("gets", -1, s_gets),
         ("readline", -1, |th, s, a, b| { let l = s_gets(th, s, a, b)?; if l.is_nil() { return Err(th.raise(vm().c.eof_error, "end of file reached")); } Ok(l) }),
         ("each_line", -1, s_each_line),
@@ -511,21 +650,53 @@ pub fn init() {
         ("readlines", -1, s_readlines),
         ("read", -1, s_read),
         ("readpartial", -1, s_partial),
-        ("read_nonblock", -1, s_partial),
+        ("read_nonblock", -1, s_read_nonblock),
         ("sysread", -1, s_partial),
-        ("write_nonblock", -1, |th, s, a, _| { let (a, _kw) = kwargs(th, a); let st = to_s(th, a[0])?; let b = str_bytes(st).to_vec(); write_bytes(th, s, &b)?; Ok(usz(b.len())) }),
-        ("pread", 2, |th, s, a, _| { let n = expect_int(th, a[0])? as usize; let off = expect_int(th, a[1])? as usize; let x = sio_r(th, s)?; let v = buf(x); if off >= v.len() && n > 0 { return Err(th.raise(vm().c.eof_error, "end of file reached")); } let e = (off + n).min(v.len()); Ok(str_from_vec(v[off.min(e)..e].to_vec(), ENC_BINARY)) }),
-        ("each_byte", 0, |th, s, _, b| { need_block!(th, b, s, "each_byte", &[]); loop { let x = sio_r(th, s)?; let v = buf(x); if x.pos >= v.len() { break; } x.pos += 1; let c = fix(v[x.pos - 1] as i64); yield1(th, b, c)?; } Ok(s) }),
-        ("readbyte", 0, |th, s, _, _| { let x = sio_r(th, s)?; let v = buf(x); if x.pos >= v.len() { return Err(th.raise(vm().c.eof_error, "end of file reached")); } x.pos += 1; Ok(fix(v[x.pos - 1] as i64)) }),
+        ("write_nonblock", -1, |th, s, a, _| {
+            let (a, _kw) = kwargs(th, a);
+            check_args(th, &a, 1, 1)?;
+            call_str(th, s, "write", &a)
+        }),
+        ("pread", -1, s_pread),
+        ("each_byte", 0, |th, s, _, b| {
+            need_block!(th, b, s, "each_byte", &[]);
+            loop {
+                let c = next_byte(th, s)?;
+                if c.is_nil() { break; }
+                yield1(th, b, c)?;
+            }
+            Ok(s)
+        }),
+        ("readbyte", 0, |th, s, _, _| {
+            let c = next_byte(th, s)?;
+            if c.is_nil() { return Err(th.raise(vm().c.eof_error, "end of file reached")); }
+            Ok(c)
+        }),
         ("getc", 0, s_getc),
-        // (io/console's StringIO#getch: one character, as getc)
         ("getch", -1, |th, s, _, b| s_getc(th, s, &[], b)),
+        ("getpass", -1, |th, s, a, _| {
+            check_args(th, a, 0, 1)?;
+            if let Some(&prompt) = a.first().filter(|v| !v.is_nil()) {
+                call_str(th, gvar_raw("$stderr"), "write", &[prompt])?;
+            }
+            let line = read_line_str(th, s, &[])?;
+            call_str(th, gvar_raw("$stderr"), "puts", &[])?;
+            match line {
+                Some(l) => call_str(th, l, "chomp", &[]),
+                None => Ok(Value::NIL),
+            }
+        }),
+        ("fcntl", -1, |th, s, _, _| {
+            sio(th, s)?;
+            Err(th.raise(vm().c.not_implemented_error, "fcntl() function is unimplemented on this machine"))
+        }),
         ("each_char", 0, |th, s, _, b| { need_block!(th, b, s, "each_char", &[]); loop { let ch = s_getc(th, s, &[], Value::NIL)?; if ch.is_nil() { break; } yield1(th, b, ch)?; } Ok(s) }),
-        ("getbyte", 0, |th, s, _, _| { let x = sio_r(th, s)?; let v = buf(x); if x.pos >= v.len() { return Ok(Value::NIL); } x.pos += 1; Ok(fix(v[x.pos - 1] as i64)) }),
+        ("getbyte", 0, |th, s, _, _| next_byte(th, s)),
         ("readchar", 0, |th, s, _, _| { let ch = s_getc(th, s, &[], Value::NIL)?; if ch.is_nil() { return Err(th.raise(vm().c.eof_error, "end of file reached")); } Ok(ch) }),
-        ("ungetc", 1, s_ungetc),
-        ("eof?", 0, |th, s, _, _| { let x = sio_r(th, s)?; Ok(bool_v(x.pos >= buf(x).len())) }),
-        ("eof", 0, |th, s, _, _| { let x = sio_r(th, s)?; Ok(bool_v(x.pos >= buf(x).len())) }),
+        ("ungetc", 1, |th, s, a, _| s_unget(th, s, a[0], false)),
+        ("ungetbyte", 1, |th, s, a, _| s_unget(th, s, a[0], true)),
+        ("eof?", 0, |th, s, _, _| { let x = sio_r(th, s)?; Ok(bool_v(x.pos >= x.bytes().len())) }),
+        ("eof", 0, |th, s, _, _| { let x = sio_r(th, s)?; Ok(bool_v(x.pos >= x.bytes().len())) }),
         ("pos", 0, |th, s, _, _| Ok(usz(sio(th, s)?.pos))),
         ("tell", 0, |th, s, _, _| Ok(usz(sio(th, s)?.pos))),
         ("pos=", 1, |th, s, a, _| { let p = expect_int(th, a[0])?; if p < 0 { return Err(crate::exception::raise_errno_code(th, 22, "")); } sio(th, s)?.pos = p as usize; Ok(a[0]) }),
@@ -533,165 +704,205 @@ pub fn init() {
         ("rewind", 0, |th, s, _, _| { let x = sio(th, s)?; x.pos = 0; x.lineno = 0; Ok(Value::fixnum(0)) }),
         ("lineno", 0, |th, s, _, _| Ok(fix(sio(th, s)?.lineno))),
         ("lineno=", 1, |th, s, a, _| { let n = expect_int(th, a[0])?; sio(th, s)?.lineno = n; Ok(a[0]) }),
-        ("size", 0, |th, s, _, _| Ok(usz(buf(sio(th, s)?).len()))),
-        ("length", 0, |th, s, _, _| Ok(usz(buf(sio(th, s)?).len()))),
-        ("truncate", 1, |th, s, a, _| { let n = expect_int(th, a[0])?; if n < 0 { return Err(crate::exception::raise_errno_code(th, 22, "negative length")); } let x = sio_w(th, s)?; buf(x).resize(n.max(0) as usize, 0); Ok(Value::fixnum(0)) }),
-        ("close", 0, |th, s, _, _| { let x = sio(th, s)?; x.closed_r = true; x.closed_w = true; Ok(Value::NIL) }),
-        ("close_read", 0, |th, s, _, _| { sio(th, s)?.closed_r = true; Ok(Value::NIL) }),
-        ("close_write", 0, |th, s, _, _| { sio(th, s)?.closed_w = true; Ok(Value::NIL) }),
-        ("closed?", 0, |th, s, _, _| { let x = sio(th, s)?; Ok(bool_v(x.closed_r && x.closed_w)) }),
-        ("closed_read?", 0, |th, s, _, _| Ok(bool_v(sio(th, s)?.closed_r))),
-        ("closed_write?", 0, |th, s, _, _| Ok(bool_v(sio(th, s)?.closed_w))),
-        ("sync", 0, |_, _, _, _| Ok(Value::TRUE)),
-        ("sync=", 1, |_, _, a, _| Ok(a[0])),
-        ("flush", 0, |_, s, _, _| Ok(s)),
-        ("fsync", 0, |_, _, _, _| Ok(Value::fixnum(0))),
-        ("fileno", 0, |_, _, _, _| Ok(Value::NIL)),
-        ("tty?", 0, |_, _, _, _| Ok(Value::FALSE)),
-        ("isatty", 0, |_, _, _, _| Ok(Value::FALSE)),
-        // The external encoding is the underlying String's (CRuby keeps a separate one
-        // only for frozen strings); rack.input must report ASCII-8BIT (Rack::Lint).
-        ("binmode", 0, |th, s, _, _| {
-            let st = sio(th, s)?.s;
-            if hdr(st).flags & FL_FROZEN == 0 { call_str(th, st, "force_encoding", &[str_from("ASCII-8BIT")])?; } else {
-                let enc = call(th, vm().c.object, intern("const_get"), &[intern("Encoding")])?;
-                let b = call(th, enc, intern("find"), &[str_from("ASCII-8BIT")])?;
-                ivar_set(th, s, intern("__sio_enc"), b)?;
+        ("size", 0, |th, s, _, _| Ok(usz(sio(th, s)?.bytes().len()))),
+        ("length", 0, |th, s, _, _| Ok(usz(sio(th, s)?.bytes().len()))),
+        ("truncate", 1, s_truncate),
+        ("close", 0, |th, s, _, _| {
+            sio(th, s)?;
+            let h = handle(th, s)?;
+            h.read = false;
+            h.write = false;
+            Ok(Value::NIL)
+        }),
+        ("close_read", 0, |th, s, _, _| {
+            if !sio(th, s)?.readable {
+                return Err(th.raise(vm().c.io_error, "closing non-duplex IO for reading"));
             }
-            Ok(s)
+            handle(th, s)?.read = false;
+            Ok(Value::NIL)
         }),
-        ("set_encoding", -1, |th, s, a, _| {
-            let st = sio(th, s)?.s;
-            let e = match a.first() { Some(&e) if !e.is_nil() => e, _ => { let ec = call(th, vm().c.object, intern("const_get"), &[intern("Encoding")])?; call(th, ec, intern("default_external"), &[])? } };
-            let e = if is_string(e) { str_from(str_lossy(e).split(':').next().unwrap_or("").to_string()) } else { e };
-            if hdr(st).flags & FL_FROZEN == 0 {
-                call_str(th, st, "force_encoding", &[e])?;
-                ivar_set(th, s, intern("__sio_enc"), Value::NIL)?;
-            } else {
-                // frozen source (Rack::MockRequest input literal): keep the encoding aside
-                let enc = call(th, vm().c.object, intern("const_get"), &[intern("Encoding")])?;
-                let e = if is_string(e) { call(th, enc, intern("find"), &[e])? } else { e };
-                ivar_set(th, s, intern("__sio_enc"), e)?;
+        ("close_write", 0, |th, s, _, _| {
+            if !sio(th, s)?.writable {
+                return Err(th.raise(vm().c.io_error, "closing non-duplex IO for writing"));
             }
-            Ok(s)
+            handle(th, s)?.write = false;
+            Ok(Value::NIL)
         }),
-        ("external_encoding", 0, |th, s, _, _| {
-            let st = sio(th, s)?.s;
-            let e = ivar_get(s, intern("__sio_enc"));
-            if e.truthy() { return Ok(e); }
-            call(th, st, intern("encoding"), &[])
-        }),
+        ("closed?", 0, |th, s, _, _| { let (h, x) = stream(th, s)?; Ok(bool_v(!(h.read || h.write) || !(x.readable || x.writable))) }),
+        ("closed_read?", 0, |th, s, _, _| { let (h, x) = stream(th, s)?; Ok(bool_v(!h.read || !x.readable)) }),
+        ("closed_write?", 0, |th, s, _, _| { let (h, x) = stream(th, s)?; Ok(bool_v(!h.write || !x.writable)) }),
+        ("sync", 0, |th, s, _, _| { sio(th, s)?; Ok(Value::TRUE) }),
+        ("sync=", 1, |th, s, a, _| { sio(th, s)?; Ok(a[0]) }),
+        ("flush", 0, |th, s, _, _| { sio(th, s)?; Ok(s) }),
+        ("fsync", 0, |th, s, _, _| { sio(th, s)?; Ok(Value::fixnum(0)) }),
+        ("fileno", 0, |th, s, _, _| { sio(th, s)?; Ok(Value::NIL) }),
+        ("tty?", 0, |th, s, _, _| { sio(th, s)?; Ok(Value::FALSE) }),
+        ("isatty", 0, |th, s, _, _| { sio(th, s)?; Ok(Value::FALSE) }),
+        ("binmode", 0, |th, s, _, _| set_enc(th, s, ENC_BINARY, true)),
+        ("set_encoding", -1, s_set_encoding),
+        ("external_encoding", 0, |th, s, _, _| Ok(sio(th, s)?.encoding().map(crate::string::enc_object).unwrap_or(Value::NIL))),
         ("internal_encoding", 0, |_, _, _, _| Ok(Value::NIL)),
-        ("pid", 0, |_, _, _, _| Ok(Value::NIL)),
-        ("ungetbyte", 1, |th, s, a, b| {
-            let v = if is_integer(a[0]) { fix(expect_int(th, a[0])? & 0xff) } else { a[0] };
-            s_ungetc(th, s, &[v], b)
-        }),
+        ("pid", 0, |th, s, _, _| { sio(th, s)?; Ok(Value::NIL) }),
         ("each_codepoint", 0, |th, s, _, b| {
             need_block!(th, b, s, "each_codepoint", &[]);
             loop {
                 let ch = s_getc(th, s, &[], Value::NIL)?;
-                if ch.is_nil() {
-                    break;
-                }
+                if ch.is_nil() { break; }
                 let cp = call_str(th, ch, "ord", &[])?;
                 yield1(th, b, cp)?;
             }
             Ok(s)
         }),
-        // a BOM at the start selects the encoding and is skipped (CRuby strio_set_encoding_by_bom)
-        ("set_encoding_by_bom", 0, |th, s, _, _| {
-            let x = sio(th, s)?;
-            let v = buf(x).clone();
-            let boms: [(&[u8], &str); 5] = [(b"\xEF\xBB\xBF", "UTF-8"), (b"\x00\x00\xFE\xFF", "UTF-32BE"), (b"\xFF\xFE\x00\x00", "UTF-32LE"), (b"\xFE\xFF", "UTF-16BE"), (b"\xFF\xFE", "UTF-16LE")];
-            for (bom, name) in boms {
-                if v.starts_with(bom) {
-                    sio(th, s)?.pos = bom.len();
-                    let ec = call(th, vm().c.object, intern("const_get"), &[intern("Encoding")])?;
-                    let e = call(th, ec, intern("find"), &[str_from(name)])?;
-                    call_str(th, s, "set_encoding", &[e])?;
-                    return Ok(e);
-                }
-            }
-            Ok(Value::NIL)
-        }),
+        ("set_encoding_by_bom", 0, |th, s, _, _| set_bom(th, s)),
     ] {
         def(c, n, ar, f);
     }
     vm().builtin_features.insert("stringio".into(), |_| Ok(()));
-    // tmpdir
+    // tmpdir and fileutils are normally provided by the standard library.
+    // Keep the fallbacks safe even when they are called before require.
     let dc = vm().c.dir;
-    def_s(dc, "tmpdir", 0, |_, _, _, _| Ok(str_from(tmpdir())));
+    def_s(dc, "tmpdir", 0, |_, _, _, _| Ok(path_string(tmpdir())));
     def_s(dc, "mktmpdir", -1, mktmpdir);
-    // the real tmpdir.rb / fileutils.rb load from the stdlib; these are fallbacks
-    // FileUtils
     let fu = define_module("FileUtils");
     for (n, ar, f) in [
-        ("mkdir_p", -1, (|th, _, a, _| fu_each(th, a[0], |p| std::fs::create_dir_all(p))) as RFn),
-        ("makedirs", -1, |th, _, a, _| fu_each(th, a[0], |p| std::fs::create_dir_all(p))),
-        ("mkdir", -1, |th, _, a, _| fu_each(th, a[0], |p| std::fs::create_dir(p))),
-        ("rm", -1, |th, _, a, _| fu_each(th, a[0], |p| std::fs::remove_file(p))),
-        ("rm_f", -1, |th, _, a, _| fu_each(th, a[0], |p| { let _ = std::fs::remove_file(p); Ok(()) })),
-        ("rm_r", -1, |th, _, a, _| fu_each(th, a[0], rm_rf_path)),
-        ("rm_rf", -1, |th, _, a, _| fu_each(th, a[0], |p| { let _ = rm_rf_path(p); Ok(()) })),
-        ("remove_entry", -1, |th, _, a, _| fu_each(th, a[0], rm_rf_path)),
-        ("rmdir", -1, |th, _, a, _| fu_each(th, a[0], |p| std::fs::remove_dir(p))),
-        ("touch", -1, |th, _, a, _| fu_each(th, a[0], |p| std::fs::OpenOptions::new().create(true).append(true).open(p).map(|_| ()))),
-        ("cp", -1, |th, _, a, _| { let (x, y) = (expect_string(th, a[0])?, expect_string(th, a[1])?); let y = if std::path::Path::new(&y).is_dir() { format!("{}/{}", y, x.rsplit('/').next().unwrap_or(&x)) } else { y }; std::fs::copy(&x, &y).map_err(|e| crate::exception::raise_errno(th, &e, &x))?; Ok(Value::NIL) }),
-        ("mv", -1, |th, _, a, _| { let (x, y) = (expect_string(th, a[0])?, expect_string(th, a[1])?); let y = if std::path::Path::new(&y).is_dir() { format!("{}/{}", y, x.rsplit('/').next().unwrap_or(&x)) } else { y }; std::fs::rename(&x, &y).map_err(|e| crate::exception::raise_errno(th, &e, &x))?; Ok(Value::fixnum(0)) }),
-        ("pwd", 0, |_, _, _, _| Ok(str_from(std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()))),
+        ("mkdir_p", -1, (|th, _, a, _| fu_each(th, a, |p| std::fs::create_dir_all(p))) as RFn),
+        ("makedirs", -1, |th, _, a, _| fu_each(th, a, |p| std::fs::create_dir_all(p))),
+        ("mkdir", -1, |th, _, a, _| fu_each(th, a, |p| std::fs::create_dir(p))),
+        ("rm", -1, |th, _, a, _| fu_each(th, a, |p| std::fs::remove_file(p))),
+        ("rm_f", -1, |th, _, a, _| fu_each(th, a, |p| { let _ = std::fs::remove_file(p); Ok(()) })),
+        ("rm_r", -1, |th, _, a, _| fu_each(th, a, rm_rf_path)),
+        ("rm_rf", -1, |th, _, a, _| fu_each(th, a, |p| { let _ = rm_rf_path(p); Ok(()) })),
+        ("remove_entry", -1, |th, _, a, _| fu_each(th, a, rm_rf_path)),
+        ("rmdir", -1, |th, _, a, _| fu_each(th, a, |p| std::fs::remove_dir(p))),
+        ("touch", -1, |th, _, a, _| fu_each(th, a, |p| std::fs::OpenOptions::new().create(true).append(true).open(p).map(|_| ()))),
+        ("cp", -1, |th, _, a, _| transfer(th, a, false)),
+        ("mv", -1, |th, _, a, _| transfer(th, a, true)),
+        ("pwd", 0, |th, _, _, _| {
+            let cwd = std::env::current_dir().map_err(|e| crate::exception::raise_errno(th, &e, ""))?;
+            Ok(path_string(cwd))
+        }),
     ] {
         def_mf(fu, n, ar, f);
     }
-
 }
-fn rm_rf_path(p: &str) -> std::io::Result<()> {
-    let path = std::path::Path::new(p);
-    if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+fn path_string(path: PathBuf) -> Value {
+    str_from_vec(path.into_os_string().into_vec(), default_encoding())
 }
-fn fu_each(th: &mut Thread, v: Value, f: fn(&str) -> std::io::Result<()>) -> R {
-    let list: Vec<Value> = if is_array(v) { ary(v).clone() } else { vec![v] };
-    for x in &list {
-        let p = expect_string(th, *x)?;
-        if let Err(e) = f(&p) {
-            return Err(crate::exception::raise_errno(th, &e, &p));
+fn rm_rf_path(path: &Path) -> std::io::Result<()> {
+    if path.symlink_metadata()?.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+}
+fn fu_each(th: &mut Thread, a: &[Value], f: fn(&Path) -> std::io::Result<()>) -> R {
+    let (a, _) = kwargs(th, a);
+    check_args(th, &a, 1, 1)?;
+    let _g = root_scope();
+    let list = root(if is_array(a[0]) { a[0] } else { ary_new(a) });
+    // Validate each path before performing any operation. No lossy UTF-8
+    // conversion: two distinct POSIX paths must never become aliases.
+    let mut paths = vec![];
+    let values: Vec<Value> = ary(list).iter().copied().map(root).collect();
+    for x in values {
+        paths.push(FilePath::get(th, x)?);
+    }
+    for path in paths {
+        f(path.as_path()).map_err(|e| path.error(th, e.raw_os_error().unwrap_or(libc::EIO), ""))?;
+    }
+    Ok(list)
+}
+fn transfer(th: &mut Thread, a: &[Value], rename: bool) -> R {
+    let (a, _) = kwargs(th, a);
+    check_args(th, &a, 2, 2)?;
+    let src = FilePath::get(th, a[0])?;
+    let mut dst = FilePath::get(th, a[1])?.as_path().to_owned();
+    if dst.is_dir() {
+        let name = src.as_path().file_name().ok_or_else(|| th.arg_error("invalid source path"))?;
+        dst.push(name);
+    }
+    if let (Ok(x), Ok(y)) = (src.as_path().metadata(), dst.metadata()) {
+        if x.dev() == y.dev() && x.ino() == y.ino() {
+            return Err(th.arg_error("same file"));
         }
     }
-    Ok(if is_array(v) { v } else { ary_new(list) })
+    let result = if rename { std::fs::rename(src.as_path(), dst) } else { copy_file(src.as_path(), &dst) };
+    result.map_err(|e| src.error(th, e.raw_os_error().unwrap_or(libc::EIO), ""))?;
+    Ok(if rename { fix(0) } else { Value::NIL })
 }
-fn tmpdir() -> String {
-    std::env::var("TMPDIR").ok().filter(|d| !d.is_empty() && std::path::Path::new(d).is_dir()).unwrap_or_else(|| "/tmp".into()).trim_end_matches('/').to_string()
+fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let mut output = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dst)?;
+    let from = input.metadata()?;
+    let to = output.metadata()?;
+    if from.dev() == to.dev() && from.ino() == to.ino() {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    if to.is_file() { output.set_len(0)?; }
+    std::io::copy(&mut input, &mut output)?;
+    Ok(())
 }
-static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn tmpdir() -> PathBuf {
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        let Some(p) = std::env::var_os(key).filter(|p| !p.is_empty()) else { continue };
+        let path = PathBuf::from(p);
+        let Ok(stat) = path.metadata() else { continue };
+        if !stat.is_dir() || stat.mode() & 0o1002 == 0o002 { continue; }
+        let raw = crate::sys::cstr_b(path.as_os_str().as_bytes());
+        if unsafe { libc::access(raw.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
+            return std::path::absolute(&path).unwrap_or(path);
+        }
+    }
+    PathBuf::from("/tmp")
+}
+fn tmp_name_part(th: &mut Thread, v: Value) -> R<String> {
+    if v.is_nil() { return Ok(String::new()); }
+    let v = expect_str(th, v)?;
+    // A prefix and suffix are filename components, never path separators.
+    Ok(str_bytes(v).iter().copied().filter(|&b| b.is_ascii_alphanumeric() || b",.-_~".contains(&b)).map(char::from).collect())
+}
 fn mktmpdir(th: &mut Thread, _c: Value, a: &[Value], b: Value) -> R {
     let (a, _) = kwargs(th, a);
+    check_args(th, &a, 0, 2)?;
+    let _g = root_scope();
     let (prefix, suffix) = match a.first() {
-        Some(&v) if is_array(v) => (ary(v).first().map(|x| str_lossy(*x)).unwrap_or_default(), ary(v).get(1).map(|x| str_lossy(*x)).unwrap_or_default()),
-        Some(&v) if !v.is_nil() => (expect_string(th, v)?, String::new()),
+        Some(&v) if is_array(v) => {
+            let pre = root(arg(ary(v), 0));
+            let suf = root(arg(ary(v), 1));
+            (tmp_name_part(th, pre)?, tmp_name_part(th, suf)?)
+        }
+        Some(&v) if !v.is_nil() => (tmp_name_part(th, v)?, String::new()),
         _ => ("d".to_string(), String::new()),
     };
-    let base = if a.len() > 1 && !a[1].is_nil() { expect_string(th, a[1])? } else { tmpdir() };
+    let base = if arg(&a, 1).is_nil() { tmpdir() } else { FilePath::get(th, a[1])?.as_path().to_owned() };
     let pid = std::process::id();
+    let day = chrono_day();
     let path = loop {
-        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        let p = format!("{}/{}{}-{}-{:x}{}", base, prefix, chrono_day(), pid, (t as u64 ^ (n * 0x9e37_79b9)) & 0xffffff, suffix);
-        match std::fs::create_dir(&p) {
+        let mut bytes = [0; 8];
+        let n = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted { continue; }
+            return Err(crate::exception::raise_errno(th, &err, "getrandom"));
+        }
+        if n != bytes.len() as isize { continue; }
+        let nonce = u64::from_ne_bytes(bytes);
+        let p = base.join(format!("{prefix}{day}-{pid}-{nonce:016x}{suffix}"));
+        // Never expose a world-readable directory between mkdir and chmod.
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
             Ok(()) => break p,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(crate::exception::raise_errno(th, &e, &p)),
+            Err(e) => return Err(crate::io::path_error(th, e.raw_os_error().unwrap_or(libc::EIO), "mkdir", p.as_os_str().as_bytes(), default_encoding())),
         }
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    if b.is_nil() { return Ok(path_string(path)); }
+    // Capture the absolute location and identity before yielding: the
+    // block may chdir, rename the directory, or replace the original entry.
+    let absolute = std::path::absolute(&path).map_err(|e| crate::exception::raise_errno(th, &e, ""))?;
+    let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH)
+        .open(&absolute).map_err(|e| crate::exception::raise_errno(th, &e, ""))?;
+    let r = yield1(th, b, path_string(path));
+    if let (Ok(initial), Ok(current)) = (dir.metadata(), absolute.symlink_metadata()) {
+        if current.is_dir() && initial.dev() == current.dev() && initial.ino() == current.ino() {
+            let _ = std::fs::remove_dir_all(&absolute);
+        }
     }
-    if b.is_nil() {
-        return Ok(str_from(path));
-    }
-    let r = yield1(th, b, str_from(&path));
-    let _ = std::fs::remove_dir_all(&path);
     r
 }
 fn chrono_day() -> String {

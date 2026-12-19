@@ -189,14 +189,23 @@ pub fn root_all(vs: &[Value]) {
 pub fn heap_objects(mut keep: impl FnMut(Value) -> bool) -> Vec<Value> {
     let v = jdruby_gc::heap_objects(&mut |p| {
         let k = unsafe { (*p).kind_bits() } as u8;
-        if k == Kind::Internal as u8 || k == Kind::Env as u8 || k == Kind::IClass as u8 {
-            return false;
-        }
-        keep(Value(p as u64))
+        public_heap_kind(k) && keep(Value(p as u64))
     });
     root_all(&v);
     v
 }
+
+#[inline]
+fn public_heap_kind(k: u8) -> bool {
+    k != Kind::Internal as u8 && k != Kind::Env as u8 && k != Kind::IClass as u8
+}
+
+/// The same visibility rules as `heap_objects`, applied once per kind.
+pub fn heap_kind_counts() -> [i64; KIND_COUNT] {
+    let raw = jdruby_gc::heap_kind_counts();
+    std::array::from_fn(|k| if public_heap_kind(k as u8) { raw[k] as i64 } else { 0 })
+}
+
 pub fn root_pairs(vs: &[(Value, Value)]) {
     let r = &mut main_thread().roots;
     for &(a, b) in vs {
@@ -309,26 +318,87 @@ pub struct Vm {
     pub hier_serial: u64,
     pub redef: u32,
     pub globals: FxHashMap<u64, Gvar>,
+    /// Interpolated /o sites, keyed by module identity and source offset.
+    /// Keep active owners separate so thread exit only scans unfinished sites.
+    pub(crate) regexp_once: FxHashMap<(usize, u64), Value>,
+    pub(crate) regexp_owners: FxHashMap<(usize, u64), Value>,
     pub main_obj: Value,
     pub top_cref: Value,
     pub main_thread: *mut Thread,
     pub loader: Option<LoaderFn>,
     pub at_exit: Vec<Value>,
     pub shutdown_hooks: Vec<fn(&mut Thread)>,
-    pub object_ids: FxHashMap<u64, u64>,
-    pub next_object_id: u64,
+    // Weak address -> id mapping. Addresses stay fixed while live, but can be
+    // reused immediately after a sweep. Only young keys need a nursery check.
+    object_ids: FxHashMap<u64, u64>,
+    young_ids: Vec<u64>,
+    next_object_id: u64,
     pub args: Vec<String>,
     /// Extra GC roots registered by runtime/core code.
     pub roots: Vec<Value>,
+    /// TracePoint callbacks belong to the Ractor that enabled them.
+    pub(crate) trace_hooks: FxHashMap<usize, crate::entry::TraceHooks>,
+    /// Aliases when a TracePoint observes an eager JIT function through
+    /// its interpreter counterpart. Both keys are permanent FuncMetas.
+    pub(crate) eval_aliases: FxHashMap<usize, usize>,
+    /// Outer lexical slots assigned by compiling eval. Keys are permanent
+    /// FuncMeta addresses and slot indices, with no Ruby references.
+    pub(crate) eval_writes: FxHashMap<(usize, usize), u8>,
+    /// Additional outer variables learned when a block runs eval.
+    pub(crate) eval_captures: FxHashMap<usize, Vec<crate::binding::OuterVariable>>,
+    /// Called method entries and their counts, held only while measuring
+    /// methods. An invoked method survives redefinition until Coverage clears.
+    pub coverage_methods: Vec<(Value, i64)>,
     /// Builtin features satisfied without a file (`require "set"`).
     pub builtin_features: FxHashMap<String, fn(&mut Thread) -> R<()>>,
     /// Hook installed by core: `inspect` of any value without dispatch loops.
     pub hooks: Hooks,
 }
 
+/// Querying the descriptor of a live IO does not materialize RFILE.
+pub struct IoDescriptor {
+    pub initialized: bool,
+    pub fd: i32,
+}
+
+/// Native extension view from include/ruby/io.h. Only the core IO owns
+/// this allocation. It is never a cast of a Ruby heap address.
+#[derive(Default)]
+#[repr(C)]
+pub struct RbIoT {
+    pub self_: Value,
+    pub stdio_file: *mut std::ffi::c_void,
+    pub fd: i32,
+    pub mode: i32,
+    pub pathv: Value,
+    pub enc: *mut std::ffi::c_void,
+    pub enc2: *mut std::ffi::c_void,
+    pub ecflags: i32,
+    pub ecopts: Value,
+}
+#[derive(Default)]
+#[repr(C)]
+pub struct RbFile {
+    pub fptr: *mut RbIoT,
+    pub info: RbIoT,
+}
+
 /// Functions jdruby-core provides back to the runtime.
 #[derive(Default)]
 pub struct Hooks {
+    /// Compile a regexp literal independently of the Ruby method Regexp.new.
+    pub regexp_literal: Option<fn(&mut Thread, &[Value]) -> R>,
+    /// Release finalized IO on the VM thread, outside the GC heap lock.
+    pub drain_io: Option<fn()>,
+    /// Native IO status bypasses overridden Ruby methods. Only legacy
+    /// RFILE and GetOpenFile requests need a materialized C view.
+    pub io_descriptor: Option<fn(Value) -> Option<IoDescriptor>>,
+    pub io_rfile: Option<fn(&mut Thread, Value) -> R<*mut RbFile>>,
+    /// An IO global for a non-main Ractor. This hook cannot call Ruby.
+    pub ractor_stdio: Option<fn(usize) -> Option<Value>>,
+    pub ractor_set_stdio: Option<fn(usize, Value) -> bool>,
+    /// Publish assignments from the main Ractor to the rb_std* C globals.
+    pub set_stdio: Option<fn(usize, Value)>,
     /// Called by uncaught-exception reporting and `p`-style output.
     pub write_stderr: Option<fn(&[u8])>,
     pub write_stdout: Option<fn(&[u8])>,
@@ -423,8 +493,20 @@ unsafe fn vm_roots(v: &mut jdruby_gc::Visitor) {
     for g in vm.globals.values_mut() {
         v.visit_slot(&mut g.val);
     }
+    for re in vm.regexp_once.values_mut() {
+        v.visit_slot(re);
+    }
+    for &owner in vm.regexp_owners.values() {
+        v.visit_value(owner);
+    }
+    for hooks in vm.trace_hooks.values_mut() {
+        hooks.trace(v);
+    }
     for x in vm.at_exit.iter().chain(vm.roots.iter()) {
         v.visit_value(*x);
+    }
+    for (me, _) in &vm.coverage_methods {
+        v.visit_value(*me);
     }
     let th = &mut *vm.main_thread;
     v.visit_value(th.head.pending);
@@ -446,7 +528,7 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
             return main_thread();
         }
     }
-    let mb = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok()).map(|m| m << 20);
+    let mb = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok()?.checked_mul(1 << 20));
     crate::cpx::init();
     crate::entry::vm_start();
     let d = jdruby_gc::Config::default();
@@ -489,6 +571,8 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
         hier_serial: 1,
         redef: 0,
         globals: FxHashMap::default(),
+        regexp_once: FxHashMap::default(),
+        regexp_owners: FxHashMap::default(),
         main_obj: Value::NIL,
         top_cref: Value::NIL,
         main_thread: th,
@@ -496,9 +580,15 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
         at_exit: Vec::new(),
         shutdown_hooks: Vec::new(),
         object_ids: FxHashMap::default(),
-        next_object_id: 8,
+        young_ids: Vec::new(),
+        next_object_id: 0,
         args,
         roots: Vec::new(),
+        trace_hooks: FxHashMap::default(),
+        eval_aliases: Default::default(),
+        eval_writes: Default::default(),
+        eval_captures: Default::default(),
+        coverage_methods: Vec::new(),
         builtin_features: FxHashMap::default(),
         hooks: Hooks::default(),
     }));
@@ -509,6 +599,7 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
     // small heap) bootstrap itself collects, and the class table / main object
     // are only reachable from the Vm struct, not from the stack.
     jdruby_gc::add_root_provider(vm_roots);
+    jdruby_gc::add_weak_callback(object_ids_weak);
     bootstrap(vm);
     vm.main_obj = new_object(vm.c.object);
     vm.top_cref = cref_new(vm.c.object, Value::NIL);
@@ -626,7 +717,7 @@ fn stack_top() -> Option<usize> {
 }
 /// Native stack budget for Ruby code on the main thread.
 fn stack_size_hint() -> usize {
-    std::env::var("JDRUBY_STACK_KB").ok().and_then(|s| s.parse::<usize>().ok()).map(|k| k * 1024).unwrap_or(7 << 20)
+    std::env::var("JDRUBY_STACK_KB").ok().and_then(|s| s.parse::<usize>().ok()?.checked_mul(1024)).unwrap_or(7 << 20)
 }
 /// Marks the end of core setup; later definitions of core operators set the
 /// redefinition flags.
@@ -692,6 +783,16 @@ pub static RACTOR_ISO_HOOK: std::sync::OnceLock<fn(&mut Thread, u8, Value, Value
 pub fn ractor_seen() -> bool {
     RACTOR_SEEN.load(std::sync::atomic::Ordering::Relaxed)
 }
+/// A Ractor is a shared handle with mutable instance variables. Only
+/// the main Ractor may read or write them. Data handles cannot use
+/// the generated code's inline ivar path for plain objects.
+#[inline]
+pub fn ractor_ivar_check(th: &mut Thread, obj: Value, name: Value) -> R<()> {
+    if is_kind(obj, Kind::Data) && !is_frozen(obj) && current_ractor_id() != 1 {
+        ractor_iso_check(th, 4, obj, name, obj)?;
+    }
+    Ok(())
+}
 #[cold]
 pub fn ractor_iso_check(th: &mut Thread, kind: u8, base: Value, name: Value, v: Value) -> R<()> {
     // immediates, classes/modules and frozen plain Strings are shareable: no Ruby call
@@ -733,7 +834,7 @@ pub fn gvar_get(th: &mut Thread, name: Value) -> R {
         None => {
             // CRuby rb_gvar_get on an undefined global: rb_warning (only with $VERBOSE true)
             // (rspec-support StdErrSplitter spec: `true unless $undefined` must warn)
-            // (not for the runtime's hidden `$%...` globals, e.g. the /o regexp caches)
+            // (not for the runtime's hidden `$%...` globals, e.g. range literals)
             if gvar_raw("$VERBOSE") == Value::TRUE && !sym_str(name).contains('%') {
                 let site = backtrace(th, 0).first().map(|l| l.split(":in ").next().unwrap_or(l).to_string());
                 let pre = site.map(|s| format!("{}: ", s)).unwrap_or_default();
@@ -784,7 +885,33 @@ pub fn gvar_define(name: &str, val: Value, get: Option<fn(&mut Thread) -> R>, se
 pub fn gvar_readonly(name: &str, get: fn(&mut Thread) -> R) {
     vm().globals.insert(intern(name).0, Gvar { val: Value::NIL, get: Some(get), set: None, alias: None, readonly: true });
 }
+/// Assign the stream itself, without running Ruby assignment hooks. Used
+/// directly by rb_ractor_std*_set and after validation by the IO globals.
+pub fn set_standard_stream(index: usize, value: Value) {
+    if ractor_seen() && vm().hooks.ractor_set_stdio.is_some_and(|set| set(index, value)) {
+        return;
+    }
+    let key = intern(["$stdin", "$stdout", "$stderr"][index]).0;
+    vm().globals.get_mut(&key).unwrap().val = value;
+    if let Some(set) = vm().hooks.set_stdio {
+        set(index, value);
+    }
+}
 pub fn gvar_raw(name: &str) -> Value {
+    // Fast builtin output and the C API use raw reads. Keep them in sync
+    // with Ruby's virtual globals without executing arbitrary get hooks.
+    if ractor_seen() {
+        let index = match name {
+            "$stdin" => Some(0),
+            "$stdout" | "$>" => Some(1),
+            "$stderr" => Some(2),
+            _ => None,
+        };
+        if let (Some(i), Some(get)) = (index, vm().hooks.ractor_stdio) {
+            if let Some(v) = get(i) { return v; }
+        }
+    }
+    let name = if name == "$>" { "$stdout" } else { name };
     vm().globals.get(&intern(name).0).map(|g| g.val).unwrap_or(Value::NIL)
 }
 pub fn gvar_alias(new: Value, old: Value) {
@@ -795,20 +922,70 @@ pub fn gvar_defined(name: Value) -> bool {
     vm().globals.contains_key(&gvar_resolve(name))
 }
 
-/// `object_id` (small sequential integers, like CRuby).
+unsafe fn object_ids_weak(cx: &jdruby_gc::WeakCtx) {
+    let Vm { object_ids, young_ids, .. } = vm();
+    if cx.young_gc() {
+        young_ids.retain(|&key| {
+            if cx.is_alive(Value(key)) {
+                cx.stays_young(Value(key))
+            } else {
+                object_ids.remove(&key);
+                false
+            }
+        });
+    } else {
+        young_ids.clear();
+        object_ids.retain(|&key, _| {
+            let alive = cx.is_alive(Value(key));
+            if alive && cx.stays_young(Value(key)) {
+                young_ids.push(key);
+            }
+            alive
+        });
+    }
+}
+
+/// Tagged immediates use their signed word. Heap ids are multiples of eight
+/// and independent of the object's address, including after address reuse.
 pub fn object_id(v: Value) -> Value {
-    if v.is_fixnum() {
-        return int_from_i128(2 * v.as_fixnum() as i128 + 1);
+    if v.is_static_sym() {
+        // JD's symbol table is zero-based. The public id 0x0c is reserved.
+        return int_from_i64(Value::static_sym(v.sym_id() + 1).0 as i64);
     }
     if !v.is_heap() {
-        return Value::fixnum((v.0 >> 1) as i64 & FIXNUM_MAX);
+        return int_from_i64(v.0 as i64);
     }
+    let v = block_escape(v);
     let vm = vm();
-    // the table is keyed by address: the object must never move
-    jdruby_gc::pin_permanent(v);
     let id = *vm.object_ids.entry(v.0).or_insert_with(|| {
+        jdruby_gc::pin_permanent(v);
+        if jdruby_gc::value_is_young(v) {
+            vm.young_ids.push(v.0);
+        }
         vm.next_object_id += 8;
         vm.next_object_id
     });
-    Value::fixnum(id as i64)
+    int_from_i64(id as i64)
+}
+
+/// Resolve the deprecated ObjectSpace._id2ref without ever dereferencing a
+/// caller-supplied number. Keep the uncommon reverse lookup off the hot path.
+pub fn object_from_id(th: &mut Thread, id: i64) -> R {
+    let tag = Value(id as u64);
+    if tag.is_fixnum() || tag.is_flonum() || matches!(tag, Value::TRUE | Value::FALSE | Value::NIL) {
+        return Ok(tag);
+    }
+    if tag.is_static_sym() {
+        if (1..=sym_count() as u64).contains(&tag.sym_id()) {
+            return Ok(Value::static_sym(tag.sym_id() - 1));
+        }
+        return Err(th.range_error(format!("{:#018x} is not a symbol id value", tag.0)));
+    }
+    if tag.is_heap() && id <= vm().next_object_id as i64 {
+        if let Some((&key, _)) = vm().object_ids.iter().find(|&(_, &n)| n == id as u64) {
+            return Ok(Value(key));
+        }
+        return Err(th.range_error(format!("{id} is a recycled object")));
+    }
+    Err(th.range_error(format!("{id} is not an id value")))
 }

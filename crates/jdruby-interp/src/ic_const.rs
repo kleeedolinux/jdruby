@@ -4,7 +4,8 @@
 //! include/prepend/extend, private_constant, deprecate_constant) and, for the
 //! scoped form, the base module. Only a plain hit is cached: found in a
 //! constant table on the lookup path with no pending autoload ahead of it, not
-//! private, not deprecated, not produced by const_missing. Cached values are
+//! private and not produced by const_missing. A deprecated reference warns
+//! on the first read at each site, as in CRuby. Cached values are
 //! reachable from the constant table they were read from; a removal bumps the
 //! serial before the cached word could be stale.
 //! Kill switch: JDRUBY_CONST_IC=0 (ops lower to the generic path).
@@ -25,40 +26,21 @@ pub(crate) fn serial() -> u64 {
     unsafe { std::ptr::read_volatile(&rt::vm().const_serial as *const u64) }
 }
 
-/// The value a plain (side-effect-free) lookup of `k::name` finds, None when
-/// the lookup would need an autoload or const_missing.
+/// Recheck the owner after the callback. A private constant can have a
+/// user-defined const_missing returning exactly the hidden value.
 fn plain(k: Value, name: Value, exclude_object: bool) -> Option<Value> {
-    let obj = rt::vm().c.object;
-    let mut chain = rt::const_chain(k);
-    if !exclude_object && (rt::cdata(k).is_module || rt::cdata(k).singleton) {
-        chain.extend(rt::ancestors(obj).iter().copied());
+    if rt::autoloads_active() {
+        return None;
     }
-    for &a in chain.iter() {
-        if exclude_object && a == obj && k != obj {
-            if rt::const_get_own(obj, name).is_some() || rt::cdata(obj).autoload.contains_key(&name.0) {
-                return None;
-            }
-            continue;
-        }
-        if let Some(v) = rt::const_get_own(a, name) {
-            return Some(v);
-        }
-        if rt::cdata(a).autoload.contains_key(&name.0) {
-            return None;
-        }
-    }
-    None
-}
-
-fn deprecated(k: Value, name: Value) -> bool {
-    rt::DEPRECATED_CONSTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&(k.0, name.0)))
+    let (owner, v) = rt::plain_constant(k, name, exclude_object)?;
+    (!rt::cdata(owner).private_consts.contains(&name.0)).then_some(v)
 }
 
 pub(crate) unsafe fn scoped_miss(th: *mut ThreadHead, base: Value, name: Value, c: *mut ScopedIc) -> Value {
     let s0 = serial();
     let v = rt::jd_rt_const_get_from(th, base, name);
     // compat11: no caching once a Ractor exists (runtime checks every read)
-    if !v.is_undef() && !rt::vm::ractor_seen() && serial() == s0 && plain(base, name, true).is_some_and(|p| p.0 == v.0) && !deprecated(base, name) {
+    if !v.is_undef() && !rt::vm::ractor_seen() && serial() == s0 && plain(base, name, true) == Some(v) {
         *c = [s0, base.0, v.0];
     }
     v
@@ -77,7 +59,7 @@ pub(crate) unsafe fn top_miss(th: *mut ThreadHead, name: Value, c: *mut rt::Slot
     let s0 = serial();
     let v = rt::jd_rt_const_get_top(th, name);
     let obj = rt::vm().c.object;
-    if !v.is_undef() && v.0 != 0 && !rt::vm::ractor_seen() && serial() == s0 && plain(obj, name, false).is_some_and(|p| p.0 == v.0) && !deprecated(obj, name) {
+    if !v.is_undef() && v.0 != 0 && !rt::vm::ractor_seen() && serial() == s0 && plain(obj, name, false) == Some(v) {
         (*c).words = [s0, v.0];
     }
     v

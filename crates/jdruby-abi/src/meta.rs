@@ -62,16 +62,19 @@ pub struct FuncMeta {
     pub env_slots: u32,
     pub flags: u32,
     /// Names of env slots (symbol values), for `binding`/`local_variables`.
+    /// A closure can also have a capture table after these `env_slots`
+    /// words, including when it owns no slots. An optional table of
+    /// assignment counts follows it. See `FUNC_OUTER_VARS`, `FUNC_ENV_WRITES`.
     pub env_names: *const u64,
     /// Parameter names as symbol values, one per parameter slot in
     /// `ParamSpec` order (req, opt, rest, post, kw, kwrest, block); anonymous
     /// parameters use `*`, `**`, `&`. Null when the compiler did not record
     /// them. Used by `Method#parameters` / `Proc#parameters`.
     pub param_names: *const u64,
-    /// Meta of the nearest lexically enclosing function that owns a heap
-    /// environment, i.e. the function whose env is this activation's
-    /// `env.parent` (null for top-level/method/class bodies and for eval
-    /// roots, whose outer env comes from the binding).
+    /// Nearest lexical environment owner or eval root. Each eval root
+    /// links to its binding's lexical scope at module initialization.
+    /// Skip zero-slot entries when walking the heap environment chain.
+    /// Null for top-level, method and class bodies.
     pub parent: *const FuncMeta,
 }
 /// Function calls `binding`/`eval`-like methods: all locals live in the env.
@@ -87,6 +90,73 @@ pub const FUNC_BLK_NOESCAPE: u32 = 2;
 /// heap Proc of the activation is made (jdruby-runtime call.rs
 /// `blk_env_fill`). jdruby-ir blkesc.rs `blk_lazy_env`.
 pub const FUNC_BLK_LAZY_ENV: u32 = 4;
+/// A method with no block parameter, yield, super or argument forwarding.
+pub const FUNC_IGNORES_BLOCK: u32 = 8;
+/// The source unit was compiled by eval. Its filename is a display name,
+/// even if a real file with that name had already been loaded.
+pub const FUNC_EVAL_SOURCE: u32 = 16;
+/// The tail of `env_names` contains a count and one word per outer
+/// variable, in lexical order. It belongs to this block even when another
+/// block on its source line has the same parameter and environment layout.
+pub const FUNC_OUTER_VARS: u32 = 32;
+/// Two bits per owned slot after the names and optional capture table.
+/// A later eval must know if an outer local may have been reassigned.
+/// Omitted for functions whose locals are all assigned exactly once.
+pub const FUNC_ENV_WRITES: u32 = 64;
+pub const ENV_WRITES_PER_WORD: usize = 32;
+
+/// The interpreter and LLVM emit the same packed assignment counts.
+pub fn env_write_words(counts: &[u8], slots: usize) -> impl ExactSizeIterator<Item = u64> + '_ {
+    assert!(counts.is_empty() || counts.len() == slots);
+    counts.chunks(ENV_WRITES_PER_WORD).map(|chunk| {
+        chunk.iter().enumerate().fold(0u64, |word, (i, &n)| word | ((n.min(2) as u64) << (2 * i)))
+    })
+}
+
+pub const fn decode_env_write(word: u64, slot: usize) -> u8 {
+    ((word >> (2 * (slot % ENV_WRITES_PER_WORD))) & 3) as u8
+}
+
+#[test]
+fn env_writes_roundtrip() {
+    let counts: [u8; 67] = core::array::from_fn(|i| (i % 4) as u8);
+    let mut words = env_write_words(&counts, counts.len());
+    assert_eq!(words.len(), 3);
+    let mut word = 0;
+    for (slot, &count) in counts.iter().enumerate() {
+        if slot % ENV_WRITES_PER_WORD == 0 {
+            word = words.next().unwrap();
+        }
+        assert_eq!(decode_env_write(word, slot), count.min(2));
+    }
+    assert_eq!(env_write_words(&[], 21).len(), 0);
+}
+
+/// A static symbol's low byte is 0x0c. Use bits 4..6 of the metadata
+/// word for a write by the closure and the owner's assignment count
+/// (saturated at two). This word is never passed to Ruby as a Value.
+pub const fn outer_var_flags(write: bool, assignments: u8) -> u64 {
+    let count = if assignments > 2 { 2 } else { assignments };
+    ((write as u64) << 4) | ((count as u64) << 5)
+}
+
+/// Recover a named capture's symbol, write flag and assignment count.
+pub const fn decode_outer_var(word: u64) -> (crate::Value, bool, u8) {
+    (crate::Value(word & !0x70), word & 0x10 != 0, ((word >> 5) & 3) as u8)
+}
+
+#[test]
+fn outer_var_roundtrip() {
+    for id in [0, 1, u64::MAX >> crate::SYMBOL_SHIFT] {
+        let name = crate::Value::static_sym(id);
+        for write in [false, true] {
+            for count in [0, 1, 2, u8::MAX] {
+                let word = name.0 | outer_var_flags(write, count);
+                assert_eq!(decode_outer_var(word), (name, write, count.min(2)));
+            }
+        }
+    }
+}
 
 // Statics holding raw pointers to other immutable statics.
 unsafe impl Sync for FuncMeta {}

@@ -47,13 +47,22 @@ fn push_u_escape(out: &mut String, c: u32) {
         out.push_str(&format!("\\u{{{:X}}}", c));
     }
 }
+pub fn symbol_encoding(sym: Value) -> u64 {
+    sym_enc(sym).unwrap_or_else(|| if sym_bytes(sym).is_ascii() { ENC_ASCII } else { ENC_UTF8 })
+}
+
+pub fn inspect_encoding() -> u64 {
+    let e = crate::string::DEF_EXT.load(std::sync::atomic::Ordering::Relaxed);
+    if crate::string::enc_info(e).ascii { e } else { ENC_ASCII }
+}
+
 /// CRuby `String#inspect`.
 pub fn str_inspect_bytes(b: &[u8], enc: u64) -> String {
     let name = crate::string::enc_info(enc).name;
     if let Some(w) = wide_unit(name) {
         return str_inspect_wide(b, w);
     }
-    if name == "UTF-16" || name == "UTF-32" {
+    if crate::string::enc_info(enc).dummy {
         // dummy (BOM-dependent) encodings: CRuby escapes every byte
         let mut out = String::from("\"");
         for &c in b {
@@ -90,7 +99,7 @@ pub fn str_inspect_bytes(b: &[u8], enc: u64) -> String {
                     if len > 1 && i + len <= b.len() {
                         if let Ok(st) = std::str::from_utf8(&b[i..i + len]) {
                             let ch = st.chars().next().unwrap();
-                            if ch.is_control() || ch as u32 == 0xfeff {
+                            if ch.is_control() || ch as u32 == 0xfeff || inspect_encoding() != ENC_UTF8 {
                                 push_u_escape(&mut out, ch as u32);
                             } else {
                                 out.push(ch);
@@ -132,6 +141,9 @@ fn wide_unit(name: &str) -> Option<(usize, bool)> {
 /// an ASCII-compatible encoding): printable ASCII literal, other characters \uXXXX,
 /// invalid units \xNN per byte (rspec-expectations eq messages for UTF-16LE).
 fn str_inspect_wide(b: &[u8], (w, be): (usize, bool)) -> String {
+    render_wide(b, (w, be), true)
+}
+fn render_wide(b: &[u8], (w, be): (usize, bool), quote: bool) -> String {
     let unit = |i: usize| -> u32 {
         let s = &b[i..i + w];
         if w == 2 {
@@ -170,7 +182,7 @@ fn str_inspect_wide(b: &[u8], (w, be): (usize, bool)) -> String {
         }
         i += w;
     }
-    let mut out = String::from("\"");
+    let mut out = if quote { String::from("\"") } else { String::new() };
     for (k, c) in chars.iter().enumerate() {
         match c {
             Err(r) => {
@@ -180,6 +192,10 @@ fn str_inspect_wide(b: &[u8], (w, be): (usize, bool)) -> String {
             }
             Ok(c) => {
                 let c = *c;
+                if !quote && c < 0x80 {
+                    out.push(c as u8 as char);
+                    continue;
+                }
                 let next = chars.get(k + 1).and_then(|x| x.as_ref().ok().copied());
                 match c {
                     0x22 => out.push_str("\\\""),
@@ -199,8 +215,36 @@ fn str_inspect_wide(b: &[u8], (w, be): (usize, bool)) -> String {
             }
         }
     }
-    out.push('"');
+    if quote {
+        out.push('"');
+    }
     out
+}
+/// An overridden inspect can return a string in a different encoding.
+/// Preserve its existing quoting while escaping non-ASCII characters.
+pub fn append_inspect(th: &mut Thread, out: &mut Vec<u8>, value: Value) -> R<()> {
+    let inspected = call(th, value, sym::INSPECT, &[])?;
+    let rendered = to_s(th, inspected)?;
+    let enc = str_enc(rendered);
+    let bytes = &rstr(rendered).s;
+    if enc == inspect_encoding() || bytes.is_ascii() && crate::string::enc_info(enc).ascii {
+        out.extend_from_slice(bytes);
+    } else if let Some(unit) = wide_unit(crate::string::enc_info(enc).name) {
+        out.extend_from_slice(render_wide(bytes, unit, false).as_bytes());
+    } else {
+        let mut i = 0;
+        while i < bytes.len() {
+            let n = crate::string::enc_char_len(enc, bytes, i);
+            if bytes[i] < 0x80 {
+                out.push(bytes[i]);
+            } else {
+                let quoted = str_inspect_bytes(&bytes[i..i + n], enc);
+                out.extend_from_slice(&quoted.as_bytes()[1..quoted.len() - 1]);
+            }
+            i += n;
+        }
+    }
+    Ok(())
 }
 pub fn utf8_len(c: u8) -> usize {
     match c {
@@ -269,6 +313,9 @@ pub fn sym_inspect(sym: Value) -> String {
     if let Some(e) = sym_enc(sym).filter(|&e| e == ENC_BINARY) {
         // a non-UTF-8 symbol: quoted, bytes escaped as in its encoding
         return format!(":{}", str_inspect_bytes(b, e));
+    }
+    if !b.is_ascii() && symbol_encoding(sym) != inspect_encoding() {
+        return format!(":{}", str_inspect_bytes(b, symbol_encoding(sym)));
     }
     if sym_simple(b) {
         format!(":{}", String::from_utf8_lossy(b))

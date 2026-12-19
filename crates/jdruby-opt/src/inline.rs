@@ -204,7 +204,7 @@ fn simple_inst(i: &Inst) -> bool {
             | Inst::Not { .. }
             | Inst::IsNil { .. }
             | Inst::IsType { .. }
-            | Inst::Line(_)
+            | Inst::Line(_) | Inst::Position(_)
             | Inst::Poll
     )
 }
@@ -271,7 +271,7 @@ fn inlinable_y_impl(p: &Program, f: &Function, argc: usize, yield_arity: Option<
                 Inst::BigInt(..) | Inst::Sym(..) | Inst::Str { .. } | Inst::Move { .. } => true,
                 Inst::IvarGet { .. } | Inst::IvarSet { .. } | Inst::GvarGet { .. } | Inst::GvarSet { .. } => true,
                 Inst::ConstGet { .. } | Inst::Array { .. } | Inst::Hash { .. } | Inst::Range { .. } => true,
-                Inst::StrConcat { .. } | Inst::Not { .. } | Inst::IsNil { .. } | Inst::IsType { .. } | Inst::Line(_) | Inst::Poll => true,
+                Inst::StrConcat { .. } | Inst::Not { .. } | Inst::IsNil { .. } | Inst::IsType { .. } | Inst::Line(_) | Inst::Position(_) | Inst::Poll => true,
                 Inst::ArrayPush { .. } | Inst::ArrayConcat { .. } | Inst::Splat { .. } | Inst::StrToSym { .. } => true,
                 Inst::InlineCheck { .. } | Inst::NewCheck { .. } | Inst::NewObj { .. } => true,
                 Inst::IvarGetOf { .. } | Inst::IvarSetOf { .. } | Inst::FramePush { .. } | Inst::FrameSet { .. } => true,
@@ -327,7 +327,7 @@ fn quiet_ctor_skip(f: &Function, skip: &[usize]) -> bool {
                         | Inst::Int(..)
                         | Inst::Float(..)
                         | Inst::Sym(..)
-                        | Inst::Line(_)
+                        | Inst::Line(_) | Inst::Position(_)
                         | Inst::Poll
                         | Inst::Array { .. }
                         | Inst::SelfVal(_)
@@ -593,7 +593,7 @@ fn inline_into(p: &mut Program, fi: usize, d: &Defs, budget: &mut usize) {
                             Inst::IvarGet { dst: x, name } => i = Inst::IvarGetOf { dst: base + *x, obj: sr, name: *name },
                             Inst::IvarSet { name, src } => i = Inst::IvarSetOf { obj: sr, name: *name, src: base + *src },
                             // no frame of its own: must not touch the caller's line
-                            Inst::Poll | Inst::Line(_) if is_new => continue,
+                            Inst::Poll | Inst::Line(_) | Inst::Position(_) if is_new => continue,
                             _ => {
                                 i.map_regs(&mut |r| base + r);
                                 match &mut i {

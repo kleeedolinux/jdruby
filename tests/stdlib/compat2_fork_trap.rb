@@ -1,17 +1,24 @@
 # A Signal.trap handler installed in a forked child runs there (the dispatcher must
 # survive fork; ruby/spec core/process/wait "doesn't block ... WNOHANG").
 Signal.trap("USR1") { }
+# TERM may arrive before the readiness write has released its IO lock.
+# Avoid reentering the same stream from the signal handler.
+ready_r, ready_w = IO.pipe
 r, w = IO.pipe
 pid = fork do
+  ready_r.close
   r.close
   Signal.trap("TERM") { w << "term\n"; w.close; exit!(0) }
-  w << "ready\n"
+  ready_w << "ready\n"
   sleep
 end
+ready_w.close
 w.close
-p r.gets
+p ready_r.gets
+ready_r.close
 Process.kill("TERM", pid)
 p r.gets
+r.close
 Process.wait(pid)
 p $?.success?
 # handlers run on the main thread; an exception from one is raised there

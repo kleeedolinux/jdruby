@@ -109,6 +109,9 @@ fn k_p(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
         out.push(b'\n');
     }
     write_out(th, &out)?;
+    if let Some(io) = crate::io::io(gvar_raw("$stdout")) {
+        io.flush().map_err(|e| crate::exception::raise_errno_at(th, e, "", "<STDOUT>"))?;
+    }
     Ok(match a.len() {
         0 => Value::NIL,
         1 => a[0],
@@ -566,7 +569,9 @@ fn k_lambda(th: &mut Thread, _s: Value, _a: &[Value], b: Value) -> R {
     if rproc(b).lambda {
         return Ok(b);
     }
-    // a literal block becomes a lambda; an existing proc stays a proc (with a warning in CRuby)
+    if rproc(b).forwarded {
+        return Err(th.arg_error("the lambda method requires a literal block"));
+    }
     let p = proc_dup(b);
     rproc(p).lambda = true;
     Ok(p)
@@ -714,7 +719,7 @@ fn k_require(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 }
 /// Built-in replacement of a C extension, registered in `vm().builtin_features`
 /// under "<name>.so" and recorded as "<name>.so" in `$LOADED_FEATURES` (see lib/README.md).
-fn builtin_so(th: &mut Thread, key: &str, f: fn(&mut Thread) -> R<()>) -> R {
+pub(crate) fn builtin_so(th: &mut Thread, key: &str, f: fn(&mut Thread) -> R<()>) -> R {
     let lf = gvar_raw("$LOADED_FEATURES");
     if is_array(lf) && ary(lf).iter().any(|&x| is_string(x) && str_bytes(x) == key.as_bytes()) {
         return Ok(Value::FALSE);
@@ -745,34 +750,17 @@ fn k_require_relative(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 fn k_load(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     // CRuby: #to_path, then #to_str; the name is used as given (no extension added)
     let n = path_arg(th, a[0])?;
-    let mut p = if std::path::Path::new(&n).exists() { n.clone() } else { resolve_load_path(&n).unwrap_or(n.clone()) };
-    if !std::path::Path::new(&p).exists() && resolve_load_path(&n).is_none() && !std::path::Path::new(&n).is_absolute() {
-        // rb_get_expanded_load_path: non-String $LOAD_PATH entries via #to_path
-        let lp = gvar_raw("$LOAD_PATH");
-        if is_array(lp) {
-            for d in ary(lp).clone() {
-                if is_string(d) {
-                    continue;
-                }
-                let ds = path_arg(th, d)?;
-                let f = std::path::Path::new(&ds).join(&n);
-                if f.is_file() {
-                    p = canon(&f);
-                    break;
-                }
-            }
-        }
-    }
-    if !std::path::Path::new(&p).exists() {
+    // The working directory fallback comes after the $LOAD_PATH search.
+    let p = resolve_load_path_for(th, &n)?.unwrap_or_else(|| n.clone());
+    let embedded = jdruby_runtime::vfs::get(&p);
+    if embedded.is_none() && !std::path::Path::new(&p).is_file() {
         let e = exc_new(vm().c.load_error, &format!("cannot load such file -- {}", n));
         ivar_set_raw(e, intern("@path"), str_from(n.clone()));
         return Err(raise_value(th, e));
     }
     let wrap = arg(a, 1);
-    // while Coverage measures, keep the loader path (it reports the file to Coverage;
-    // the wrapped path compiles through eval, which Coverage does not see)
-    let measuring = jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed);
-    if wrap.truthy() && !measuring {
+    if wrap.truthy() {
+        register_source_path(&p);
         // load(file, wrap): run under an anonymous (or the given) module as cref, self a
         // clone of main extended with it; top-level methods become the module's
         let m = if is_class_or_module(wrap) && !is_class(wrap) { wrap } else { module_new() };
@@ -781,12 +769,19 @@ fn k_load(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
         let main = vm().main_obj;
         let me = call_str(th, main, "clone", &[])?;
         root(me);
+        ivar_set_raw(me, intern("__jd_main_wrap"), m);
         call_str(th, me, "extend", &[m])?;
-        let src = match std::fs::read(&p) {
-            Ok(b) => str_from_vec(b, ENC_UTF8),
+        let src = match embedded.map_or_else(|| std::fs::read(&p), |s| Ok(s.to_vec())) {
+            Ok(b) => b,
             Err(e) => return Err(th.raise(vm().c.load_error, format!("cannot load such file -- {} ({})", n, e))),
         };
-        root(src);
+        if let Some(load) = COVERAGE_LOAD.get() {
+            let cref = root(cref_new(m, vm().top_cref));
+            rcref(cref).visi = Visi::Private;
+            load(th, &p, &src, me, cref)?;
+            return Ok(Value::TRUE);
+        }
+        let src = root(str_from_vec(src, ENC_UTF8));
         eval_string(th, src, me, Some(m), Value::NIL, Some(str_from(p.clone())), Some(Value::fixnum(1)))?;
         return Ok(Value::TRUE);
     }
@@ -795,7 +790,7 @@ fn k_load(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
 }
 fn k_caller(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     if let Some(bt) = caller_lines_streamed(th, a)? {
-        return Ok(ary_collect(bt.into_iter().map(str_from)));
+        return Ok(ary_collect(bt.into_iter().map(|l| str_from(l.line))));
     }
     let all = backtrace(th, 1);
     let Some((start, n)) = caller_range(th, a, all.len())? else { return Ok(Value::NIL) };
@@ -977,6 +972,14 @@ pub fn loc_parts(line: &str) -> (&str, i64, &str) {
     let label = rest.strip_prefix("in ").map(|l| l.trim_matches('\'').trim_matches('`')).unwrap_or("");
     (path, lno.parse().unwrap_or(0), label)
 }
+pub fn location_from_record(record: &TraceLine) -> Value {
+    let _g = root_scope();
+    let loc = root(location_new(&record.line));
+    if record.evaluated {
+        ivar_set_raw(loc, evaluated_line_key(), Value::TRUE);
+    }
+    loc
+}
 pub fn location_new(line: &str) -> Value {
     let c = loc_class();
     if !loc_ivars() {
@@ -1069,7 +1072,7 @@ pub fn caller_range(th: &mut Thread, a: &[Value], total: usize) -> R<Option<(usi
 /// `caller_locations(1, 1)` constantly; the full backtrace with a lossy
 /// file-name conversion per frame was ~2% of boot). None = take the full path
 /// (Range argument, or no line at all, which may mean nil).
-fn caller_lines_streamed(th: &mut Thread, a: &[Value]) -> R<Option<Vec<String>>> {
+fn caller_lines_streamed(th: &mut Thread, a: &[Value]) -> R<Option<Vec<TraceLine>>> {
     if a.len() > 2 || a.first().is_some_and(|v| !v.is_fixnum()) || a.get(1).is_some_and(|v| !v.is_fixnum() && !v.is_nil()) {
         return Ok(None);
     }
@@ -1081,7 +1084,7 @@ fn caller_lines_streamed(th: &mut Thread, a: &[Value]) -> R<Option<Vec<String>>>
     let mut out = Vec::new();
     let mut left = n as u64;
     if left > 0 {
-        let _: Result<(), ()> = jdruby_runtime::exc::backtrace_each(th, 1 + start as usize, |l| {
+        let _: Result<(), ()> = backtrace_walk(th.head.frame, 1 + start as usize, |l| {
             out.push(l);
             left -= 1;
             Ok(left > 0)
@@ -1094,21 +1097,39 @@ fn k_caller_locations(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
         let _g = root_scope();
         let out = root(ary_new(vec![]));
         for l in bt {
-            let loc = location_new(&l);
+            let loc = location_from_record(&l);
             ary_push(out, loc);
         }
         return Ok(out);
     }
-    let all = backtrace(th, 1);
+    let all = backtrace_records(th.head.frame, 1);
     let Some((start, n)) = caller_range(th, a, all.len())? else { return Ok(Value::NIL) };
-    let bt: Vec<String> = all.into_iter().skip(start).collect();
     let _g = root_scope();
     let out = root(ary_new(vec![]));
-    for l in bt.into_iter().take(n) {
-        let loc = location_new(&l);
+    for l in all.iter().skip(start).take(n) {
+        let loc = location_from_record(l);
         ary_push(out, loc);
     }
     Ok(out)
+}
+fn loc_base_label(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
+    let value = loc_get(s, 2);
+    if !is_string(value) {
+        return Ok(value);
+    }
+    let label = str_lossy(value);
+    let mut base = label.as_str();
+    while let Some((prefix, rest)) = base.split_once(" in ") {
+        if matches!(prefix, "block" | "rescue" | "ensure") || prefix.starts_with("block (") && prefix.ends_with(" levels)") {
+            base = rest;
+        } else {
+            break;
+        }
+    }
+    if !base.starts_with('<') {
+        base = base.rsplit(['#', '.']).next().unwrap_or(base);
+    }
+    Ok(str_from(base))
 }
 pub fn init_location() {
     let _ = call(main_thread(), vm().c.object, intern("autoload"), &[intern("TracePoint"), str_from("jdruby/tracepoint")]);
@@ -1116,48 +1137,50 @@ pub fn init_location() {
     if let Ok(io) = call(main_thread(), vm().c.object, intern("const_get"), &[intern("IO")]) {
         let _ = call(main_thread(), io, intern("autoload"), &[intern("Buffer"), str_from("jdruby/io_buffer")]);
     }
-    // Ractor#send(obj, move: true) (lib/jdruby/ractor.rb): after the copy is sent, the
-    // sender's object becomes a Ractor::MovedObject (every method raises MovedError)
-    def_s(vm().c.object_space, "__jd_move", 2, |_, _, a, _| {
-        let (v, cls) = (a[0], a[1]);
-        if v.is_heap() && !is_module(v) && hdr(v).class != cls {
-            hdr(v).class = cls;
-            wb(v, cls);
-            jdruby_gc::fl_clear(v, FL_SINGLETON);
-            vm().hier_serial += 1;
-            vm().method_serial += 1;
+    // Count physical and executable lines from the same read of the file.
+    def_s(vm().c.object_space, "__coverage_line_stub", 1, |th, _, a, _| {
+        let path = crate::io::path_arg(th, a[0])?;
+        let Some(hook) = EXEC_LINES_HOOK.get() else {
+            return Err(th.raise(vm().c.not_implemented_error, "no compiler hook"));
+        };
+        let disk;
+        let src = if let Some(bytes) = jdruby_runtime::vfs::get(&path) {
+            bytes
+        } else {
+            disk = std::fs::read(&path).map_err(|e| crate::exception::raise_errno_at(th, e.raw_os_error().unwrap_or(0), "rb_sysopen", &path))?;
+            &disk
+        };
+        let executable = hook(src, &path).map_err(|msg| th.raise(vm().c.syntax_error, msg))?;
+        let mut lines = vec![Value::NIL; src.split_inclusive(|&b| b == b'\n').count()];
+        for n in executable {
+            if let Some(line) = lines.get_mut(n as usize - 1) {
+                *line = Value::fixnum(0);
+            }
         }
-        Ok(v)
-    });
-    // Coverage (lib/coverage.rb) switches the loader's script-loaded hook on/off
-    def_s(vm().c.object_space, "__coverage_hook=", 1, |_, _, a, _| {
-        jdruby_runtime::entry::COVERAGE_ON.store(a[0].truthy(), std::sync::atomic::Ordering::Relaxed);
-        Ok(a[0])
-    });
-    // Coverage.line_stub (lib/jdruby/coverage.rb): executable lines of a file without
-    // running it (CRuby: the iseq trace points of compile_file)
-    def_s(vm().c.object_space, "__executable_lines", 1, |th, _, a, _| {
-        let path = expect_string(th, a[0])?;
-        let src = std::fs::read(&path).map_err(|e| th.raise(vm().c.runtime_error, format!("{}: {}", path, e)))?;
-        match unsafe { jdruby_runtime::entry::EXEC_LINES_HOOK }.and_then(|h| h(&src, &path)) {
-            Some(ls) => Ok(ary_new(ls.into_iter().map(|l| Value::fixnum(l as i64)).collect())),
-            None => Ok(Value::NIL),
-        }
+        Ok(ary_new(lines))
     });
     // Encoding::Converter is pure Ruby too (lib/jdruby/encoding_converter.rb).
     if let Ok(enc) = call(main_thread(), vm().c.object, intern("const_get"), &[intern("Encoding")]) {
         let _ = call(main_thread(), enc, intern("autoload"), &[intern("Converter"), str_from("jdruby/encoding_converter")]);
     }
     let tc = vm().c.thread;
-    let bt = define_module_under(tc, "Backtrace");
+    let bt = define_class_under(tc, "Backtrace", vm().c.object);
+    undef_method(singleton_class_of(bt).unwrap(), sym::NEW);
+    def_s(bt, "limit", 0, |_, _, _, _| Ok(fix(backtrace_limit() as i64)));
     let loc = define_class_under(bt, "Location", vm().c.object);
     undef_method(singleton_class_of(loc).unwrap(), sym::NEW);
     for (n, f) in [
         ("path", (|_, s, _, _| Ok(loc_get(s, 0))) as RFn),
-        ("absolute_path", |_, s, _, _| { let p = loc_get(s, 0); if !is_string(p) { return Ok(Value::NIL); } let ps = str_lossy(p); if ps.starts_with('-') || ps.starts_with('(') || ps.starts_with('<') { return Ok(Value::NIL); } Ok(str_from(crate::io::expand_path(&ps, None))) }),
+        ("absolute_path", |_, s, _, _| {
+            if ivar_get(s, evaluated_line_key()).truthy() {
+                return Ok(Value::NIL);
+            }
+            let path = loc_get(s, 0);
+            Ok(if is_string(path) { source_realpath(&str_lossy(path)).map_or(Value::NIL, str_from) } else { Value::NIL })
+        }),
         ("lineno", |_, s, _, _| Ok(loc_get(s, 1))),
         ("label", |_, s, _, _| Ok(loc_get(s, 2))),
-        ("base_label", |_, s, _, _| { let l = loc_get(s, 2); if !is_string(l) { return Ok(l); } let l = str_lossy(l); let l = l.rsplit(['#', '.']).next().unwrap_or(&l).to_string(); let l = l.trim_start_matches("block in ").trim_start_matches("rescue in ").trim_start_matches("ensure in ").to_string(); Ok(str_from(l)) }),
+        ("base_label", loc_base_label),
         ("to_s", |_, s, _, _| Ok(loc_get(s, 3))),
         ("inspect", |th, s, _, _| { let t = loc_get(s, 3); call_str(th, t, "inspect", &[]) }),
     ] {
@@ -1170,7 +1193,9 @@ pub fn init_location() {
     macro_rules! ft_fns {
         ($($n:literal),*) => { $( def_mf(ft, $n, -1, |th, _, a, _| { let f = vm().c.file; call(th, f, intern($n), a) }); )* };
     }
-    ft_fns!("exist?", "file?", "directory?", "symlink?", "pipe?", "socket?", "blockdev?", "chardev?", "zero?", "empty?", "size?", "size", "readable?", "readable_real?", "writable?", "writable_real?", "executable?", "executable_real?", "world_readable?", "world_writable?", "setuid?", "setgid?", "sticky?", "owned?", "grpowned?", "identical?");
+    ft_fns!("exist?", "file?", "directory?", "symlink?", "pipe?", "socket?", "blockdev?", "chardev?", "empty?", "size?", "size", "readable?", "readable_real?", "writable?", "writable_real?", "executable?", "executable_real?", "world_readable?", "world_writable?", "setuid?", "setgid?", "sticky?", "owned?", "grpowned?", "identical?");
+    def_alias(ft, "zero?", "empty?");
+    def_alias(singleton_class_of(ft).unwrap(), "zero?", "empty?");
     // English.rb aliases ($PREMATCH etc.) need real globals behind the back-refs
     gvar_define("$&", Value::NIL, Some(|th| { let m = last_match(th); if m.is_nil() { return Ok(m); } call_str(th, m, "[]", &[fix(0)]) }), None);
     gvar_define("$`", Value::NIL, Some(|th| { let m = last_match(th); if m.is_nil() { return Ok(m); } call_str(th, m, "pre_match", &[]) }), None);
@@ -1240,11 +1265,17 @@ fn k_srand(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 
 // ---- object identity / copying ----------------------------------------------------------
 pub fn obj_dup(th: &mut Thread, v: Value) -> R {
-    obj_copy(th, v, None)
+    obj_copy(th, v, None, false)
+}
+/// Ractor move relocates an existing object. It must not run user
+/// initialize_clone/initialize_copy hooks or change the frozen state.
+pub(crate) fn obj_for_move(th: &mut Thread, v: Value) -> R {
+    let n = obj_copy(th, v, Some(None), true)?;
+    Ok(if is_frozen(v) { freeze(n) } else { n })
 }
 /// dup (clone = None) or clone (Some(freeze: kwarg)) of `v`: the copy, then
 /// initialize_dup or initialize_clone.
-fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
+fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>, moving: bool) -> R {
     if !v.is_heap() || is_bignum(v) || is_float(v) || is_kind(v, Kind::Method) && false {
         return Ok(v);
     }
@@ -1286,7 +1317,17 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
             wb(n, cls);
             n
         }
-        k if k == Kind::Class as u8 || k == Kind::Module as u8 => return crate::module::module_dup(th, v),
+        k if k == Kind::Class as u8 || k == Kind::Module as u8 => {
+            let n = crate::module::module_dup(th, v)?;
+            crate::misc::fin::copy(n, v);
+            return Ok(n);
+        }
+        k if k == Kind::Object as u8 && is_a(v, vm().c.thread) => {
+            return Err(th.type_error(format!("allocator undefined for {}", class_name(cls))));
+        }
+        // A Fiber copy has no execution stack. Ordinary ivars are copied
+        // below, but neither the coroutine nor its thread can be reused.
+        k if k == Kind::Fiber as u8 => coro_alloc(cls),
         k if k == Kind::Object as u8 || k == Kind::Exception as u8 => new_object_kind(cls, if k == Kind::Exception as u8 { Kind::Exception } else { Kind::Object }),
         // (yj9: inline or boxed payload)
         k => match jdruby_runtime::obj::typed_dup(v, cls) {
@@ -1302,7 +1343,17 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
             }
         },
     };
-    ivar_copy(n, v);
+    if is_kind(v, Kind::Fiber) || is_kind(v, Kind::Object) && crate::conc::sync_class(cls) {
+        for (name, value) in ivar_list(v) {
+            ivar_set_raw(n, name, value);
+        }
+    } else {
+        ivar_copy(n, v);
+    }
+    // String#dup takes CRuby's data-only path for a plain String.
+    if !(clone.is_none() && cls == vm().c.string && hdr(v).flags & (FL_EXIVAR | FL_SINGLETON) == 0) {
+        crate::misc::fin::copy(n, v);
+    }
     // rb_obj_clone: the singleton class is copied before initialize_clone/_copy runs,
     // so the copy's initialize_copy sees singleton methods and extended modules (compat5)
     if clone.is_some() && hdr(v).flags & FL_SINGLETON != 0 && !is_class_or_module(v) {
@@ -1331,6 +1382,9 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
         remember_obj(nsc);
         vm().hier_serial += 1;
         vm().method_serial += 1;
+    }
+    if moving {
+        return Ok(n);
     }
     // rb_obj_dup: initialize_dup (whose default calls initialize_copy); clone uses
     // initialize_clone instead (k_clone)
@@ -1400,7 +1454,7 @@ fn obj_copy(th: &mut Thread, v: Value, clone: Option<Option<Value>>) -> R {
 fn k_dup(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     obj_dup(th, s)
 }
-fn k_clone(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+pub(crate) fn k_clone(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (_, kw) = kwargs(th, a);
     let fr = kw_get(th, kw, "freeze")?;
     if let Some(v) = fr {
@@ -1420,7 +1474,7 @@ fn k_clone(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if chill != 0 {
         jdruby_gc::fl_clear(s, chill);
     }
-    let n = obj_copy(th, s, Some(fr));
+    let n = obj_copy(th, s, Some(fr), false);
     if chill != 0 {
         jdruby_gc::fl_set(s, chill);
     }
@@ -1556,16 +1610,13 @@ fn k_untrace_var(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     Ok(removed)
 }
 fn k_singleton_class(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    if is_bignum(s) || is_float(s) {
-        return Err(th.type_error("can't define singleton"));
-    }
     // compat11: a deduplicated (fstring) String has no singleton class
     if is_string(s) && is_frozen(s) && jdruby_runtime::entry::is_fstring(s) {
         return Err(th.type_error("can't define singleton"));
     }
     // a singleton class of a chilled String unchills it (CRuby chilled_string_warn)
     crate::string::unchill(th, s)?;
-    singleton_class(th, s)
+    exposed_singleton_class(th, s)
 }
 fn k_is_a(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     if !is_class_or_module(a[0]) {
@@ -1577,7 +1628,7 @@ fn k_is_a(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 /// runtime-internal objects).
 fn os_visible(v: Value) -> bool {
     let c = hdr(v).class;
-    c.0 != 0 && !c.is_nil()
+    c.is_heap() && !(is_class(v) && cdata(v).singleton && is_class(cdata(v).attached) && hdr(v).flags & FL_SINGLETON == 0)
 }
 /// ObjectSpace.each_object([mod]) { |obj| } -> count; no block: an enumerator.
 pub fn os_each_object(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
@@ -1593,11 +1644,13 @@ pub fn os_each_object(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     if b.is_nil() {
         return crate::enumerator::make_enum(th, s, intern("each_object"), a.to_vec(), Value::NIL);
     }
-    let objs = heap_objects(|v| os_visible(v) && m.is_none_or(|m| is_a(v, m)));
     let _g = root_scope();
-    root_all(&objs);
+    let objs = heap_objects(|v| os_visible(v) && m.is_none_or(|m| is_a(v, m)));
     let mut n = 0i64;
     for v in objs {
+        if ractor_seen() && !crate::conc::ractor_shareable(v) {
+            continue;
+        }
         yield1(th, b, v)?;
         n += 1;
     }
@@ -1605,17 +1658,9 @@ pub fn os_each_object(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 }
 /// ObjectSpace.count_objects([hash]) -> {TOTAL:, FREE:, T_OBJECT:, ...}
 pub fn os_count_objects(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-    let h = match a.first() {
-        Some(&x) if is_hash(x) => x,
-        Some(_) => return Err(th.type_error("non-hash given")),
-        None => hash_new(),
-    };
-    let mut counts = [0i64; KIND_COUNT];
-    let objs = heap_objects(|v| {
-        counts[(hdr(v).kind_bits() as usize).min(KIND_COUNT - 1)] += 1;
-        false
-    });
-    drop(objs);
+    let _g = root_scope();
+    let h = root(crate::objspace::count_result(th, a)?);
+    let counts = heap_kind_counts();
     let total: i64 = counts.iter().sum();
     let name = |k: usize| -> Option<&'static str> {
         Some(match k {
@@ -1767,12 +1812,6 @@ fn k_public_send(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         return Err(th.arg_error("no method name given"));
     }
     let name = expect_sym(th, a[0])?;
-    // public_send refuses protected methods too, whoever the caller is
-    if let Some(m) = find_method(class_of(s), name) {
-        if rme(m).visi == Visi::Protected {
-            return Err(raise_no_method(th, s, name, false, Some(Visi::Protected)));
-        }
-    }
     call_public(th, s, name, &a[1..], b, kw)
 }
 fn k_respond_to(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -1780,6 +1819,7 @@ fn k_respond_to(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let name = expect_sym(th, a[0])?;
     let priv_ = arg(a, 1).truthy();
     let found = match crate::proc_::find_method_at_caller(th, class_of(s), name) {
+        Some(m) if !method_implemented(m) => return Ok(Value::FALSE),
         Some(m) => priv_ || rme(m).visi == Visi::Public,
         None => false,
     };
@@ -1891,23 +1931,16 @@ fn check_ivar_name(th: &mut Thread, recv: Value, v: Value) -> R {
 }
 fn k_ivar_get(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = check_ivar_name(th, s, a[0])?;
-    ivar_iso(th, s, n)?;
+    ractor_ivar_check(th, s, n)?;
     let v = ivar_get(s, n);
     if is_class_or_module(s) && jdruby_runtime::vm::ractor_seen() {
         jdruby_runtime::vm::ractor_iso_check(th, 3, s, n, v)?;
     }
     Ok(v)
 }
-/// compat12: ivars of a shareable unfrozen object (a Ractor) from a non-main Ractor
-fn ivar_iso(th: &mut Thread, s: Value, n: Value) -> R<()> {
-    if jdruby_runtime::vm::ractor_seen() && s.is_heap() && !is_frozen(s) && !is_class_or_module(s) {
-        jdruby_runtime::vm::ractor_iso_check(th, 4, s, n, s)?;
-    }
-    Ok(())
-}
 fn k_ivar_set(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = check_ivar_name(th, s, a[0])?;
-    ivar_iso(th, s, n)?;
+    ractor_ivar_check(th, s, n)?;
     if !is_frozen(s) {
         crate::string::unchill(th, s)?;
     }
@@ -1923,6 +1956,7 @@ fn k_ivars(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
 }
 fn k_remove_ivar(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let n = check_ivar_name(th, s, a[0])?;
+    ractor_ivar_check(th, s, n)?;
     check_frozen(th, s)?;
     match ivar_remove(s, n) {
         Some(v) => Ok(v),
@@ -1941,8 +1975,8 @@ pub fn eval_string(th: &mut Thread, src: Value, self_: Value, klass: Option<Valu
     let enc = str_enc(src);
     if enc != ENC_UTF8 {
         let name = if enc == ENC_BINARY { "binary" } else { crate::string::enc_info(enc).name };
-        let first = code.split(|&c| c == b'\n').next().unwrap_or(&[]);
-        let has_magic = first.starts_with(b"#") && (first.windows(6).any(|w| w == b"coding") || first.starts_with(b"#!"));
+        let first = code.split(|&c| c == b'\n').next().unwrap_or(&[]).trim_ascii_start();
+        let has_magic = first.starts_with(b"#") && (first.windows(6).any(|w| w.eq_ignore_ascii_case(b"coding")) || first.starts_with(b"#!"));
         if !has_magic && !name.starts_with("UTF-16") && !name.starts_with("UTF-32") {
             let mut v = format!("# encoding: {name}\n").into_bytes();
             v.extend_from_slice(&code);
@@ -1950,6 +1984,7 @@ pub fn eval_string(th: &mut Thread, src: Value, self_: Value, klass: Option<Valu
             line_adj = 1;
         }
     }
+    let anonymous = !file.is_some_and(|f| !f.is_nil());
     let file = match file {
         Some(f) if !f.is_nil() => expect_string(th, f)?,
         _ => {
@@ -1965,12 +2000,11 @@ pub fn eval_string(th: &mut Thread, src: Value, self_: Value, klass: Option<Valu
     let Some(hook) = vm().hooks.eval else {
         return Err(th.raise(vm().c.not_implemented_error, "eval is not available (no compiler hook)"));
     };
-    if !binding.is_nil() {
-        crate::proc_::EVAL_BINDINGS.with(|s| s.borrow_mut().push(binding));
-        let r = eval_string_in(th, hook, &code, &file, line, self_, klass, binding);
-        crate::proc_::EVAL_BINDINGS.with(|s| s.borrow_mut().pop());
-        return r;
-    }
+    let hook = if anonymous && COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        COVERAGE_ANON_EVAL.get().copied().unwrap_or(hook)
+    } else {
+        hook
+    };
     eval_string_in(th, hook, &code, &file, line, self_, klass, binding)
 }
 #[allow(clippy::too_many_arguments)]
@@ -1982,6 +2016,7 @@ fn eval_string_in(th: &mut Thread, hook: EvalFn, code: &[u8], file: &str, line: 
             let parent = cref_of(caller_frame(th));
             let c = cref_new(k, parent);
             rcref(c).dynamic = true;
+            rcref(c).eval_receiver = cdata(k).singleton && !is_class_or_module(self_);
             let prev = th.head.frame;
             let mut fr = Frame { prev, self_, data: c, blk: Value::NIL, env: Value::NIL, meta: std::ptr::null(), line: 0, flags: 0, specials: Value::NIL };
             th.head.frame = &mut fr;
@@ -2003,22 +2038,8 @@ fn k_eval(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     // with the RECEIVER as self (CRuby eval_string_with_cref(self, ...): Kernel.eval("self")
     // is Kernel; compat7 core/kernel/eval_spec)
     let given = !binding.is_nil();
-    let binding = if binding.is_nil() { crate::proc_::make_binding(th, caller_frame(th))? } else { binding };
+    let binding = if binding.is_nil() { binding_of_frame(caller_frame(th)) } else { binding };
     let self_ = if given { match binding_payload(binding) { Some(b) => b.self_, None => self_ } } else if s == vm().c.kernel { s } else { match binding_payload(binding) { Some(b) => b.self_, None => self_ } };
-    // compat9: Coverage.start(eval: true) also measures eval'd code given a file name
-    if jdruby_runtime::entry::COVERAGE_ON.load(std::sync::atomic::Ordering::Relaxed) && is_string(a[0]) && a.len() >= 3 && is_string(a[2]) {
-        if let Some(cov) = const_get_own(vm().c.object, intern("Coverage")) {
-            let file = str_lossy(a[2]);
-            let first = if a.len() >= 4 && a[3].is_fixnum() { a[3].as_fixnum() } else { 1 };
-            let hook = unsafe { jdruby_runtime::entry::EXEC_LINES_HOOK };
-            if let Some(lines) = hook.and_then(|h| h(&rstr(a[0]).s.clone(), &file)) {
-                let _g = root_scope();
-                let ls = root(ary_new(lines.iter().map(|&l| Value::fixnum(l as i64 + first - 1)).collect()));
-                let p = root(str_from(file));
-                call_str(th, cov, "__eval_loaded", &[p, ls])?;
-            }
-        }
-    }
     eval_string(th, a[0], self_, None, binding, argo(a, 2), argo(a, 3))
 }
 /// `-n`/`-p` Kernel#chomp/chop/sub/gsub: `$_ = $_.op(*a)` on the caller's `$_`
@@ -2034,12 +2055,13 @@ fn loop_line_op(th: &mut Thread, op: &str, a: &[Value], b: Value) -> R {
 }
 fn def_mf_private(k: Value, name: &str, arity: i32, f: RFn) {
     def_private(k, name, arity, f);
+    def_s(k, name, arity, f);
 }
 /// The caller's binding with `self` replaced and no cref of its own: string
 /// class_eval/module_eval/instance_eval see the caller's local variables (CRuby
 /// eval_under uses the caller's scope; faraday's Options.memoized reads `key`).
 pub fn caller_binding_as(th: &mut Thread, self_: Value) -> R {
-    let bnd = crate::proc_::make_binding(th, caller_frame(th))?;
+    let bnd = binding_of_frame(caller_frame(th));
     if let Some(p) = binding_payload(bnd) {
         p.self_ = self_;
         p.cref = Value::NIL;
@@ -2157,11 +2179,26 @@ fn k_obj_hash(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 const WARN_CATS: [&str; 4] = ["deprecated", "experimental", "performance", "strict_unused_block"];
 static WARN_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0b10);
 fn warn_cat(th: &mut Thread, v: Value) -> R<usize> {
-    let s = expect_sym(th, v)?;
-    WARN_CATS.iter().position(|c| *c == sym_str(s)).ok_or_else(|| th.arg_error(format!("unknown category: {}", sym_str(s))))
+    if !is_symbol(v) {
+        let kind = match v {
+            Value::NIL => "nil".to_string(),
+            Value::TRUE => "true".to_string(),
+            Value::FALSE => "false".to_string(),
+            _ => class_name(obj_class(v)),
+        };
+        return Err(th.type_error(format!("wrong argument type {kind} (expected Symbol)")));
+    }
+    WARN_CATS.iter().position(|c| *c == sym_str(v)).ok_or_else(|| th.arg_error(format!("unknown category: {}", sym_str(v))))
 }
 pub fn warning_enabled(cat: &str) -> bool {
     WARN_CATS.iter().position(|c| *c == cat).is_some_and(|i| WARN_ON.load(std::sync::atomic::Ordering::Relaxed) & (1 << i) != 0)
+}
+pub fn warning_category(cat: &str) -> bool {
+    WARN_CATS.contains(&cat)
+}
+pub(crate) fn update_unused_block_warnings() {
+    let verbose = gvar_raw("$VERBOSE");
+    enable_unused_block_warnings(!verbose.is_nil() && (verbose.truthy() || warning_enabled("strict_unused_block")));
 }
 /// CRuby rb_warn_deprecated: "<file>:<line>: warning: <msg>" through Warning.warn when
 /// $VERBOSE is not nil and Warning[:deprecated] is on.
@@ -2182,7 +2219,10 @@ pub fn warn_at_caller(th: &mut Thread, msg: &str, verbose_only: bool) -> R<()> {
     Ok(())
 }
 pub fn warn_deprecated(th: &mut Thread, msg: &str) -> R<()> {
-    if gvar_raw("$VERBOSE").is_nil() || !warning_enabled("deprecated") {
+    warn_with_category(th, msg, "deprecated")
+}
+fn warn_with_category(th: &mut Thread, msg: &str, category: &str) -> R<()> {
+    if gvar_raw("$VERBOSE").is_nil() || !warning_enabled(category) {
         return Ok(());
     }
     let bt = backtrace(th, 0);
@@ -2192,13 +2232,13 @@ pub fn warn_deprecated(th: &mut Thread, msg: &str) -> R<()> {
     };
     let m = str_from(format!("{}{}\n", pre, msg));
     let w = vm().c.warning;
-    // rb_warn_deprecated -> rb_warn_category: category: :deprecated unless warn takes 1 arg
+    // rb_warn_category supplies the keyword unless warn takes just one argument.
     let wm = call(th, w, intern("method"), &[intern("warn")])?;
     if call(th, wm, intern("arity"), &[])? == Value::fixnum(1) {
         call(th, w, intern("warn"), &[m])?;
     } else {
         let h = hash_new();
-        hash_set(th, h, intern("category"), intern("deprecated"))?;
+        hash_set(th, h, intern("category"), intern(category))?;
         call_kw(th, w, intern("warn"), &[m, h], Value::NIL, true)?;
     }
     Ok(())
@@ -2210,7 +2250,10 @@ fn warning_warn(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     }
     if let Some(c) = kw_get(th, kw, "category")? {
         if !c.is_nil() {
-            warn_cat(th, c)?;
+            let i = warn_cat(th, c)?;
+            if WARN_ON.load(std::sync::atomic::Ordering::Relaxed) & (1 << i) == 0 {
+                return Ok(Value::NIL);
+            }
         }
     }
     let m = expect_str(th, a[0])?;
@@ -2224,19 +2267,29 @@ fn init_warning() {
     def(sc, "[]=", 2, |th, _, a, _| {
         let i = warn_cat(th, a[0])?;
         if a[1].truthy() { WARN_ON.fetch_or(1 << i, std::sync::atomic::Ordering::Relaxed); } else { WARN_ON.fetch_and(!(1 << i), std::sync::atomic::Ordering::Relaxed); }
+        if WARN_CATS[i] == "performance" && a[1].truthy() {
+            let _ = WARN_REDEFINED.set(|th, cls, name| {
+                let msg = format!("Redefining '{}#{}' disables interpreter and JIT optimizations", class_name(cls), sym_str(name));
+                warn_with_category(th, &msg, "performance")
+            });
+        } else if WARN_CATS[i] == "strict_unused_block" {
+            update_unused_block_warnings();
+        }
         Ok(a[1])
     });
     def(sc, "categories", 0, |_, _, _, _| Ok(ary_collect(WARN_CATS.iter().map(|c| intern(c)))));
     def(w, "warn", -1, warning_warn);
-    def(sc, "warn", -1, warning_warn);
+    let _ = include_module(main_thread(), sc, w);
 }
-fn k_warn(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+fn k_warn(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (a, kw) = kwargs(th, a);
     let uplevel = kw_get(th, kw, "uplevel")?.filter(|v| !v.is_nil());
     let mut category = kw_get(th, kw, "category")?.filter(|v| !v.is_nil());
     if let Some(c) = category {
         // rb_to_symbol_type
-        if !is_symbol(c) && !is_string(c) && respond_to(c, intern("to_sym"), true) {
+        if is_string(c) {
+            category = Some(expect_sym(th, c)?);
+        } else if !is_symbol(c) && respond_to(c, intern("to_sym"), true) {
             category = Some(call_str(th, c, "to_sym", &[])?);
         }
     }
@@ -2255,8 +2308,10 @@ fn k_warn(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
         if n < 0 {
             return Err(th.arg_error(format!("negative level ({})", n)));
         }
-        let bt = backtrace(th, 1 + n as usize);
-        let mut pre = match bt.first() {
+        // Internal Ruby frames (including RubyGems' require wrapper) do
+        // not count toward the requested user-visible level.
+        let bt = backtrace(th, 1);
+        let mut pre = match bt.iter().filter(|l| !l.starts_with("<internal:")).nth(n as usize) {
             Some(l) => format!("{}: warning: ", l.split(":in ").next().unwrap_or(l)),
             None => "warning: ".to_string(),
         }
@@ -2264,8 +2319,13 @@ fn k_warn(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
         pre.extend_from_slice(&out);
         out = pre;
     }
-    let msg = str_from_vec(out, ENC_UTF8);
     let w = vm().c.warning;
+    if s == w {
+        // A Warning#warn override may call super, reaching Kernel#warn.
+        write_err(th, &out)?;
+        return Ok(Value::NIL);
+    }
+    let msg = str_from_vec(out, ENC_UTF8);
     // CRuby rb_warn_category: a Warning.warn whose arity is not 1 also gets category:
     let m = call(th, w, intern("method"), &[intern("warn")])?;
     let ar = call(th, m, intern("arity"), &[])?;
@@ -2319,7 +2379,7 @@ fn k_printf(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         return Ok(Value::NIL);
     }
     let r = k_format(th, s, a, b)?;
-    write_out(th, &rstr(r).s.clone())?;
+    call_str(th, gvar_raw("$stdout"), "write", &[r])?;
     Ok(Value::NIL)
 }
 fn k_binding(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
@@ -2332,7 +2392,7 @@ fn k_binding(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
         }
         fr = unsafe { (*fr).prev };
     }
-    let b = crate::proc_::make_binding(th, fr)?;
+    let b = binding_of_frame(fr);
     if let Some(l) = backtrace(th, 1).into_iter().next() {
         let (path, lno, _) = loc_parts(&l);
         let sl = ary_new(vec![str_from(path), fix(lno)]);
@@ -2341,16 +2401,19 @@ fn k_binding(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
     Ok(b)
 }
 fn k_local_variables(th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
-    let b = crate::proc_::make_binding(th, caller_frame(th))?;
+    let b = binding_of_frame(caller_frame(th));
     call_str(th, b, "local_variables", &[])
 }
-fn k_autoload(th: &mut Thread, _s: Value, a: &[Value], b: Value) -> R {
-    check_args(th, a, 2, 2)?;
+fn autoload_scope(th: &Thread) -> Value {
     // CRuby rb_f_autoload: registered on the caller's cref class (a method body in
     // Class.new / an included module registers there), Object at top level
     let cref = cref_of(caller_frame(th));
     let k = if cref.is_nil() { vm().c.object } else { rcref(cref).klass };
-    let k = if is_class_or_module(k) && !cdata(k).singleton { k } else { vm().c.object };
+    if is_class_or_module(k) && !cdata(k).singleton { k } else { vm().c.object }
+}
+fn k_autoload(th: &mut Thread, _s: Value, a: &[Value], b: Value) -> R {
+    check_args(th, a, 2, 2)?;
+    let k = autoload_scope(th);
     crate::module::m_autoload(th, k, a, b)
 }
 fn k_trap(_th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
@@ -2444,14 +2507,18 @@ fn xor_op(_th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 fn main_to_s(_th: &mut Thread, _s: Value, _a: &[Value], _b: Value) -> R {
     Ok(str_from("main"))
 }
-fn main_include(th: &mut Thread, _s: Value, a: &[Value], b: Value) -> R {
-    let o = vm().c.object;
+fn main_def_target(s: Value) -> Value {
+    let wrapper = ivar_get(s, intern("__jd_main_wrap"));
+    if is_module(wrapper) { wrapper } else { vm().c.object }
+}
+fn main_include(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    let o = main_def_target(s);
     call_blk(th, o, intern("include"), a, b)
 }
-fn main_visibility(th: &mut Thread, _s: Value, a: &[Value], _b: Value, v: Visi) -> R {
-    let o = vm().c.object;
+fn main_visibility(th: &mut Thread, s: Value, a: &[Value], _b: Value, v: Visi) -> R {
+    let o = main_def_target(s);
     if a.is_empty() {
-        let c = cref_of(caller_frame(th));
+        let c = crate::module::visibility_cref(caller_frame(th));
         rcref(c).visi = v;
         return Ok(Value::NIL);
     }
@@ -2650,7 +2717,7 @@ pub fn init() {
         ("putc", 1, |th, _, a, _| { let out = gvar_raw("$stdout"); call_str(th, out, "putc", a)?; Ok(a[0]) }),
         ("global_variables", 0, |_, _, _, _| { let out = ary_new(vec![]); let mut ks: Vec<u64> = vm().globals.keys().copied().collect(); ks.sort(); for k in ks { let v = Value(k); if !sym_str(v).contains('%') { ary_push(out, v); } } Ok(out) }),
         ("autoload", 2, k_autoload),
-        ("autoload?", -1, |th, _, a, b| { let o = vm().c.object; crate::module::m_autoload_p(th, o, a, b) }),
+        ("autoload?", -1, |th, _, a, b| { let k = autoload_scope(th); crate::module::m_autoload_p(th, k, a, b) }),
         ("trap", -1, k_trap),
         ("system", -1, k_system),
         ("`", 1, k_backtick),
@@ -2715,10 +2782,14 @@ fn init_trace() {
         trace_set(m, a[1]);
         Ok(Value::NIL)
     });
-    def_private(k, "__jd_trace_binding", 0, |_, _, _, _| {
-        let fr = trace_frame();
-        Ok(if fr.is_null() { Value::NIL } else { binding_of_frame(fr) })
+    def_private(k, "__jd_trace_points", 0, |_, _, _, _| Ok(trace_state(false)));
+    def_private(k, "__jd_trace_funcs", 0, |_, _, _, _| Ok(trace_state(true)));
+    def_private(k, "__jd_trace_active?", 0, |_, _, _, _| Ok(Value::from_bool(trace_arg(0).is_some())));
+    def_private(k, "__jd_trace_arg", 1, |th, _, a, _| {
+        let i = if a[0].is_fixnum() { a[0].as_fixnum() as usize } else { usize::MAX };
+        trace_arg(i).ok_or_else(|| th.runtime_error("access from outside"))
     });
+    def_private(k, "__jd_trace_binding", 0, |_, _, _, _| Ok(trace_binding()));
     def_private(k, "__jd_trace_proc", 0, |_, _, _, _| {
         let fr = trace_frame();
         Ok(if !fr.is_null() && is_proc(unsafe { (*fr).data }) { block_escape(unsafe { (*fr).data }) } else { Value::NIL })

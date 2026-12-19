@@ -41,6 +41,11 @@ pub fn inst_regs(i: &Inst, out: &mut Vec<Reg>) {
             out.extend([*dst, *src])
         }
         Regexp { dst, src, .. } => out.extend([*dst, *src]),
+        RegexpOnceEnter { dst, .. } => out.push(*dst),
+        RegexpOnceFinish { state, src, .. } => {
+            out.push(*state);
+            out.extend(src);
+        }
         EnvGet { dst, .. } | IvarGet { dst, .. } | GvarGet { dst, .. } | CvarGet { dst, .. } | SpecialGet { dst, .. } => {
             out.push(*dst)
         }
@@ -98,7 +103,7 @@ pub fn inst_regs(i: &Inst, out: &mut Vec<Reg>) {
             out.extend(superclass)
         }
         SingletonClass { dst, obj, .. } => out.extend([*dst, *obj]),
-        Alias { .. } | GvarAlias { .. } | Line(_) | Poll => {}
+        Alias { .. } | GvarAlias { .. } | Line(_) | Position(_) | Poll => {}
         AliasDyn { new, old } => out.extend([*new, *old]),
         Undef { name } => out.push(*name),
         ExcMatch { dst, exc, matcher } => out.extend([*dst, *exc, *matcher]),
@@ -194,9 +199,17 @@ pub fn verify(p: &Program) -> Result<(), Vec<VerifyError>> {
                     }
                     Inst::DefClass { name, body, .. } | Inst::DefModule { name, body, .. } => {
                         syms.push(*name);
-                        fns.push((*body, false))
+                        fns.push((*body, false));
+                        if p.funcs.get(body.0 as usize).is_some_and(|f| f.kind != FuncKind::ClassBody || f.is_singleton_class_body()) {
+                            err(Some(bi), format!("fn{} is not a class or module body", body.0));
+                        }
                     }
-                    Inst::SingletonClass { body, .. } => fns.push((*body, false)),
+                    Inst::SingletonClass { body, .. } => {
+                        fns.push((*body, false));
+                        if p.funcs.get(body.0 as usize).is_some_and(|f| !f.is_singleton_class_body()) {
+                            err(Some(bi), format!("fn{} is not a singleton class body", body.0));
+                        }
+                    }
                     Inst::Alias { new, old } | Inst::GvarAlias { new, old } => syms.extend([*new, *old]),
                     Inst::EnvGet { depth, slot, .. } | Inst::EnvSet { depth, slot, .. } => {
                         // Walk `depth` lexical parents and check the slot exists.
@@ -263,8 +276,11 @@ pub fn verify(p: &Program) -> Result<(), Vec<VerifyError>> {
             if !ok {
                 err(Some(bi), "jump target out of range".into());
             }
-            if let Term::Throw { .. } = b.term {
-                if !matches!(f.kind, FuncKind::Block | FuncKind::Lambda | FuncKind::Eval) {
+            if let Term::Throw { kind, .. } = b.term {
+                // The optimizer can drop an unreachable SingletonClass instruction
+                // while leaving its function in the program.
+                let singleton_return = kind == ThrowKind::Return && f.is_singleton_class_body() && f.parent.is_some();
+                if !matches!(f.kind, FuncKind::Block | FuncKind::Lambda | FuncKind::Eval) && !singleton_return {
                     err(Some(bi), "throw outside a block function".into());
                 }
             }

@@ -63,7 +63,7 @@ pub fn sinkable_arrays(p: &Program, f: &Function) -> HashSet<(usize, usize)> {
             if !once(*dst) || elems.contains(dst) {
                 continue;
             }
-            let next = b.insts[ii + 1..].iter().find(|x| !matches!(x, Inst::Line(_)));
+            let next = b.insts[ii + 1..].iter().find(|x| !matches!(x, Inst::Line(_) | Inst::Position(_)));
             if let Some(Inst::Send { recv, name, args, blk: None, dst: d2, .. }) = next {
                 let nm = p.symbols[name.0 as usize].as_str();
                 if recv == dst && args.is_empty() && d2 != dst && matches!(nm, "size" | "length" | "empty?") {

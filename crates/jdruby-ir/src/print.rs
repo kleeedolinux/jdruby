@@ -120,12 +120,12 @@ pub fn print_inst(p: &Program, i: &Inst) -> String {
         BigInt(d, s) => format!("%{} = bigint {}", d, strlit(p, *s)),
         Float(d, v) => format!("%{} = {:?}", d, v),
         Sym(d, s) => format!("%{} = {}", d, sym(p, *s)),
-        Str { dst, s, binary, frozen } => format!(
+        Str { dst, s, binary, frozen, mutable } => format!(
             "%{} = str {}{}{}",
             dst,
             strlit(p, *s),
             if *binary { " binary" } else { "" },
-            if *frozen { " frozen" } else { "" }
+            if *frozen { " frozen" } else if *mutable { " mutable" } else { "" }
         ),
         Move { dst, src } => format!("%{} = %{}", dst, src),
         EnvGet { dst, depth, slot } => format!("%{} = env[{}][{}]", dst, depth, slot),
@@ -167,6 +167,11 @@ pub fn print_inst(p: &Program, i: &Inst) -> String {
         StrConcat { dst, parts } => format!("%{} = strcat({})", dst, regs(parts)),
         StrToSym { dst, src } => format!("%{} = tosym %{}", dst, src),
         Regexp { dst, src, opts, site } => format!("%{} = regexp %{} opts={} site={}", dst, src, opts, site),
+        RegexpOnceEnter { dst, site } => format!("%{dst} = regexp_once_enter site={site}"),
+        RegexpOnceFinish { state, site, src } => match src {
+            Some(src) => format!("regexp_once_finish %{state}, %{src} site={site}"),
+            None => format!("regexp_once_abort %{state} site={site}"),
+        },
         DefMethod { dst, name, func } => format!("%{} = def {} fn{}", dst, sym(p, *name), func.0),
         DefSingletonMethod { dst, recv, name, func } => format!("%{} = defs %{}.{} fn{}", dst, recv, sym(p, *name), func.0),
         DefClass { dst, base: b, name, superclass, body } => format!(
@@ -208,6 +213,7 @@ pub fn print_inst(p: &Program, i: &Inst) -> String {
         IsNil { dst, src } => format!("%{} = isnil %{}", dst, src),
         IsType { dst, src, ty } => format!("%{} = istype %{} {:?}", dst, src, ty),
         Line(l) => format!("line {}", l),
+        Position(l) => format!("position {}", l),
         Poll => "poll".into(),
         InlineCheck { dst, recv, name, callee, fcall, .. } => {
             format!("%{} = inline_check %{}.{} {:?}{}", dst, recv, sym(p, *name), callee, if *fcall { " fcall" } else { "" })

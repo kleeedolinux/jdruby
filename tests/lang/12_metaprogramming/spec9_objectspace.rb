@@ -18,6 +18,15 @@ rescue TypeError => e
 end
 h = ObjectSpace.count_objects
 p h[:TOTAL].is_a?(Integer), h[:T_STRING].is_a?(Integer), h.keys.first(2)
-h2 = {}
+h2 = {stale: -1, "previous" => "old", T_ARRAY: nil}
 p ObjectSpace.count_objects(h2).equal?(h2)
+p h2[:stale], h2["previous"], h2[:T_ARRAY] >= 1
+p h2[:TOTAL] == h2.values.sum - h2[:TOTAL]
+[[nil], [{}, 1], [{a: 1}.freeze]].each do |args|
+  begin
+    ObjectSpace.count_objects(*args)
+  rescue => e
+    p e.class
+  end
+end
 p klasses.size

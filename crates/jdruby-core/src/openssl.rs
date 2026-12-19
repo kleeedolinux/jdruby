@@ -1,7 +1,6 @@
 //! "openssl.so" subset: OpenSSL::Digest, OpenSSL::HMAC, OpenSSL::Random and
 //! OpenSSL::PKCS5/KDF.pbkdf2_hmac on the RustCrypto hashers of digest.rs (no
-//! system OpenSSL). OpenSSL::SSL is not defined, so RubyGems / net/http see
-//! "no SSL". The Ruby side is jdruby's lib/openssl.rb.
+//! system OpenSSL). The Ruby wrapper in lib/openssl.rb also uses tls.rs.
 #[path = "openssl_pk.rs"]
 mod pk;
 #[path = "openssl_rsa.rs"]
@@ -483,4 +482,10 @@ fn define_cipher(m: Value) {
 
 pub fn init() {
     vm().builtin_features.insert("openssl.so".into(), define);
+    // Bootsnap may resolve a bare openssl.so to a separate gem's absolute
+    // path before Kernel#require runs. Always pair our wrapper with its
+    // own primitives and share the canonical loaded feature in both orders.
+    vm().builtin_features.insert("jdruby/openssl_native.so".into(), |th| {
+        crate::kernel::builtin_so(th, "openssl.so", define).map(|_| ())
+    });
 }

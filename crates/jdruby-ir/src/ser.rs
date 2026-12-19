@@ -8,7 +8,7 @@ use crate::*;
 
 /// Bump whenever any IR type changes shape (old cache entries are then
 /// ignored; the cache key also holds the jdruby binary's identity).
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 14;
 const MAGIC: &[u8; 4] = b"JDH1";
 
 pub struct W(pub Vec<u8>);
@@ -260,7 +260,7 @@ ser_enum!(Inst {
     5 => BigInt(a, b),
     6 => Float(a, b),
     7 => Sym(a, b),
-    8 => Str { dst, s, binary, frozen },
+    8 => Str { dst, s, binary, frozen, mutable },
     9 => Move { dst, src },
     10 => EnvGet { dst, depth, slot },
     11 => EnvSet { depth, slot, src },
@@ -317,6 +317,9 @@ ser_enum!(Inst {
     62 => IvarSetOf { obj, name, src },
     63 => FramePush { slot, func, recv, data },
     64 => FrameSet { slot },
+    65 => RegexpOnceEnter { dst, site },
+    66 => RegexpOnceFinish { state, site, src },
+    67 => Position(a),
 });
 
 impl Ser for CallFlags {
@@ -358,6 +361,8 @@ impl Ser for Params {
         self.no_kwargs.enc(w);
         self.forward_all.enc(w);
         self.autosplat.enc(w);
+        self.dynamic_lambda.enc(w);
+        self.uses_block.enc(w);
         self.names.enc(w)
     }
     fn dec(r: &mut Rd) -> Option<Self> {
@@ -372,6 +377,8 @@ impl Ser for Params {
             no_kwargs: Ser::dec(r)?,
             forward_all: Ser::dec(r)?,
             autosplat: Ser::dec(r)?,
+            dynamic_lambda: Ser::dec(r)?,
+            uses_block: Ser::dec(r)?,
             names: Ser::dec(r)?,
         })
     }
@@ -453,6 +460,7 @@ pub fn encode(p: &Program) -> Vec<u8> {
     p.funcs.enc(&mut w);
     p.entry.enc(&mut w);
     p.symbols.enc(&mut w);
+    p.encoded_symbols.enc(&mut w);
     w.u64(p.strings.len() as u64);
     for s in &p.strings {
         w.u64(s.len() as u64);
@@ -463,6 +471,8 @@ pub fn encode(p: &Program) -> Vec<u8> {
     p.lazy.enc(&mut w);
     p.def_starts.enc(&mut w);
     p.outer_names.enc(&mut w);
+    p.env_writes.enc(&mut w);
+    p.register_locals.enc(&mut w);
     w.0
 }
 
@@ -477,18 +487,22 @@ pub fn decode(b: &[u8]) -> Option<Program> {
     let funcs: Vec<Function> = Ser::dec(&mut r)?;
     let entry: Option<FuncId> = Ser::dec(&mut r)?;
     let symbols: Vec<String> = Ser::dec(&mut r)?;
+    let encoded_symbols = Ser::dec(&mut r)?;
     let strings: Vec<Bytes> = Ser::dec(&mut r)?;
     let mut p = Program {
         file,
         funcs,
         entry,
         symbols,
+        encoded_symbols,
         strings: strings.into_iter().map(|s| s.0).collect(),
         annots: Ser::dec(&mut r)?,
         def_spans: Ser::dec(&mut r)?,
         lazy: Ser::dec(&mut r)?,
         def_starts: Ser::dec(&mut r)?,
         outer_names: Ser::dec(&mut r)?,
+        env_writes: Ser::dec(&mut r)?,
+        register_locals: Ser::dec(&mut r)?,
     };
     if r.p != b.len() || !ids_ok(&mut p) {
         return None;
@@ -500,6 +514,11 @@ pub fn decode(b: &[u8]) -> Option<Program> {
 fn ids_ok(p: &mut Program) -> bool {
     let (nf, ns, nt) = (p.funcs.len() as u32, p.symbols.len() as u32, p.strings.len() as u32);
     let mut ok = p.entry.is_none_or(|e| e.0 < nf) && p.lazy.iter().all(|d| d.func.0 < nf) && p.annots.iter().all(|a| a.func.0 < nf) && p.outer_names.iter().all(|o| o.0 < nf);
+    ok &= p.encoded_symbols.iter().all(|(id, _, _)| id.0 < ns);
+    ok &= p.env_writes.windows(2).all(|pair| pair[0].0 < pair[1].0);
+    ok &= p.env_writes.iter().all(|(id, counts)| p.funcs.get(*id as usize)
+        .is_some_and(|f| counts.len() == f.env_slots.len() && counts.iter().all(|&n| n <= 2)));
+    ok &= p.register_locals.iter().all(|(id, slots)| p.funcs.get(*id as usize).is_some_and(|f| slots.iter().all(|(reg, _)| *reg < f.nregs)));
     for f in p.funcs.iter_mut() {
         ok &= f.parent.is_none_or(|x| x.0 < nf) && f.params.kw.iter().all(|k| k.0 .0 < ns);
         let nb = f.blocks.len() as u32;
@@ -553,8 +572,9 @@ mod tests {
             blocks: vec![Block {
                 insts: vec![
                     Inst::Int(0, -5),
+                    Inst::Position(4),
                     Inst::Float(1, 2.5),
-                    Inst::Str { dst: 2, s: StrId(0), binary: false, frozen: true },
+                    Inst::Str { dst: 2, s: StrId(0), binary: false, frozen: true, mutable: false },
                     Inst::Send { dst: 3, recv: 0, name: SymId(0), args: vec![1, 2], blk: Some(BlockArg::Pass(2)), flags: CallFlags { fcall: true, kwargs: true, ..Default::default() } },
                     Inst::Poll,
                     Inst::Defined { dst: 3, what: DefinedKind::Const(ConstBase::Scoped(1), SymId(0)) },
@@ -567,6 +587,9 @@ mod tests {
             file: "a.rb".into(),
             funcs: vec![f],
             entry: Some(FuncId(0)),
+            outer_names: vec![(0, vec![("a".into(), true, 1), ("x".into(), false, 2), ("yield".into(), false, 0)])],
+            env_writes: vec![(0, vec![2])],
+            register_locals: vec![(0, vec![(0, "arg".into()), (1, "value".into())])],
             symbols: vec!["k".into()],
             strings: vec![b"xy".to_vec()],
             lazy: vec![LazyDef { func: FuncId(0), start: 1, end: 9, line: 2, col: 0, hints: 4, sig: Some(Box::new("(Integer) -> Integer".into())) }],
@@ -579,5 +602,54 @@ mod tests {
         let mut c = b.clone();
         c[4] = 99;
         assert!(decode(&c).is_none());
+
+        // TracePoint uses this table to read slots of the interpreter's
+        // register file. Reject stale function or register indices at load.
+        let mut invalid = q;
+        invalid.env_writes[0].1 = vec![];
+        assert!(decode(&encode(&invalid)).is_none());
+        invalid.env_writes[0].1 = vec![3];
+        assert!(decode(&encode(&invalid)).is_none());
+        invalid.env_writes.clear();
+        invalid.register_locals[0].1[0].0 = invalid.funcs[0].nregs;
+        assert!(decode(&encode(&invalid)).is_none());
+        invalid.register_locals[0] = (invalid.funcs.len() as u32, vec![(0, "arg".into())]);
+        assert!(decode(&encode(&invalid)).is_none());
+    }
+    #[test]
+    fn regexp_once_operands() {
+        let mut insts = vec![
+            Inst::RegexpOnceEnter { dst: 2, site: 1000 },
+            Inst::RegexpOnceFinish { state: 2, site: 1000, src: Some(4) },
+            Inst::RegexpOnceFinish { state: 2, site: 1000, src: None },
+        ];
+        for inst in &mut insts {
+            inst.map_regs(&mut |r| r + 10);
+        }
+        let mut w = W(Vec::new());
+        insts.enc(&mut w);
+        let mut r = Rd { b: &w.0, p: 0 };
+        let decoded = Vec::<Inst>::dec(&mut r).unwrap();
+        assert!(matches!(decoded[0], Inst::RegexpOnceEnter { dst: 12, site: 1000 }));
+        assert!(matches!(decoded[1], Inst::RegexpOnceFinish { state: 12, site: 1000, src: Some(14) }));
+        assert!(matches!(decoded[2], Inst::RegexpOnceFinish { state: 12, site: 1000, src: None }));
+        let mut regs = Vec::new();
+        for inst in &decoded {
+            crate::verify::inst_regs(inst, &mut regs);
+        }
+        assert_eq!(regs, [12, 12, 14, 12]);
+        assert!(decoded[0].can_raise());
+        assert!(!decoded[1].can_raise() && !decoded[2].can_raise());
+    }
+    #[test]
+    fn encoded_identifiers() {
+        let mut p = Program::default();
+        let a = p.encoded_sym(b"A\xfe", "ASCII-8BIT");
+        let b = p.encoded_sym(b"A\xff", "ASCII-8BIT");
+        assert_ne!(a, b);
+        assert_eq!(p.encoded_sym(b"A\xfe", "ASCII-8BIT"), a);
+        let q = decode(&encode(&p)).unwrap();
+        assert_eq!(q.encoded_symbol(a.0 as usize), Some((&b"A\xfe"[..], "ASCII-8BIT")));
+        assert_eq!(q.encoded_symbol(b.0 as usize), Some((&b"A\xff"[..], "ASCII-8BIT")));
     }
 }

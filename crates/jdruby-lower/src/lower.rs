@@ -7,31 +7,9 @@ use jdruby_syntax::prism::{self, Node};
 use jdruby_syntax::Diagnostic;
 use std::collections::HashMap;
 
-/// Can `n` (an ensure body) leave by break/next/return/redo/retry? Over-approximates
-/// (jumps inside nested blocks count too).
-fn ensure_jumps(n: &Node<'_>) -> bool {
-    struct J(bool);
-    impl<'pr> prism::Visit<'pr> for J {
-        fn visit_break_node(&mut self, _: &prism::BreakNode<'pr>) {
-            self.0 = true;
-        }
-        fn visit_next_node(&mut self, _: &prism::NextNode<'pr>) {
-            self.0 = true;
-        }
-        fn visit_return_node(&mut self, _: &prism::ReturnNode<'pr>) {
-            self.0 = true;
-        }
-        fn visit_redo_node(&mut self, _: &prism::RedoNode<'pr>) {
-            self.0 = true;
-        }
-        fn visit_retry_node(&mut self, _: &prism::RetryNode<'pr>) {
-            self.0 = true;
-        }
-    }
-    let mut j = J(false);
-    prism::Visit::visit(&mut j, n);
-    j.0
-}
+#[path = "coverage.rs"]
+mod coverage;
+pub(crate) use coverage::truth;
 
 /// Local name of the `k`-th (1-based) parameter called `nm` in one parameter list: the
 /// first keeps the name, repeats (only legal for `_`-names) get a hidden name.
@@ -89,11 +67,12 @@ struct Loop {
     ens: usize,
 }
 
-struct Ens<'pr> {
-    body: Option<Node<'pr>>,
-    handler: Option<BlockId>,
-    /// Leaving a rescue clause early (return/break/next) restores $! to this register.
-    errinfo: Option<Reg>,
+enum Ens<'pr> {
+    Ruby { body: Option<Node<'pr>>, handler: Option<BlockId> },
+    /// Local jumps bypass the rescue or ensure handler that restores $!.
+    Errinfo(Reg),
+    /// Release an unfinished /o on an inlined control-flow exit.
+    RegexpOnce { state: Reg, site: u32, handler: Option<BlockId> },
 }
 
 struct Fs<'pr> {
@@ -106,15 +85,18 @@ struct Fs<'pr> {
     transparent: bool,
     loops: Vec<Loop>,
     ens: Vec<Ens<'pr>>,
-    retry: Vec<BlockId>,
+    /// Entry of the rescued body and ensure depth before entering its rescue.
+    retry: Vec<(BlockId, usize)>,
     has_break: bool,
     redo: Option<BlockId>,
+    /// Current location for backtraces and last statement that generated
+    /// a TracePoint event. A continued call changes only the location.
     line: u32,
+    trace_line: Option<u32>,
     /// Parameters of a `def` (for implicit-argument `super`).
     def_params: Option<Option<prism::ParametersNode<'pr>>>,
-    /// compat9: locals of enclosing scopes this block/lambda (or a closure in
-    /// it) uses, first-use order (`Program::outer_names`)
-    outer: Vec<(u64, String)>,
+    /// Lexical slot order and access information for Program::outer_names.
+    outer: Vec<(u64, (String, bool, u8))>,
 }
 
 #[derive(Clone, Copy)]
@@ -135,12 +117,19 @@ struct Args {
 
 pub(crate) struct Lower<'pr> {
     pub prog: Program,
+    coverage: Option<Box<coverage::Builder>>,
     pub file: String,
     caps: Captures,
     fs: Vec<Fs<'pr>>,
     pub errs: Vec<Diagnostic>,
     /// Locals of the binding an `eval` runs in (innermost scope last).
     outer: Vec<Vec<String>>,
+    pub isolated_scopes: usize,
+    pub eval_yield: crate::EvalYield,
+    /// Scope counted from the innermost binding, slot, read or write.
+    /// None inside the list is the implicit yield target.
+    pub eval_accesses: Option<Vec<Option<(usize, usize, bool)>>>,
+    discarded: bool,
     /// The expression being lowered next has its value discarded.
     void_ctx: bool,
     /// Active pattern matches (innermost last).
@@ -155,6 +144,8 @@ pub(crate) struct Lower<'pr> {
     pub sigs: HashMap<u32, String>,
     /// `--enable-frozen-string-literal` and no `frozen_string_literal: false` comment: plain literals are frozen.
     pub fsl_force: bool,
+    /// `# frozen_string_literal: false` disables chilling even in default mode.
+    pub fsl_mutable: bool,
     /// Lazy relowering (cg22): lower only these methods' bodies (sorted
     /// function ids, with their ancestors), skip the other `def` bodies
     /// keeping indices (`Program::def_spans` of the first lowering).
@@ -196,7 +187,7 @@ struct Pm {
 enum Tgt<'pr> {
     Simple(Node<'pr>),
     Const { base: ConstBase, name: SymId },
-    Call { recv: Reg, name: SymId, fcall: bool },
+    Call { recv: Reg, name: SymId, fcall: bool, safe: bool },
     Index { recv: Reg, regs: Vec<Reg>, flags: CallFlags, blk: Option<BlockArg> },
     Multi(Vec<Tgt<'pr>>, Option<Box<Tgt<'pr>>>, Vec<Tgt<'pr>>),
     Splat(Option<Box<Tgt<'pr>>>),
@@ -260,7 +251,7 @@ fn big_decimal(neg: bool, digits: &[u32]) -> String {
 
 impl<'pr> Lower<'pr> {
     pub fn new(file: &str, caps: Captures, outer: Vec<Vec<String>>) -> Self {
-        Lower { prog: Program { file: file.to_string(), ..Default::default() }, file: file.to_string(), caps, fs: vec![], errs: vec![], outer, void_ctx: false, pm: vec![], warnings: vec![], src_enc: None, sigs: HashMap::new(), pending_hints: 0, fsl_force: false, partial: None, lazy: false, record_defs: false, src: &[], off_base: 0, attr_args: false, kwflat_next: false, kwflat_nosplat: false, lead_next: false }
+        Lower { prog: Program { file: file.to_string(), ..Default::default() }, coverage: None, file: file.to_string(), caps, fs: vec![], errs: vec![], outer, isolated_scopes: 0, eval_yield: crate::EvalYield::default(), eval_accesses: None, discarded: false, void_ctx: false, pm: vec![], warnings: vec![], src_enc: None, sigs: HashMap::new(), pending_hints: 0, fsl_force: false, fsl_mutable: false, partial: None, lazy: false, record_defs: false, src: &[], off_base: 0, attr_args: false, kwflat_next: false, kwflat_nosplat: false, lead_next: false }
     }
 
     /// Sets the annotation hints of the next `def` (a lazily lowered def slice).
@@ -337,13 +328,66 @@ impl<'pr> Lower<'pr> {
     fn branch(&mut self, cond: Reg, then: BlockId, els: BlockId) {
         self.term(Term::Branch { cond, then, els });
     }
-    /// cg26: `/#{x}/o`: the first Regexp built at this site is kept in a
-    /// global with an unspellable name (as END's once flag) and reused.
-    fn re_once(&mut self, once: bool, site: u32, build: impl FnOnce(&mut Self) -> Reg) -> Reg {
+    /// An unwind cleanup must save the pending exception or non-local exit
+    /// as its first instruction. Propagate it again if the cleanup completes.
+    fn cleanup_handler(&mut self, handler: BlockId, cleanup: impl FnOnce(&mut Self)) {
+        self.goto(handler);
+        let saved = self.reg();
+        self.emit(Inst::PendingSave(saved));
+        cleanup(self);
+        self.emit(Inst::PendingRestore { saved });
+        self.term(Term::Propagate);
+    }
+    /// Route every non-local exit from an exceptional rescue or ensure body
+    /// through a handler that restores the error visible before the begin.
+    /// Calls (including calls to other Ruby methods) can unwind the body too.
+    fn errinfo_region(&mut self, entry: BlockId, prev: Reg, body: impl FnOnce(&mut Self)) {
+        let outer = self.t().handler;
+        let leave = self.nb_h(outer);
+        self.t().handler = Some(leave);
+        self.t().f.blocks[entry.0 as usize].handler = Some(leave);
+        self.t().ens.push(Ens::Errinfo(prev));
+        body(self);
+        self.t().ens.pop();
+        self.t().handler = outer;
+        self.cleanup_handler(leave, |s| s.emit(Inst::ErrinfoSet { src: prev }));
+    }
+    /// Protect both interpolation and Regexp construction. The entry can
+    /// itself raise while waiting, so only install the handler on a miss.
+    fn regexp_once(&mut self, once: bool, site: u32, build: impl FnOnce(&mut Self) -> Reg) -> Reg {
         if !once {
             return build(self);
         }
-        let g = self.sym(format!("$%RE_O:{}:{}", self.file, site).as_bytes());
+        let state = self.reg();
+        self.emit(Inst::RegexpOnceEnter { dst: state, site });
+        let outer = self.t().handler;
+        let abort = self.nb();
+        let make = self.nb_h(Some(abort));
+        let done = self.nb();
+        self.branch(state, done, make);
+        self.goto(make);
+        self.t().handler = Some(abort);
+        self.t().ens.push(Ens::RegexpOnce { state, site, handler: outer });
+        // CRuby compiles /o in its own iseq. A retry can target a
+        // rescue inside the interpolation but cannot cross its boundary.
+        let retry = std::mem::take(&mut self.t().retry);
+        let re = build(self);
+        self.t().retry = retry;
+        self.t().ens.pop();
+        self.t().handler = outer;
+        self.emit(Inst::RegexpOnceFinish { state, site, src: Some(re) });
+        self.mv(state, re);
+        self.jump(done);
+        self.cleanup_handler(abort, |s| s.emit(Inst::RegexpOnceFinish { state, site, src: None }));
+        self.goto(done);
+        state
+    }
+    /// Frozen ranges with constant bounds need no Ruby interpolation.
+    fn range_literal(&mut self, once: bool, site: u32, build: impl FnOnce(&mut Self) -> Reg) -> Reg {
+        if !once {
+            return build(self);
+        }
+        let g = self.sym(format!("$%RANGE:{}:{}", self.file, site).as_bytes());
         let r = self.reg();
         self.emit(Inst::GvarGet { dst: r, name: g });
         let (mk, done) = (self.nb(), self.nb());
@@ -364,6 +408,14 @@ impl<'pr> Lower<'pr> {
         self.goto(b);
     }
     fn sym(&mut self, s: &[u8]) -> SymId {
+        if !s.is_ascii() {
+            if self.src_binary() {
+                return self.prog.encoded_sym(s, "ASCII-8BIT");
+            }
+            if let Some(enc) = self.src_enc_other() {
+                return self.prog.encoded_sym(s, &enc);
+            }
+        }
         self.prog.sym(&lossy(s))
     }
     fn nil(&mut self) -> Reg {
@@ -398,6 +450,9 @@ impl<'pr> Lower<'pr> {
     }
     fn fsend(&mut self, name: &[u8], args: Vec<Reg>) -> Reg {
         let recv = self.self_reg();
+        self.send_internal(recv, name, args)
+    }
+    fn send_internal(&mut self, recv: Reg, name: &[u8], args: Vec<Reg>) -> Reg {
         let name = self.sym(name);
         let dst = self.reg();
         self.emit(Inst::Send { dst, recv, name, args, blk: None, flags: CallFlags { fcall: true, ..Default::default() } });
@@ -427,25 +482,30 @@ impl<'pr> Lower<'pr> {
         let id = self.prog.str(b"");
         let dst = self.reg();
         if let Some(enc) = self.src_enc_other() {
-            self.emit(Inst::Str { dst, s: id, binary: false, frozen: false });
+            self.emit(Inst::Str { dst, s: id, binary: false, frozen: false, mutable: true });
             let e = self.strv(enc.as_bytes(), true);
             return self.send(dst, b"force_encoding", vec![e]);
         }
         let binary = self.src_binary();
-        self.emit(Inst::Str { dst, s: id, binary, frozen: false });
+        self.emit(Inst::Str { dst, s: id, binary, frozen: false, mutable: self.fsl_mutable });
         dst
     }
     fn strv(&mut self, b: &[u8], frozen: bool) -> Reg {
         let s = self.prog.str(b);
         let dst = self.reg();
-        self.emit(Inst::Str { dst, s, binary: false, frozen });
+        self.emit(Inst::Str { dst, s, binary: false, frozen, mutable: !frozen && self.fsl_mutable });
         dst
     }
     fn line_of(&mut self, n: &Node<'pr>) {
-        let l = n.location().start_line().max(1) as u32;
-        if self.t().line != l {
+        // The frame ABI stores the signed line offset of eval in a u32.
+        let l = n.location().start_line() as u32;
+        if self.t().trace_line != Some(l) {
             self.t().line = l;
+            self.t().trace_line = Some(l);
             self.emit(Inst::Line(l));
+        } else if self.t().line != l {
+            self.t().line = l;
+            self.emit(Inst::Position(l));
         }
     }
     pub fn unsupported(&mut self, n: &Node<'pr>, what: &str) -> Reg {
@@ -482,7 +542,7 @@ impl<'pr> Lower<'pr> {
         f.full_env = self.caps.full_env.contains(&key);
         // yj8: binding/eval in a method: code evaluated on its binding may
         // `return` (directly or from a proc made there) to this frame
-        f.catches_return = f.full_env && kind == FuncKind::Method;
+        f.catches_return = f.full_env && matches!(kind, FuncKind::Method | FuncKind::Top);
         self.fs.push(Fs {
             id,
             f,
@@ -497,6 +557,7 @@ impl<'pr> Lower<'pr> {
             has_break: false,
             redo: None,
             line: 0,
+            trace_line: None,
             def_params: None,
             outer: vec![],
         });
@@ -506,6 +567,9 @@ impl<'pr> Lower<'pr> {
     /// Finish the current function; returns (id, uses break).
     pub fn end_fn(&mut self) -> (FuncId, bool) {
         let mut fs = self.fs.pop().unwrap();
+        if fs.f.kind == FuncKind::Method && self.caps.uses_block.contains(&fs.key) {
+            std::sync::Arc::make_mut(&mut fs.f.params).uses_block = true;
+        }
         for b in fs.f.blocks.iter_mut() {
             if matches!(b.term, Term::Unset) {
                 let r = fs.f.nregs;
@@ -515,6 +579,36 @@ impl<'pr> Lower<'pr> {
             }
         }
         let id = fs.id;
+        // A later eval may refer to an env slot that no block here
+        // mentions. Keep its initial assignment state with the owner.
+        // Allocate a table only if a slot differs from the common case.
+        let mut counts = Vec::new();
+        let mut locals = Vec::new();
+        for (name, var) in std::mem::take(&mut fs.vars) {
+            match var {
+                Var::Env(slot) | Var::LazyBlk(_, slot) => {
+                    // Scope analysis uses the original bytes, even for
+                    // names that are not valid UTF-8.
+                    let slot = slot as usize;
+                    let count = self.assignment_count(&fs, &name, &fs.f.env_slots[slot]);
+                    if count != 1 {
+                        if counts.is_empty() {
+                            counts.resize(fs.f.env_slots.len(), 1);
+                        }
+                        counts[slot] = count;
+                    }
+                }
+                Var::Reg(reg) if !name.is_empty() && !matches!(name[0], b'%' | b'*' | b'&') => locals.push((reg, lossy(&name))),
+                _ => {}
+            }
+        }
+        if !counts.is_empty() {
+            self.prog.env_writes.push((id.0, counts));
+        }
+        if !locals.is_empty() {
+            locals.sort_unstable_by_key(|(reg, _)| *reg);
+            self.prog.register_locals.push((id.0, locals));
+        }
         if !fs.outer.is_empty() {
             fs.outer.sort_by_key(|x| x.0);
             self.prog.outer_names.push((id.0, fs.outer.drain(..).map(|x| x.1).collect()));
@@ -575,14 +669,20 @@ impl<'pr> Lower<'pr> {
             }
         }
         let fs = &self.fs[i];
-        if fs.f.kind != FuncKind::Method || fs.f.full_env || self.caps.full_env.contains(&fs.key) || self.caps.all_locals.contains(&fs.key) || self.caps.written.get(&fs.key).is_some_and(|w| w.contains(name)) {
+        if fs.f.kind != FuncKind::Method || fs.f.full_env || self.caps.full_env.contains(&fs.key) || self.caps.all_locals.contains(&fs.key) || self.caps.written.get(&fs.key).is_some_and(|w| w.contains_key(name)) {
             return false;
         }
         let Some(Some(ps)) = &fs.def_params else { return false };
         ps.rest().and_then(|r| r.as_rest_parameter_node()).and_then(|r| r.name()).is_some_and(|n| n.as_slice() == name)
     }
-    /// compat9: `name` read `depth` scopes up: every closure crossed on the way records it.
-    fn note_outer(&mut self, name: &[u8], depth: u32) {
+    fn assignment_count(&self, owner: &Fs<'_>, name: &[u8], display: &str) -> u8 {
+        let writes = self.caps.written.get(&owner.key).and_then(|vars| vars.get(name)).copied().unwrap_or(0);
+        (writes + u8::from(owner.f.params.names.iter().any(|s| s == display))).min(2)
+    }
+
+    /// Every closure between a use and its owning scope captures this
+    /// local. A later write upgrades an earlier read of the same slot.
+    fn note_outer(&mut self, name: &[u8], depth: u32, write: bool) {
         let mut i = self.fs.len() - 1;
         while self.fs[i].transparent && i > 0 {
             i -= 1;
@@ -614,16 +714,21 @@ impl<'pr> Lower<'pr> {
             }
             None => u64::MAX,
         };
+        let assignments = owner.map_or(1, |o| self.assignment_count(&self.fs[o], name, &s));
         for c in crossed {
             let f = &mut self.fs[c];
-            if matches!(f.f.kind, FuncKind::Block | FuncKind::Lambda) && !f.transparent && !f.outer.iter().any(|x| x.1 == s) {
-                f.outer.push((ord, s.clone()));
+            if matches!(f.f.kind, FuncKind::Block | FuncKind::Lambda) && !f.transparent {
+                if let Some((_, (_, written, _))) = f.outer.iter_mut().find(|(_, (n, _, _))| *n == s) {
+                    *written |= write;
+                } else {
+                    f.outer.push((ord, (s.clone(), write, assignments)));
+                }
             }
         }
     }
-    fn resolve(&mut self, name: &[u8], depth: u32) -> Option<(u32, Var)> {
-        if depth > 0 && name.first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || *c >= 0x80) {
-            self.note_outer(name, depth);
+    fn resolve(&mut self, n: &Node<'pr>, name: &[u8], depth: u32, write: bool) -> Option<(u32, Var)> {
+        if !self.discarded && depth > 0 && name.first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || *c >= 0x80) {
+            self.note_outer(name, depth, write);
         }
         let mut i = self.fs.len() - 1;
         let mut hops = 0u32;
@@ -637,6 +742,15 @@ impl<'pr> Lower<'pr> {
                 // Beyond the outermost function: the binding of an eval.
                 let k = self.outer.len().checked_sub(d as usize)?;
                 let slot = self.outer[k].iter().position(|x| x.as_bytes() == name)?;
+                if let Some(slots) = &mut self.eval_accesses {
+                    slots.push(Some((d as usize - 1, slot, write)));
+                }
+                if k < self.isolated_scopes {
+                    let loc = n.location();
+                    let msg = format!("can not access variable '{}' from isolated Proc", lossy(name));
+                    let line = self.t().line;
+                    self.errs.push(Diagnostic::new(&self.file, line, loc.start_column(), msg));
+                }
                 return Some((hops + d, Var::Env(slot as u32)));
             }
             i -= 1;
@@ -662,7 +776,7 @@ impl<'pr> Lower<'pr> {
 
     /// `esc`: the value may be kept (false: only passed on as `&x`).
     fn read_local_x(&mut self, n: &Node<'pr>, name: &[u8], depth: u32, esc: bool) -> Reg {
-        match self.resolve(name, depth) {
+        match self.resolve(n, name, depth, false) {
             Some((0, Var::Reg(r) | Var::LazyBlk(r, _))) => {
                 let d = self.reg();
                 self.mv(d, r);
@@ -705,7 +819,7 @@ impl<'pr> Lower<'pr> {
     }
 
     fn write_local(&mut self, n: &Node<'pr>, name: &[u8], depth: u32, v: Reg) {
-        match self.resolve(name, depth) {
+        match self.resolve(n, name, depth, true) {
             Some((0, Var::Reg(r))) => self.mv(r, v),
             // (never assigned by construction: scope.rs `written`)
             Some((_, Var::LazyBlk(..))) => {
@@ -962,6 +1076,7 @@ impl<'pr> Lower<'pr> {
         let v = self.stmts(Some(p.statements()));
         self.term(Term::Return(v));
         self.end_fn();
+        self.prog.env_writes.sort_unstable_by_key(|(fi, _)| *fi);
         id
     }
 
@@ -1016,6 +1131,10 @@ impl<'pr> Lower<'pr> {
     // statements
 
     fn stmts(&mut self, s: Option<prism::StatementsNode<'pr>>) -> Reg {
+        self.stmts_inner(s, true)
+    }
+
+    fn stmts_inner(&mut self, s: Option<prism::StatementsNode<'pr>>, mark_lines: bool) -> Reg {
         let void = std::mem::take(&mut self.void_ctx);
         let mut last = None;
         if let Some(s) = s {
@@ -1024,6 +1143,9 @@ impl<'pr> Lower<'pr> {
             for (i, n) in body.iter().enumerate() {
                 self.line_of(&n);
                 self.void_ctx = void || i + 1 < n_;
+                if mark_lines && self.coverage.is_some() {
+                    self.coverage_statement(&n, self.void_ctx);
+                }
                 last = Some(self.expr(&n));
             }
         }
@@ -1099,13 +1221,15 @@ impl<'pr> Lower<'pr> {
                     // a fresh string re-tagged with the source encoding; built from a dup of
                     // the (unchilled) fstring so force_encoding does not emit the chilled
                     // literal deprecation warning
-                    self.emit(Inst::Str { dst, s: id, binary: false, frozen: true });
+                    self.emit(Inst::Str { dst, s: id, binary: false, frozen: true, mutable: false });
                     let d = self.send(dst, b"dup", vec![]);
                     let e = self.strv(enc.as_bytes(), true);
                     let r = self.send(d, b"force_encoding", vec![e]);
                     return if s.is_frozen() || self.fsl_force { self.send(r, b"-@", vec![]) } else { r };
                 }
-                self.emit(Inst::Str { dst, s: id, binary: s.is_forced_binary_encoding() || (self.src_binary() && !s.is_forced_utf8_encoding()), frozen: s.is_frozen() || self.fsl_force });
+                let binary = s.is_forced_binary_encoding() || (self.src_binary() && !s.is_forced_utf8_encoding());
+                let frozen = s.is_frozen() || self.fsl_force;
+                self.emit(Inst::Str { dst, s: id, binary, frozen, mutable: !frozen && self.fsl_mutable });
                 dst
             }
             N::XStringNode { .. } => {
@@ -1125,7 +1249,25 @@ impl<'pr> Lower<'pr> {
             }
             N::SymbolNode { .. } => {
                 let s = n.as_symbol_node().unwrap();
-                self.symv(s.unescaped())
+                let b = s.unescaped();
+                // The ordinary IR symbol table is UTF-8. Preserve the exact
+                // bytes of source-encoded symbols instead of a lossy String.
+                if b.is_ascii() || (!self.src_binary() && self.src_enc_other().is_none() && std::str::from_utf8(b).is_ok()) {
+                    return self.symv(b);
+                }
+                let id = self.prog.str(b);
+                let dst = self.reg();
+                let binary = self.src_binary();
+                self.emit(Inst::Str { dst, s: id, binary, frozen: false, mutable: true });
+                let src = if let Some(enc) = self.src_enc_other() {
+                    let e = self.strv(enc.as_bytes(), true);
+                    self.send(dst, b"force_encoding", vec![e])
+                } else {
+                    dst
+                };
+                let sym = self.reg();
+                self.emit(Inst::StrToSym { dst: sym, src });
+                sym
             }
             N::InterpolatedSymbolNode { .. } => {
                 let s = n.as_interpolated_symbol_node().unwrap();
@@ -1148,7 +1290,7 @@ impl<'pr> Lower<'pr> {
                 let opts = re_opts_of!(self, s);
                 let site = (n.location().start() as i64 + self.off_base) as u32;
                 let once = s.is_once();
-                self.re_once(once, site, |l| {
+                self.regexp_once(once, site, |l| {
                     let src = l.interp(s.parts(), false);
                     let r = l.reg();
                     l.emit(Inst::Regexp { dst: r, src, opts, site });
@@ -1169,12 +1311,9 @@ impl<'pr> Lower<'pr> {
                 let opts = re_opts_of!(self, s);
                 let site = (n.location().start() as i64 + self.off_base) as u32;
                 // CRuby 4.0.9 rebuilds `if /#{x}/o` (match against $_) every time
-                let re = self.re_once(false, site, |l| {
-                    let src = l.interp(s.parts(), false);
-                    let re = l.reg();
-                    l.emit(Inst::Regexp { dst: re, src, opts, site });
-                    re
-                });
+                let src = self.interp(s.parts(), false);
+                let re = self.reg();
+                self.emit(Inst::Regexp { dst: re, src, opts, site });
                 self.match_last_line(re)
             }
             N::ArrayNode { .. } => {
@@ -1191,11 +1330,18 @@ impl<'pr> Lower<'pr> {
             }
             N::RangeNode { .. } => {
                 let r = n.as_range_node().unwrap();
-                let lo = self.opt_expr(r.left());
-                let hi = self.opt_expr(r.right());
-                let d = self.reg();
-                self.emit(Inst::Range { dst: d, lo, hi, exclusive: r.is_exclude_end() });
-                d
+                let literal = |n: Option<Node<'pr>>| n.map_or(true, |v| matches!(v, N::IntegerNode { .. } | N::NilNode { .. }));
+                // CRuby compiles a constant integer range into a frozen
+                // literal at the site. Dynamic bounds must be reevaluated.
+                let once = literal(r.left()) && literal(r.right()) && self.fs.first().is_some_and(|f| f.f.kind != FuncKind::Eval);
+                let site = (n.location().start() as i64 + self.off_base) as u32;
+                self.range_literal(once, site, |l| {
+                    let lo = l.opt_expr(r.left());
+                    let hi = l.opt_expr(r.right());
+                    let d = l.reg();
+                    l.emit(Inst::Range { dst: d, lo, hi, exclusive: r.is_exclude_end() });
+                    d
+                })
             }
             N::SourceFileNode { .. } => {
                 let f = n.as_source_file_node().unwrap();
@@ -1283,6 +1429,11 @@ impl<'pr> Lower<'pr> {
             }
             N::NumberedReferenceReadNode { .. } => {
                 let k = n.as_numbered_reference_read_node().unwrap().number();
+                // Prism reports index 0 for a numeric back-reference that
+                // overflowed. $0 itself is a global, never a numbered match.
+                if k == 0 {
+                    return self.nil();
+                }
                 let d = self.reg();
                 self.emit(Inst::SpecialGet { dst: d, which: Special::NthMatch(k) });
                 d
@@ -1457,7 +1608,7 @@ impl<'pr> Lower<'pr> {
             N::IfNode { .. } => {
                 let i = n.as_if_node().unwrap();
                 let sub = i.subsequent();
-                self.cond(&i.predicate(), |s| { s.void_ctx = void; s.stmts(i.statements()) }, |s| match &sub {
+                self.cond(n, &i.predicate(), |s, modifier| { s.void_ctx = void; s.stmts_inner(i.statements(), !modifier) }, |s, _| match &sub {
                     Some(e) => { s.void_ctx = void; s.expr(e) }
                     None => s.nil(),
                 })
@@ -1465,7 +1616,7 @@ impl<'pr> Lower<'pr> {
             N::UnlessNode { .. } => {
                 let i = n.as_unless_node().unwrap();
                 let els = i.else_clause();
-                self.cond(&i.predicate(), |s| { s.void_ctx = void; s.stmts(els.as_ref().and_then(|e| e.statements())) }, |s| { s.void_ctx = void; s.stmts(i.statements()) })
+                self.cond(n, &i.predicate(), |s, _| { s.void_ctx = void; s.stmts(els.as_ref().and_then(|e| e.statements())) }, |s, modifier| { s.void_ctx = void; s.stmts_inner(i.statements(), !modifier) })
             }
             N::ElseNode { .. } => {
                 self.void_ctx = void;
@@ -1473,11 +1624,11 @@ impl<'pr> Lower<'pr> {
             }
             N::WhileNode { .. } => {
                 let w = n.as_while_node().unwrap();
-                self.while_loop(&w.predicate(), w.statements(), w.is_begin_modifier(), false)
+                self.while_loop(n, &w.predicate(), w.statements(), w.is_begin_modifier(), false)
             }
             N::UntilNode { .. } => {
                 let w = n.as_until_node().unwrap();
-                self.while_loop(&w.predicate(), w.statements(), w.is_begin_modifier(), true)
+                self.while_loop(n, &w.predicate(), w.statements(), w.is_begin_modifier(), true)
             }
             N::ForNode { .. } => self.for_loop(n),
             N::CaseNode { .. } => self.case_when(n),
@@ -1517,10 +1668,16 @@ impl<'pr> Lower<'pr> {
             N::RescueModifierNode { .. } => {
                 let r = n.as_rescue_modifier_node().unwrap();
                 let (e, rx) = (r.expression(), r.rescue_expression());
-                self.rescue_region(|s| s.expr(&e), vec![(vec![], None, Box::new(move |s: &mut Self| s.expr(&rx)))], None)
+                let prev = self.gvar_get(b"$!");
+                self.rescue_region(prev, |s| s.expr(&e), vec![(vec![], None, Box::new(move |s: &mut Self| s.expr(&rx)))], None)
             }
             N::ReturnNode { .. } => {
                 let r = n.as_return_node().unwrap();
+                if self.t().f.kind == FuncKind::Top && r.arguments().is_some() {
+                    let msg = format!("{}:{}: warning: argument of top-level return is ignored", self.file, n.location().start_line());
+                    let warning = self.strv(msg.as_bytes(), true);
+                    self.fsend(b"warn", vec![warning]);
+                }
                 let v = self.args_value(r.arguments());
                 self.do_return(v);
                 self.nil()
@@ -1554,26 +1711,48 @@ impl<'pr> Lower<'pr> {
             }
             N::RetryNode { .. } => {
                 match self.t().retry.last().copied() {
-                    Some(b) => {
-                        let nil = self.nil();
-                        self.emit(Inst::ErrinfoSet { src: nil });
+                    Some((b, ens)) => {
+                        // Run ensures nested inside the rescue, then restore
+                        // the outer $! before re-entering the protected body.
+                        self.inline_ensures(ens);
                         self.emit(Inst::Poll);
                         self.jump(b);
                     }
-                    None => return self.unsup(n),
+                    None => {
+                        let loc = n.location();
+                        let line = loc.start_line().max(1) as u32;
+                        self.errs.push(Diagnostic::new(&self.file, line, loc.start_column(), "Invalid retry".to_string()));
+                    }
                 }
                 self.nil()
             }
             N::YieldNode { .. } => {
                 let y = n.as_yield_node().unwrap();
-                // CRuby compile error "Invalid yield": a yield whose home (skipping blocks) is
-                // a class/module body (prism's partial-script eval parse accepts it)
+                for f in self.fs.iter_mut().rev() {
+                    if !matches!(f.f.kind, FuncKind::Block | FuncKind::Lambda) {
+                        break;
+                    }
+                    if !self.discarded && !f.transparent && !f.outer.iter().any(|(_, (name, _, _))| name == "yield") {
+                        f.outer.push((u64::MAX, ("yield".to_string(), false, 0)));
+                    }
+                }
+                // Resolve the local scope first. A top-level or class-body
+                // eval has no method even if the Proc itself was isolated.
                 let home = self.fs.iter().rev().map(|f| f.f.kind).find(|k| !matches!(k, FuncKind::Block | FuncKind::Lambda));
-                if home == Some(FuncKind::ClassBody) {
+                if home == Some(FuncKind::ClassBody) || (home == Some(FuncKind::Eval) && self.eval_yield == crate::EvalYield::OutsideMethod) {
                     let loc = n.location();
                     let line = loc.start_line().max(1) as u32;
                     self.errs.push(Diagnostic::new(&self.file, line, loc.start_column(), "Invalid yield".to_string()));
                     return self.nil();
+                }
+                if home == Some(FuncKind::Eval) && !self.discarded {
+                    if let Some(accesses) = &mut self.eval_accesses {
+                        accesses.push(None);
+                    }
+                    if self.eval_yield == crate::EvalYield::Isolated {
+                        let line = self.t().line;
+                        self.errs.push(Diagnostic::new(&self.file, line, n.location().start_column(), "can not yield from isolated Proc"));
+                    }
                 }
                 // al2: flat literal keywords for yield too (call.rs call_proc_full
                 // converts for blocks without keyword params)
@@ -1585,7 +1764,7 @@ impl<'pr> Lower<'pr> {
                 d
             }
             N::FlipFlopNode { .. } => self.flip_flop(n),
-            N::DefinedNode { .. } => self.defined(&n.as_defined_node().unwrap().value()),
+            N::DefinedNode { .. } => if void { self.nil() } else { self.defined(&n.as_defined_node().unwrap().value()) },
 
             // ---- calls
             N::CallNode { .. } => self.call(&n.as_call_node().unwrap()),
@@ -1672,7 +1851,7 @@ impl<'pr> Lower<'pr> {
                 let c = n.as_singleton_class_node().unwrap();
                 let obj = self.expr(&c.expression());
                 let line = n.location().start_line().max(1) as u32;
-                self.begin_fn("singleton class".into(), FuncKind::ClassBody, line, scope::key(n, scope::K_SCLASS), false);
+                self.begin_fn(Function::SINGLETON_CLASS_NAME.into(), FuncKind::ClassBody, line, scope::key(n, scope::K_SCLASS), false);
                 self.declare_locals(&c.locals());
                 let v = self.body_fn(c.body());
                 self.term(Term::Return(v));
@@ -1779,7 +1958,7 @@ impl<'pr> Lower<'pr> {
                 let id = self.prog.str(b"");
                 let dst = self.reg();
                 let binary = self.src_binary();
-                self.emit(Inst::Str { dst, s: id, binary, frozen: true });
+                self.emit(Inst::Str { dst, s: id, binary, frozen: true, mutable: false });
                 regs.push(dst);
             } else {
                 regs.push(self.empty_src_str());
@@ -1787,7 +1966,9 @@ impl<'pr> Lower<'pr> {
         }
         for p in parts.iter() {
             let r = if let Some(e) = p.as_embedded_statements_node() {
-                self.stmts(e.statements())
+                let seq = e.statements();
+                let mark = self.coverage.is_some() && seq.as_ref().is_some_and(|s| s.body().len() > 1);
+                self.stmts_inner(seq, mark)
             } else if let Some(e) = p.as_embedded_variable_node() {
                 self.expr(&e.variable())
             } else {
@@ -1952,17 +2133,20 @@ impl<'pr> Lower<'pr> {
     }
 
     /// Runs `f` only when `recv` is not nil (safe navigation); value nil otherwise.
-    fn safe_nav(&mut self, recv: Reg, f: impl FnOnce(&mut Self) -> Reg) -> Reg {
+    fn safe_nav(&mut self, recv: Reg, group: Option<u32>, f: impl FnOnce(&mut Self) -> Reg) -> Reg {
         let res = self.reg();
         let isnil = self.reg();
         self.emit(Inst::IsNil { dst: isnil, src: recv });
         let (a, b, j) = (self.nb(), self.nb(), self.nb());
         self.branch(isnil, a, b);
         self.goto(a);
+        if let Some(g) = group {
+            self.coverage_point(jdruby_ir::coverage::Counter::Arm(g, 1));
+        }
         self.emit(Inst::Nil(res));
         self.jump(j);
         self.goto(b);
-        let v = f(self);
+        let v = self.coverage_path(group, 0, false, f);
         self.mv(res, v);
         self.jump(j);
         self.goto(j);
@@ -1992,7 +2176,7 @@ impl<'pr> Lower<'pr> {
             )
         };
         if safe {
-            self.safe_nav(r, body)
+            self.safe_nav(r, None, body)
         } else {
             body(self)
         }
@@ -2061,7 +2245,7 @@ impl<'pr> Lower<'pr> {
                 let fcall = rn.as_self_node().is_some();
                 let recv = self.expr(&rn);
                 let name = self.sym(c.name().as_slice());
-                Tgt::Call { recv, name, fcall }
+                Tgt::Call { recv, name, fcall, safe: c.is_safe_navigation() }
             }
             N::IndexTargetNode { .. } => {
                 let c = t.as_index_target_node().unwrap();
@@ -2094,9 +2278,13 @@ impl<'pr> Lower<'pr> {
         match t {
             Tgt::Simple(n) => self.assign_simple(&n, v),
             Tgt::Const { base, name } => self.emit(Inst::ConstSet { base, name, src: v }),
-            Tgt::Call { recv, name, fcall } => {
-                let d = self.reg();
-                self.emit(Inst::Send { dst: d, recv, name, args: vec![v], blk: None, flags: CallFlags { fcall, assign: true, ..Default::default() } });
+            Tgt::Call { recv, name, fcall, safe } => {
+                let store = |l: &mut Self| {
+                    let d = l.reg();
+                    l.emit(Inst::Send { dst: d, recv, name, args: vec![v], blk: None, flags: CallFlags { fcall, assign: true, ..Default::default() } });
+                    d
+                };
+                if safe { self.safe_nav(recv, None, store); } else { store(self); }
             }
             Tgt::Index { recv, mut regs, flags, blk } => {
                 if flags.splat {
@@ -2189,13 +2377,8 @@ impl<'pr> Lower<'pr> {
                 self.emit(Inst::ConstSet { base, name, src: v });
             }
             N::CallTargetNode { .. } => {
-                let c = t.as_call_target_node().unwrap();
-                let rn = c.receiver();
-                let fcall = rn.as_self_node().is_some();
-                let r = self.expr(&rn);
-                let name = self.sym(c.name().as_slice());
-                let d = self.reg();
-                self.emit(Inst::Send { dst: d, recv: r, name, args: vec![v], blk: None, flags: CallFlags { fcall, assign: true, ..Default::default() } });
+                let target = self.prep_target(t);
+                self.store_target(target, v);
             }
             N::IndexTargetNode { .. } => {
                 let c = t.as_index_target_node().unwrap();
@@ -2638,15 +2821,6 @@ impl<'pr> Lower<'pr> {
                 }
             }
         }
-        if n.receiver().is_none() && n.arguments().is_none() && (name == b"lambda" || name == b"proc") {
-            if let Some(b) = n.block().filter(|b| b.as_block_node().is_some()) {
-                let lambda = name == b"lambda";
-                let (f, _) = self.block_fn(&b, lambda);
-                let d = self.reg();
-                self.emit(Inst::MakeProc { dst: d, func: f, lambda });
-                return d;
-            }
-        }
         // al3: `'lit'.freeze` / `-'lit'` (ERB templates: every static chunk):
         // the interned frozen literal (CRuby opt_str_freeze/opt_str_uminus:
         // no allocation), then the send itself, so a redefined
@@ -2655,7 +2829,7 @@ impl<'pr> Lower<'pr> {
             if let Some(s) = n.receiver().and_then(|r| r.as_string_node()) {
                 let id = self.prog.str(s.unescaped());
                 let dst = self.reg();
-                self.emit(Inst::Str { dst, s: id, binary: s.is_forced_binary_encoding() || (self.src_binary() && !s.is_forced_utf8_encoding()), frozen: true });
+                self.emit(Inst::Str { dst, s: id, binary: s.is_forced_binary_encoding() || (self.src_binary() && !s.is_forced_utf8_encoding()), frozen: true, mutable: false });
                 return self.send(dst, name, vec![]);
             }
         }
@@ -2668,10 +2842,10 @@ impl<'pr> Lower<'pr> {
         // line of its message (`end.call`, `\n  .map`), as CRuby reports it
         if recv_node.is_some() {
             if let Some(ml) = n.message_loc() {
-                let l = ml.start_line().max(1) as u32;
-                if l > self.t().line && self.t().line != 0 {
+                let l = ml.start_line() as u32;
+                if (l as i32) > self.t().line as i32 && self.t().line != 0 {
                     self.t().line = l;
-                    self.emit(Inst::Line(l));
+                    self.emit(Inst::Position(l));
                 }
             }
         }
@@ -2709,6 +2883,13 @@ impl<'pr> Lower<'pr> {
             s.kwflat_next = !attr && (name != b"new" || crate::kwflat_new_on()) && crate::kwflat_on();
             s.lead_next = !attr && crate::splat_lead_on();
             let a = s.args(n.arguments(), n.block());
+            // `lambda { ... }` is a method call and may return an ordinary
+            // Proc. Its block needs the runtime arity check in bind_args.
+            if matches!(name, b"lambda" | b"send" | b"__send__" | b"public_send") {
+                if let Some(BlockArg::Literal(id)) = &a.blk {
+                    std::sync::Arc::make_mut(&mut s.prog.funcs[id.0 as usize].params).dynamic_lambda = true;
+                }
+            }
             let flags = CallFlags { fcall, vcall, assign: attr, ..a.flags };
             let last = a.last;
             let d = s.emit_call(a.catch_break, |d| Inst::Send { dst: d, recv, name: sym, args: a.regs, blk: a.blk, flags });
@@ -2720,7 +2901,8 @@ impl<'pr> Lower<'pr> {
             d
         };
         if n.is_safe_navigation() {
-            self.safe_nav(recv, body)
+            let group = if self.coverage.is_some() { self.coverage_safe_nav(n) } else { None };
+            self.safe_nav(recv, group, body)
         } else {
             body(self)
         }
@@ -2746,45 +2928,42 @@ impl<'pr> Lower<'pr> {
     fn inline_ensures(&mut self, down_to: usize) {
         let n = self.t().ens.len();
         for k in (down_to..n).rev() {
-            let (body, h, ei) = {
-                let e = &self.t().ens[k];
-                (e.body.as_ref().map(dup), e.handler, e.errinfo)
-            };
-            if let Some(prev) = ei {
+            if let Ens::Errinfo(prev) = self.t().ens[k] {
                 self.emit(Inst::ErrinfoSet { src: prev });
                 continue;
             }
             let saved = self.t().ens.split_off(k);
             let saved_h = self.t().handler;
-            self.enter_region(h);
-            if let Some(b) = body {
-                self.expr(&b);
+            match &saved[0] {
+                Ens::Ruby { body, handler } => {
+                    self.enter_region(*handler);
+                    if let Some(b) = body {
+                        self.expr(b);
+                    }
+                }
+                Ens::RegexpOnce { state, site, handler } => {
+                    self.enter_region(*handler);
+                    self.emit(Inst::RegexpOnceFinish { state: *state, site: *site, src: None });
+                }
+                Ens::Errinfo(_) => unreachable!(),
             }
             self.t().ens.extend(saved);
             self.t().handler = saved_h;
         }
     }
 
-    /// A block's `return`/`break` leaving rescue clauses of this block restores `$!` to its
-    /// value before the outermost of them (real ensure bodies run through handlers).
-    fn restore_errinfo_for_throw(&mut self) {
-        if let Some(prev) = self.t().ens.iter().find_map(|e| e.errinfo) {
-            self.emit(Inst::ErrinfoSet { src: prev });
-        }
-    }
-
     fn do_return(&mut self, v: Reg) {
-        let kind = self.t().f.kind;
-        let in_block = kind == FuncKind::Block;
-        if in_block {
+        let f = &self.t().f;
+        if matches!(f.kind, FuncKind::Block | FuncKind::Eval) || f.is_singleton_class_body() {
             // Find the home (method / lambda / top) frame.
             for f in self.fs.iter_mut().rev().skip(1) {
-                if f.f.kind != FuncKind::Block {
+                if f.f.kind != FuncKind::Block && !f.f.is_singleton_class_body() {
                     f.f.catches_return = true;
                     break;
                 }
             }
-            self.restore_errinfo_for_throw();
+            // A throw unwinds through handlers. Nested ensure bodies must
+            // still see the current $! until their own cleanup has run.
             self.term(Term::Throw { kind: ThrowKind::Return, val: v });
         } else {
             self.inline_ensures(0);
@@ -2800,7 +2979,6 @@ impl<'pr> Lower<'pr> {
             self.jump(brk);
         } else if self.t().f.kind == FuncKind::Block {
             self.t().has_break = true;
-            self.restore_errinfo_for_throw();
             self.term(Term::Throw { kind: ThrowKind::Break, val: v });
         } else {
             self.inline_ensures(0);
@@ -2823,17 +3001,23 @@ impl<'pr> Lower<'pr> {
     // ------------------------------------------------------------------
     // conditionals and loops
 
-    fn cond(&mut self, pred: &Node<'pr>, then: impl FnOnce(&mut Self) -> Reg, els: impl FnOnce(&mut Self) -> Reg) -> Reg {
+    fn cond(&mut self, n: &Node<'pr>, pred: &Node<'pr>, then: impl FnOnce(&mut Self, bool) -> Reg, els: impl FnOnce(&mut Self, bool) -> Reg) -> Reg {
+        let (group, folded, modifier) = if self.coverage.is_some() {
+            self.coverage_condition(n, pred)
+        } else {
+            let folded = coverage::truth(pred);
+            (None, folded, false)
+        };
         let c = self.expr(pred);
         let res = self.reg();
         let (a, b, j) = (self.nb(), self.nb(), self.nb());
         self.branch(c, a, b);
         self.goto(a);
-        let v = then(self);
+        let v = self.coverage_path(group, 0, folded == Some(false), |s| then(s, modifier));
         self.mv(res, v);
         self.jump(j);
         self.goto(b);
-        let v = els(self);
+        let v = self.coverage_path(group, 1, folded == Some(true), |s| els(s, modifier));
         self.mv(res, v);
         self.jump(j);
         self.goto(j);
@@ -2851,14 +3035,24 @@ impl<'pr> Lower<'pr> {
             self.branch(a, j, rhs);
         }
         self.goto(rhs);
+        // Both sides of && / || are compiled, including assignment and
+        // isolation checks. Coverage alone omits an unreachable right side.
+        let skip = self.coverage.is_some() && coverage::truth(l) == Some(!and);
+        let coverage = if skip { self.coverage.take() } else { None };
         let b = self.expr(r);
+        if skip {
+            self.coverage = coverage;
+        }
         self.mv(res, b);
         self.jump(j);
         self.goto(j);
         res
     }
 
-    fn while_loop(&mut self, pred: &Node<'pr>, body: Option<prism::StatementsNode<'pr>>, begin_mod: bool, until: bool) -> Reg {
+    fn while_loop(&mut self, n: &Node<'pr>, pred: &Node<'pr>, body: Option<prism::StatementsNode<'pr>>, begin_mod: bool, until: bool) -> Reg {
+        let group = if self.coverage.is_some() {
+            self.coverage_branch(if until { "until" } else { "while" }, n.location())
+        } else { None };
         let res = self.nil();
         let (cb, bb, eb) = (self.nb(), self.nb(), self.nb());
         self.jump(if begin_mod { bb } else { cb });
@@ -2870,6 +3064,9 @@ impl<'pr> Lower<'pr> {
             self.branch(c, bb, eb);
         }
         self.goto(bb);
+        if group.is_some() {
+            self.coverage_arm(group, 0, "body", body.as_ref());
+        }
         let ens = self.t().ens.len();
         self.t().loops.push(Loop { next: cb, brk: eb, redo: bb, res, ens });
         self.void_ctx = true;
@@ -2930,6 +3127,19 @@ impl<'pr> Lower<'pr> {
         self.write_local(n, name, depth, r);
     }
 
+    fn flip_test(&mut self, n: Option<Node<'pr>>) -> Reg {
+        let line_test = n.as_ref().is_some_and(|x| x.as_integer_node().is_some());
+        let val = self.opt_expr(n);
+        if !line_test {
+            return val;
+        }
+        // Integer endpoints in a flip-flop test the input line number.
+        let name = self.sym(b"$.");
+        let line = self.reg();
+        self.emit(Inst::GvarGet { dst: line, name });
+        self.send(val, b"==", vec![line])
+    }
+
     fn flip_flop(&mut self, n: &Node<'pr>) -> Reg {
         let ff = n.as_flip_flop_node().unwrap();
         // Hidden local of the nearest method scope (persists across block calls).
@@ -2941,7 +3151,7 @@ impl<'pr> Lower<'pr> {
         self.branch(st, on, off);
         // state off: test left
         self.goto(off);
-        let l = self.opt_expr(ff.left());
+        let l = self.flip_test(ff.left());
         let (became, stay_off) = (self.nb(), self.nb());
         self.branch(l, became, stay_off);
         self.goto(stay_off);
@@ -2953,7 +3163,7 @@ impl<'pr> Lower<'pr> {
         if ff.is_exclude_end() {
             self.jump(j);
         } else {
-            let r = self.opt_expr(ff.right());
+            let r = self.flip_test(ff.right());
             let reset = self.nb();
             self.branch(r, reset, j);
             self.goto(reset);
@@ -2963,7 +3173,7 @@ impl<'pr> Lower<'pr> {
         // state on: result true, test right
         self.goto(on);
         self.emit(Inst::True(res));
-        let r = self.opt_expr(ff.right());
+        let r = self.flip_test(ff.right());
         let reset = self.nb();
         self.branch(r, reset, j);
         self.goto(reset);
@@ -2976,9 +3186,10 @@ impl<'pr> Lower<'pr> {
     fn case_when(&mut self, n: &Node<'pr>) -> Reg {
         let c = n.as_case_node().unwrap();
         let v = c.predicate().map(|p| self.expr(&p));
+        let group = if self.coverage.is_some() { self.coverage_branch("case", n.location()) } else { None };
         let res = self.reg();
         let join = self.nb();
-        for w in c.conditions().iter() {
+        for (i, w) in c.conditions().iter().enumerate() {
             let Some(w) = w.as_when_node() else { continue };
             let body = self.nb();
             for cond in w.conditions().iter() {
@@ -2988,7 +3199,7 @@ impl<'pr> Lower<'pr> {
                 } else {
                     let x = self.expr(&cond);
                     let t = match v {
-                        Some(v) => self.send(x, b"===", vec![v]),
+                        Some(v) => self.send_internal(x, b"===", vec![v]),
                         None => x,
                     };
                     let next = self.nb();
@@ -2999,10 +3210,16 @@ impl<'pr> Lower<'pr> {
             let miss = self.nb();
             self.jump(miss);
             self.goto(body);
+            if group.is_some() {
+                self.coverage_arm(group, i as u32, "when", w.statements().as_ref());
+            }
             let r = self.stmts(w.statements());
             self.mv(res, r);
             self.jump(join);
             self.goto(miss);
+        }
+        if group.is_some() {
+            self.coverage_arm(group, c.conditions().len() as u32, "else", c.else_clause().and_then(|e| e.statements()).as_ref());
         }
         let r = self.stmts(c.else_clause().and_then(|e| e.statements()));
         self.mv(res, r);
@@ -3026,7 +3243,7 @@ impl<'pr> Lower<'pr> {
         self.goto(b);
         let x = self.send(a, b"[]", vec![i]);
         let t = match v {
-            Some(v) => self.send(x, b"===", vec![v]),
+            Some(v) => self.send_internal(x, b"===", vec![v]),
             None => x,
         };
         let inc = self.nb();
@@ -3058,14 +3275,13 @@ impl<'pr> Lower<'pr> {
         }
         let outer = self.t().handler;
         let mut hens = None;
-        let mut prev_errinfo = None;
+        let prev = self.gvar_get(b"$!");
+        let mut branch_start = None;
         if let Some(e) = &ens {
-            if e.statements().is_some_and(|s| ensure_jumps(&s.as_node())) {
-                prev_errinfo = Some(self.gvar_get(b"$!"));
-            }
+            branch_start = self.coverage_handler_start();
             let h = self.nb_h(outer);
             hens = Some(h);
-            self.t().ens.push(Ens { body: e.statements().map(|s| s.as_node()), handler: outer, errinfo: None });
+            self.t().ens.push(Ens::Ruby { body: e.statements().map(|s| s.as_node()), handler: outer });
             self.enter_region(Some(h));
         }
         let res = match resc {
@@ -3079,7 +3295,7 @@ impl<'pr> Lower<'pr> {
                 }
                 let els_st = els.map(|e| e.statements());
                 let els_fn: Option<Box<dyn FnOnce(&mut Self) -> Reg + 'pr>> = els_st.map(|st| Box::new(move |s: &mut Self| s.stmts(st)) as Box<dyn FnOnce(&mut Self) -> Reg + 'pr>);
-                self.rescue_region(|s| s.stmts(stm), clauses, els_fn)
+                self.rescue_region(prev, |s| s.stmts(stm), clauses, els_fn)
             }
             None => {
                 let v = self.stmts(stm);
@@ -3099,25 +3315,24 @@ impl<'pr> Lower<'pr> {
             }
             let join = self.nb();
             self.jump(join);
-            // exceptional path
-            self.goto(h);
-            let saved = self.reg();
-            self.emit(Inst::PendingSave(saved));
-            // A jump out of an ensure that runs for an exception discards it: $! goes back
-            // to its value at begin entry (CRuby). Only when the body can jump.
-            let jumps = e.statements().is_some_and(|s| ensure_jumps(&s.as_node()));
-            if jumps {
-                self.t().ens.push(Ens { body: None, handler: outer, errinfo: Some(prev_errinfo.unwrap()) });
-            }
-            if let Some(s) = e.statements() {
-                self.stmts(Some(s));
-            }
-            if jumps {
-                self.t().ens.pop();
-            }
-            self.emit(Inst::PendingRestore { saved });
-            self.term(Term::Propagate);
+            self.errinfo_region(h, prev, |s| {
+                s.cleanup_handler(h, |s| {
+                    // The exceptional edge did not run the inline copy, so
+                    // emit the first source line again for caller and backtraces.
+                    s.t().line = 0;
+                    s.t().trace_line = None;
+                    if let Some(body) = e.statements() {
+                        if s.coverage.is_some() {
+                            s.coverage_reset_line();
+                        }
+                        s.stmts(Some(body));
+                    }
+                });
+            });
             self.goto(join);
+            if let Some(start) = branch_start {
+                self.coverage_handler(start, e.location());
+            }
         }
         res
     }
@@ -3125,14 +3340,13 @@ impl<'pr> Lower<'pr> {
     #[allow(clippy::type_complexity)]
     fn rescue_region(
         &mut self,
+        prev: Reg,
         body: impl FnOnce(&mut Self) -> Reg,
         clauses: Vec<(Vec<Node<'pr>>, Option<Node<'pr>>, Box<dyn FnOnce(&mut Self) -> Reg + 'pr>)>,
         els: Option<Box<dyn FnOnce(&mut Self) -> Reg + 'pr>>,
     ) -> Reg {
         let outer = self.t().handler;
         let res = self.reg();
-        // `$!` as it was on entry, restored after a rescue clause runs.
-        let prev = self.gvar_get(b"$!");
         let hr = self.nb_h(outer);
         let join = self.nb_h(outer);
         self.t().handler = Some(hr);
@@ -3147,58 +3361,57 @@ impl<'pr> Lower<'pr> {
             self.mv(res, v);
         }
         self.jump(join);
-        // handler
-        self.goto(hr);
-        let exc = self.reg();
-        self.emit(Inst::ExcTake(exc));
-        for (excs, reference, cbody) in clauses {
-            let hit = self.nb();
-            let mut ms = vec![];
-            if excs.is_empty() {
-                ms.push(self.const_top(b"StandardError"));
-            }
-            for e in &excs {
-                if let Some(s) = e.as_splat_node() {
-                    let x = self.opt_expr(s.expression());
-                    let a = self.reg();
-                    self.emit(Inst::Splat { dst: a, src: x });
-                    ms.push(a);
-                } else {
-                    ms.push(self.expr(e));
+        let ens = self.t().ens.len();
+        self.errinfo_region(hr, prev, |s| {
+            s.goto(hr);
+            let exc = s.reg();
+            s.emit(Inst::ExcTake(exc));
+            for (excs, reference, cbody) in clauses {
+                let hit = s.nb();
+                let mut ms = vec![];
+                if excs.is_empty() {
+                    ms.push(s.const_top(b"StandardError"));
                 }
-                // Test each matcher as soon as it is evaluated (CRuby order).
-                let m = ms.pop().unwrap();
-                let t = self.reg();
-                self.emit(Inst::ExcMatch { dst: t, exc, matcher: m });
-                let next = self.nb();
-                self.branch(t, hit, next);
-                self.goto(next);
+                for e in &excs {
+                    if let Some(splat) = e.as_splat_node() {
+                        let x = s.opt_expr(splat.expression());
+                        let a = s.reg();
+                        s.emit(Inst::Splat { dst: a, src: x });
+                        ms.push(a);
+                    } else {
+                        ms.push(s.expr(e));
+                    }
+                    // Test each matcher as soon as it is evaluated (CRuby order).
+                    let m = ms.pop().unwrap();
+                    let t = s.reg();
+                    s.emit(Inst::ExcMatch { dst: t, exc, matcher: m });
+                    let next = s.nb();
+                    s.branch(t, hit, next);
+                    s.goto(next);
+                }
+                if let Some(m) = ms.pop() {
+                    let t = s.reg();
+                    s.emit(Inst::ExcMatch { dst: t, exc, matcher: m });
+                    let next = s.nb();
+                    s.branch(t, hit, next);
+                    s.goto(next);
+                }
+                let miss = s.nb();
+                s.jump(miss);
+                s.goto(hit);
+                if let Some(r) = reference {
+                    s.assign(&r, exc);
+                }
+                s.t().retry.push((start, ens));
+                let v = cbody(s);
+                s.t().retry.pop();
+                s.mv(res, v);
+                s.emit(Inst::ErrinfoSet { src: prev });
+                s.jump(join);
+                s.goto(miss);
             }
-            if let Some(m) = ms.pop() {
-                let t = self.reg();
-                self.emit(Inst::ExcMatch { dst: t, exc, matcher: m });
-                let next = self.nb();
-                self.branch(t, hit, next);
-                self.goto(next);
-            }
-            let miss = self.nb();
-            self.jump(miss);
-            self.goto(hit);
-            if let Some(r) = reference {
-                self.assign(&r, exc);
-            }
-            self.t().retry.push(start);
-            let h = self.t().handler;
-            self.t().ens.push(Ens { body: None, handler: h, errinfo: Some(prev) });
-            let v = cbody(self);
-            self.t().ens.pop();
-            self.t().retry.pop();
-            self.mv(res, v);
-            self.emit(Inst::ErrinfoSet { src: prev });
-            self.jump(join);
-            self.goto(miss);
-        }
-        self.term(Term::Raise(exc));
+            s.term(Term::Raise(exc));
+        });
         self.goto(join);
         res
     }
@@ -3413,7 +3626,26 @@ impl<'pr> Lower<'pr> {
         let npos = (self.t().f.params.req + self.t().f.params.opt) as usize;
         let sig: Vec<(DeclTy, bool)> = sig.into_iter().take(npos).collect();
         self.sig_checks(d.name().as_slice(), &sig);
-        let v = self.body_fn(d.body());
+        if self.coverage.is_some() {
+            self.coverage_method(n);
+        }
+        // An endless def's expression shares the header line. A regular
+        // single-line def has separate definition and body events.
+        let body = d.body();
+        let v = if self.coverage.is_some() && d.end_keyword_loc().is_none()
+            && body.as_ref().is_some_and(|b| b.location().start_line() == line as i32 && b.as_statements_node().is_some())
+        {
+            self.stmts_inner(body.as_ref().and_then(|b| b.as_statements_node()), false)
+        } else {
+            self.body_fn(body)
+        };
+        // An implicit :return is attributed to the end of the definition.
+        // Explicit returns and exceptional exits keep their own position.
+        // The closing keyword is not executable for TracePoint :line.
+        let end = d.location().end_line() as u32;
+        if !self.terminated() && self.t().line != end {
+            self.emit(Inst::Position(end));
+        }
         self.term(Term::Return(v));
         let (func, _) = self.end_fn();
         if self.partial.is_none() {
@@ -3667,11 +3899,12 @@ impl<'pr> Lower<'pr> {
     fn case_in(&mut self, n: &Node<'pr>) -> Reg {
         let c = n.as_case_match_node().unwrap();
         let v = self.opt_expr(c.predicate());
+        let group = if self.coverage.is_some() { self.coverage_branch("case", n.location()) } else { None };
         let res = self.reg();
         let join = self.nb();
         let single = c.conditions().len() == 1 && c.else_clause().is_none();
         self.pm_begin(v, single);
-        for i in c.conditions().iter() {
+        for (index, i) in c.conditions().iter().enumerate() {
             let Some(i) = i.as_in_node() else { continue };
             let next = self.nb();
             let mut p = i.pattern();
@@ -3695,10 +3928,16 @@ impl<'pr> Lower<'pr> {
                 };
                 self.pcheck(t, next, |s| s.pmsg(b"guard clause does not return true", vec![]));
             }
+            if group.is_some() {
+                self.coverage_arm(group, index as u32, "in", i.statements().as_ref());
+            }
             let r = self.stmts(i.statements());
             self.mv(res, r);
             self.jump(join);
             self.goto(next);
+        }
+        if group.is_some() {
+            self.coverage_arm(group, c.conditions().len() as u32, "else", c.else_clause().and_then(|e| e.statements()).as_ref());
         }
         match c.else_clause() {
             Some(e) => {
@@ -3780,7 +4019,7 @@ impl<'pr> Lower<'pr> {
     }
 
     fn pat_eqq(&mut self, k: Reg, v: Reg, fail: BlockId) {
-        let t = self.send(k, b"===", vec![v]);
+        let t = self.send_internal(k, b"===", vec![v]);
         self.pcheck(t, fail, |s| s.pmsg(b"%p === %p does not return true", vec![k, v]));
     }
 
@@ -3851,7 +4090,8 @@ impl<'pr> Lower<'pr> {
                 let rest = a.rest();
                 let len = self.send(d, b"length", vec![]);
                 let k = self.int(pre + post);
-                let has_rest = rest.as_ref().is_some_and(|r| r.as_splat_node().is_some());
+                // A trailing comma introduces an implicit, unnamed rest.
+                let has_rest = rest.is_some();
                 let t = self.send(len, if has_rest { b">=" } else { b"==" }, vec![k]);
                 let fmt: &[u8] = if has_rest { b"%p length mismatch (given %p, expected %p+)" } else { b"%p length mismatch (given %p, expected %p)" };
                 self.pcheck(t, fail, |s| s.pmsg(fmt, vec![d, len, k]));

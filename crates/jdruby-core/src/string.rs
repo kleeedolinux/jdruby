@@ -9,8 +9,11 @@ pub fn bytes(v: Value) -> &'static mut StrBuf {
 fn utf8(v: Value) -> bool {
     str_enc(v) == ENC_UTF8
 }
-fn modify(th: &mut Thread, v: Value) -> R<()> {
+pub(crate) fn modify(th: &mut Thread, v: Value) -> R<()> {
     check_frozen(th, v)?;
+    if hdr(v).flags & FL_EXIVAR != 0 && ivar_get(v, intern("__io_buffer_lock")) == v {
+        return Err(th.runtime_error("can't modify string; temporarily locked"));
+    }
     unchill(th, v)
 }
 /// First mutation of a chilled String: it becomes a plain String; a deprecation
@@ -45,6 +48,7 @@ fn new_like(v: Value, b: Vec<u8>) -> Value {
 pub enum MbKind {
     Single,
     Utf8,
+    Cesu8,
     EucJp,
     Sjis,
     Gbk,
@@ -68,7 +72,8 @@ pub fn mb_kind(enc: u64) -> MbKind {
         return MbKind::Single;
     }
     match enc_info(enc).name {
-        "UTF8-MAC" | "CESU-8" | "UTF8-DoCoMo" | "UTF8-KDDI" | "UTF8-SoftBank" => MbKind::Utf8,
+        "UTF8-MAC" | "UTF8-DoCoMo" | "UTF8-KDDI" | "UTF8-SoftBank" => MbKind::Utf8,
+        "CESU-8" => MbKind::Cesu8,
         "EUC-JP" | "eucJP-ms" | "CP51932" | "EUC-JIS-2004" | "CP20932" => MbKind::EucJp,
         "Shift_JIS" | "Windows-31J" | "MacJapanese" | "SJIS-DoCoMo" | "SJIS-KDDI" | "SJIS-SoftBank" => MbKind::Sjis,
         "GBK" | "CP936" => MbKind::Gbk,
@@ -79,9 +84,39 @@ pub fn mb_kind(enc: u64) -> MbKind {
         "UTF-16BE" | "UCS-2BE" => MbKind::Utf16Be,
         "UTF-32LE" | "UCS-4LE" => MbKind::Utf32Le,
         "UTF-32BE" => MbKind::Utf32Be,
-        "Emacs-Mule" => MbKind::EmacsMule,
+        "Emacs-Mule" | "stateless-ISO-2022-JP" | "stateless-ISO-2022-JP-KDDI" => MbKind::EmacsMule,
         _ => MbKind::Single,
     }
+}
+/// CESU-8 represents a supplementary character as two UTF-8-encoded
+/// surrogate code units. Err(n) gives the length of a malformed or
+/// incomplete prefix, excluding any byte that must be read again.
+fn cesu_char(b: &[u8]) -> Result<(usize, u32), usize> {
+    let n = match b[0] {
+        0..=0x7f => return Ok((1, b[0] as u32)),
+        0xc2..=0xdf => 2,
+        0xed if matches!(b.get(1), Some(0xa0..=0xaf)) => 6,
+        0xe0..=0xef => 3,
+        _ => return Err(1),
+    };
+    for i in 1..n {
+        let Some(&byte) = b.get(i) else { return Err(i) };
+        let valid = match i {
+            1 if b[0] == 0xe0 => (0xa0..=0xbf).contains(&byte),
+            1 if b[0] == 0xed => (0x80..=0xaf).contains(&byte),
+            3 => byte == 0xed,
+            4 => (0xb0..=0xbf).contains(&byte),
+            _ => (0x80..=0xbf).contains(&byte),
+        };
+        if !valid { return Err(i); }
+    }
+    let low = |i: usize| ((b[i] & 0x3f) as u32) << 6 | (b[i + 1] & 0x3f) as u32;
+    let cp = match n {
+        2 => ((b[0] & 0x1f) as u32) << 6 | (b[1] & 0x3f) as u32,
+        3 => ((b[0] & 0x0f) as u32) << 12 | low(1),
+        _ => 0x10000 + ((low(1) & 0x3ff) << 10) + (low(4) & 0x3ff),
+    };
+    Ok((n, cp))
 }
 /// Byte length of the character at `i` (1 for a broken/truncated one).
 pub fn kind_char_len(k: MbKind, b: &[u8], i: usize) -> usize {
@@ -91,6 +126,7 @@ pub fn kind_char_len(k: MbKind, b: &[u8], i: usize) -> usize {
     match k {
         MbKind::Single => 1,
         MbKind::Utf8 => char_len_at(b, i),
+        MbKind::Cesu8 => cesu_char(&b[i..]).map_or(1, |(n, _)| n),
         MbKind::EucJp => match c {
             0x8e => trail(2, &|t| (0xa1..=0xfe).contains(&t)),
             0x8f => trail(3, &|t| (0xa1..=0xfe).contains(&t)),
@@ -138,6 +174,44 @@ pub fn kind_char_len(k: MbKind, b: &[u8], i: usize) -> usize {
 }
 pub fn enc_char_len(enc: u64, b: &[u8], i: usize) -> usize {
     kind_char_len(mb_kind(enc), b, i)
+}
+/// True for a possible prefix of a character that needs more input.
+/// A complete character and a malformed prefix must both let IO#getc
+/// return immediately, even if a pipe's writer is still open.
+pub(crate) fn char_incomplete(k: MbKind, b: &[u8]) -> bool {
+    use MbKind::*;
+    let Some(&lead) = b.first() else { return false };
+    if k == Cesu8 {
+        return b.len() < 6 && matches!(lead, 0xc2..=0xef) && cesu_char(b) == Err(b.len());
+    }
+    if b.len() >= 4 { return false; }
+    match k {
+        Single | Cesu8 => false,
+        Utf8 => {
+            if lead < 0xc2 || lead > 0xf4 || b.len() >= utf8_len(lead) { return false; }
+            std::str::from_utf8(b).is_err_and(|e| e.error_len().is_none())
+        }
+        Utf16Le | Utf16Be => {
+            if b.len() < 2 { return true; }
+            let hi = if k == Utf16Le { b[1] } else { b[0] };
+            (0xd8..=0xdb).contains(&hi) && (b.len() == 2 || k == Utf16Le || (0xdc..=0xdf).contains(&b[2]))
+        }
+        Utf32Le | Utf32Be => true,
+        EucJp => match lead {
+            0x8e | 0xa1..=0xfe => b.len() == 1,
+            0x8f => b.len() == 1 || b.len() == 2 && (0xa1..=0xfe).contains(&b[1]),
+            _ => false,
+        },
+        Sjis => b.len() == 1 && matches!(lead, 0x81..=0x9f | 0xe0..=0xfc),
+        Gbk | Big5 => b.len() == 1 && (0x81..=0xfe).contains(&lead),
+        Euc2 => b.len() == 1 && (0xa1..=0xfe).contains(&lead),
+        Gb18030 => (0x81..=0xfe).contains(&lead)
+            && (b.len() == 1 || b[1].is_ascii_digit() && (b.len() == 2 || (0x81..=0xfe).contains(&b[2]))),
+        EmacsMule => {
+            let len = match lead { 0x81..=0x8f => 2, 0x90..=0x9b => 3, 0x9c..=0x9d => 4, _ => 1 };
+            b.len() < len && b[1..].iter().all(|&v| v >= 0xa0)
+        }
+    }
 }
 /// One character per byte for this string (single-byte encoding, or ASCII-only content
 /// in an ASCII-compatible one).
@@ -204,6 +278,7 @@ fn char_code(c: &[u8]) -> u32 {
 fn char_code_enc(c: &[u8], enc: u64) -> u32 {
     match mb_kind(enc) {
         MbKind::Utf8 => char_code(c),
+        MbKind::Cesu8 => cesu_char(c).map_or(c[0] as u32, |(_, cp)| cp),
         MbKind::Single => c[0] as u32,
         MbKind::Utf16Le | MbKind::Utf16Be => {
             let le = mb_kind(enc) == MbKind::Utf16Le;
@@ -307,7 +382,7 @@ fn s_to_s(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     }
 }
 fn s_inspect(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    Ok(str_from(str_inspect(s)))
+    Ok(str_from_vec(str_inspect(s).into_bytes(), inspect_encoding()))
 }
 pub fn compat_error_class() -> Value {
     let ec = vm().c.encoding;
@@ -1137,20 +1212,7 @@ fn s_byterindex(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return Err(th.raise(vm().c.index_error, format!("offset {} does not land on character boundary", start)));
     }
     if is_regexp(a[0]) {
-        // reverse search: the last match starting at or before `start`
-        let mut pos = st as i64;
-        while pos >= 0 {
-            let p = pos as usize;
-            if p == bytes(s).len() || !utf8(s) || (bytes(s)[p] & 0xc0) != 0x80 {
-                if let Some(m) = crate::regexp::re_match_at(th, a[0], s, p)? {
-                    set_last_match(th, m);
-                    return Ok(usz(p));
-                }
-            }
-            pos -= 1;
-        }
-        set_last_match(th, Value::NIL);
-        return Ok(Value::NIL);
+        return Ok(crate::regexp::re_rsearch(th, a[0], s, st)?.map_or(Value::NIL, |m| usz(md_regs(m)[0].unwrap().0)));
     }
     let pat = expect_str(th, a[0])?;
     enc_check(th, s, pat)?;
@@ -1203,16 +1265,7 @@ fn s_rindex(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     }
     let bstart = char_to_byte_index(s, start.min(n) as usize).unwrap_or(bytes(s).len());
     if is_regexp(a[0]) {
-        let mut pos = bstart as i64;
-        while pos >= 0 {
-            if let Some(m) = crate::regexp::re_match_at(th, a[0], s, pos as usize)? {
-                set_last_match(th, m);
-                return Ok(usz(byte_to_char_index(s, pos as usize)));
-            }
-            pos -= 1;
-        }
-        set_last_match(th, Value::NIL);
-        return Ok(Value::NIL);
+        return Ok(crate::regexp::re_rsearch(th, a[0], s, bstart)?.map_or(Value::NIL, |m| usz(byte_to_char_index(s, md_regs(m)[0].unwrap().0))));
     }
     let pat = expect_str(th, a[0])?;
     if str_compat(s, pat).is_none() {
@@ -1271,8 +1324,17 @@ fn s_end_with(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         if bytes(s).ends_with(bytes(p)) {
             // compat12: the suffix must start on a character boundary (rb_enc_left_char_head)
             let off = bytes(s).len() - bytes(p).len();
-            if str_enc(s) == ENC_UTF8 && off < bytes(s).len() && utf8_mid_char(bytes(s), off) {
-                continue;
+            if off > 0 && off < bytes(s).len() {
+                let enc = str_enc(s);
+                if enc == ENC_UTF8 {
+                    if utf8_mid_char(bytes(s), off) { continue; }
+                } else if !bytewise(s) {
+                    let mut i = 0;
+                    while i < off {
+                        i += enc_char_len(enc, bytes(s), i);
+                    }
+                    if i != off { continue; }
+                }
             }
             return Ok(Value::TRUE);
         }
@@ -1314,10 +1376,10 @@ fn s_scan(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     let re = to_regexp(th, a[0])?;
     let out = ary_new(vec![]);
     let mut pos = 0;
-    let src = new_like(s, bytes(s).clone());
+    let src = freeze(new_like(s, bytes(s).clone()));
     let mut last = Value::NIL;
     while pos <= bytes(src).len() {
-        let m = match re_search(th, re, src, pos, true)? {
+        let m = match crate::regexp::re_search_loop(th, re, src, pos, true)? {
             Some(m) => m,
             None => break,
         };
@@ -1433,7 +1495,7 @@ fn md_direct_on() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| std::env::var("JDRUBY_SUB_STR_MD").as_deref() != Ok("0"))
 }
-fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R<Option<(Vec<u8>, u64)>> {
+fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool, bang: bool) -> R<Option<(Vec<u8>, u64)>> {
     if a.is_empty() || a.len() > 2 {
         return Err(raise_argc(th, a.len(), 1, 2));
     }
@@ -1489,6 +1551,7 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
         _ => freeze(new_like(s, bytes(s).clone())),
     };
     let src: &[u8] = &bytes(srcv)[..];
+    let original = bytes(s).as_ptr();
     let mut out = Vec::new();
     let se = str_enc(s);
     let mut enc = se;
@@ -1526,7 +1589,7 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
                 }
                 None => break,
             },
-            Pat::Re(re) => match if let Some(m) = first_m.take() { Some(m) } else { re_search(th, *re, srcv, pos, true)? } {
+            Pat::Re(re) => match if let Some(m) = first_m.take() { Some(m) } else { crate::regexp::re_search_loop(th, *re, srcv, pos, true)? } {
                 Some(m) => (md_regs(m).to_vec(), crate::regexp::md_names_ref(m), m),
                 None => break,
             },
@@ -1561,6 +1624,12 @@ fn sub_impl(th: &mut Thread, s: Value, a: &[Value], b: Value, global: bool) -> R
                     set_last_match(th, md);
                 }
             }
+        }
+        if bang && rep.is_none_or(is_hash) {
+            if bytes(s).len() != src.len() || bytes(s).as_ptr() != original && bytes(s).as_slice() != src {
+                return Err(th.raise(vm().c.runtime_error, "string modified"));
+            }
+            check_frozen(th, s)?;
         }
         last = me;
         if !global {
@@ -1611,7 +1680,7 @@ fn sub_lazy_src() -> bool {
     *V.get_or_init(|| std::env::var("JDRUBY_SUB_LAZY_SRC").as_deref() != Ok("0"))
 }
 fn s_sub(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
-    Ok(match sub_impl(th, s, a, b, false)? {
+    Ok(match sub_impl(th, s, a, b, false, false)? {
         Some((r, e)) => str_from_vec(r, e),
         None => new_like(s, bytes(s).clone()),
     })
@@ -1620,14 +1689,14 @@ fn s_gsub(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     if a.len() == 1 && b.is_nil() {
         return enum_for(th, s, "gsub", a);
     }
-    Ok(match sub_impl(th, s, a, b, true)? {
+    Ok(match sub_impl(th, s, a, b, true, false)? {
         Some((r, e)) => str_from_vec(r, e),
         None => new_like(s, bytes(s).clone()),
     })
 }
 fn s_sub_bang(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
     modify(th, s)?;
-    Ok(match sub_impl(th, s, a, b, false)? {
+    Ok(match sub_impl(th, s, a, b, false, true)? {
         Some((r, e)) => {
             str_replace_bytes(s, &r);
             if str_enc(s) != e {
@@ -1643,7 +1712,7 @@ fn s_gsub_bang(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
         return enum_for(th, s, "gsub!", a);
     }
     modify(th, s)?;
-    Ok(match sub_impl(th, s, a, b, true)? {
+    Ok(match sub_impl(th, s, a, b, true, true)? {
         Some((r, e)) => {
             str_replace_bytes(s, &r);
             if str_enc(s) != e {
@@ -1769,7 +1838,7 @@ fn s_split(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
                 break;
             }
             pieces += 1;
-            let m = match re_search(th, re, srcv, pos, false)? {
+            let m = match crate::regexp::re_search_loop(th, re, srcv, pos, false)? {
                 Some(m) => m,
                 None => {
                     parts.push(src[start..].to_vec());
@@ -2072,7 +2141,24 @@ fn s_codepoints(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
 }
 
 // ---- case / whitespace ------------------------------------------------------------------
+fn wide_unicode(enc: u64) -> bool {
+    matches!(mb_kind(enc), MbKind::Utf16Le | MbKind::Utf16Be | MbKind::Utf32Le | MbKind::Utf32Be)
+}
 fn map_str(s: Value, f: impl Fn(&str) -> String) -> Vec<u8> {
+    let enc = str_enc(s);
+    if wide_unicode(enc) {
+        let mut text = String::new();
+        each_char_slice(bytes(s), enc, |c| {
+            if let Some(ch) = char::from_u32(char_code_enc(c, enc)) {
+                text.push(ch);
+            }
+        });
+        let mut out = Vec::with_capacity(bytes(s).len());
+        for ch in f(&text).chars() {
+            encode_cp(ch as u32, enc, &mut out);
+        }
+        return out;
+    }
     match std::str::from_utf8(bytes(s)) {
         Ok(st) if utf8(s) => f(st).into_bytes(),
         _ => {
@@ -2082,7 +2168,7 @@ fn map_str(s: Value, f: impl Fn(&str) -> String) -> Vec<u8> {
     }
 }
 fn ascii_only(s: Value) -> bool {
-    !utf8(s) || bytes(s).is_ascii()
+    !wide_unicode(str_enc(s)) && (!utf8(s) || bytes(s).is_ascii())
 }
 fn upcase(s: Value) -> Vec<u8> {
     if ascii_only(s) { bytes(s).to_ascii_uppercase() } else { map_str(s, |x| x.to_uppercase()) }
@@ -2216,7 +2302,7 @@ fn turkic_down(c: char) -> String {
 /// encoding raises ArgumentError (the :ascii option skips the check).
 fn casemap_check(th: &mut Thread, s: Value, ascii: bool) -> R<()> {
     let b = bytes(s);
-    if !ascii && mb_kind(str_enc(s)) != MbKind::Single && !b.is_ascii() && !enc_valid(b, str_enc(s)) {
+    if (wide_unicode(str_enc(s)) || !ascii && mb_kind(str_enc(s)) != MbKind::Single && !b.is_ascii()) && !enc_valid(b, str_enc(s)) {
         return Err(th.arg_error("input string invalid"));
     }
     Ok(())
@@ -2224,14 +2310,18 @@ fn casemap_check(th: &mut Thread, s: Value, ascii: bool) -> R<()> {
 bang_pair!(s_upcase, s_upcase_b, |th, s, a| {
     let (ascii, turkic) = case_flags(th, a, false)?;
     casemap_check(th, s, ascii)?;
-    if ascii { return Ok(bytes(s).to_ascii_uppercase()); }
+    if ascii {
+        return Ok(if wide_unicode(str_enc(s)) { map_str(s, str::to_ascii_uppercase) } else { bytes(s).to_ascii_uppercase() });
+    }
     if turkic { return Ok(map_str(s, |x| x.chars().map(turkic_up).collect())); }
     Ok(upcase(s))
 });
 bang_pair!(s_downcase, s_downcase_b, |th, s, a| {
     let (ascii, turkic) = case_flags(th, a, true)?;
     casemap_check(th, s, ascii)?;
-    if ascii { return Ok(bytes(s).to_ascii_lowercase()); }
+    if ascii {
+        return Ok(if wide_unicode(str_enc(s)) { map_str(s, str::to_ascii_lowercase) } else { bytes(s).to_ascii_lowercase() });
+    }
     if turkic { return Ok(map_str(s, |x| x.chars().map(turkic_down).collect())); }
     if a.iter().any(|v| v.is_static_sym() && sym_str(*v) == "fold") {
         return Ok(map_str(s, |x| x.chars().map(|c| match c { 'ß' | 'ẞ' => "ss".to_string(), 'ſ' => "s".to_string(), _ => c.to_lowercase().collect() }).collect()));
@@ -2242,6 +2332,9 @@ bang_pair!(s_capitalize, s_capitalize_b, |th, s, a| {
     let (ascii, turkic) = case_flags(th, a, false)?;
     casemap_check(th, s, ascii)?;
     if ascii {
+        if wide_unicode(str_enc(s)) {
+            return Ok(map_str(s, |x| x.chars().enumerate().map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect()));
+        }
         let mut b = bytes(s).to_ascii_lowercase();
         if let Some(c) = b.first_mut() {
             c.make_ascii_uppercase();
@@ -2257,6 +2350,9 @@ bang_pair!(s_swapcase, s_swapcase_b, |th, s, a| {
     let (ascii, turkic) = case_flags(th, a, false)?;
     casemap_check(th, s, ascii)?;
     if ascii {
+        if wide_unicode(str_enc(s)) {
+            return Ok(map_str(s, |x| x.chars().map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() }).collect()));
+        }
         return Ok(bytes(s).iter().map(|&c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() }).collect());
     }
     if turkic {
@@ -2269,21 +2365,33 @@ bang_pair!(s_swapcase, s_swapcase_b, |th, s, a| {
 fn strip_sel(th: &mut Thread, s: Value, a: &[Value], left: bool, right: bool) -> R<Vec<u8>> {
     enc_check_all(th, s, a)?;
     let b = bytes(s).clone();
-    if a.is_empty() {
+    if a.is_empty() && bytewise(s) && (str_enc(s) != ENC_ASCII || b.is_ascii()) {
         let (x, y) = strip_range(&b, left, right);
         return Ok(b[x..y].to_vec());
     }
-    let set = CharSet::build(th, a)?;
+    let set = if a.is_empty() { None } else { Some(CharSet::build(th, a)?) };
+    let enc = str_enc(s);
+    let strip = |th: &mut Thread, c: &[u8], from_left: bool| -> R<bool> {
+        if !enc_valid(c, enc) {
+            let msg = format!("invalid byte sequence in {}", enc_info(enc).name);
+            return Err(if from_left { th.arg_error(msg) } else { th.raise(compat_error_class(), msg) });
+        }
+        if let Some(set) = &set {
+            return Ok(set.contains_bytes(c));
+        }
+        let cp = char_code_enc(c, enc);
+        Ok(cp < 0x80 && is_space(cp as u8))
+    };
     let offs = char_offsets_enc(&b, str_enc(s));
     let n = offs.len() - 1;
     let (mut i, mut j) = (0, n);
     if left {
-        while i < j && set.contains_bytes(&b[offs[i]..offs[i + 1]]) {
+        while i < j && strip(th, &b[offs[i]..offs[i + 1]], true)? {
             i += 1;
         }
     }
     if right {
-        while j > i && set.contains_bytes(&b[offs[j - 1]..offs[j]]) {
+        while j > i && strip(th, &b[offs[j - 1]..offs[j]], false)? {
             j -= 1;
         }
     }
@@ -2339,11 +2447,15 @@ bang_pair!(s_chomp, s_chomp_b, |th, s, a| {
 });
 bang_pair!(s_chop, s_chop_b, |_, s, _| {
     let b = bytes(s);
-    if b.ends_with(b"\r\n") {
-        return Ok(b[..b.len() - 2].to_vec());
+    let enc = str_enc(s);
+    let offs = char_offsets_enc(b, enc);
+    let n = offs.len() - 1;
+    if n == 0 {
+        return Ok(vec![]);
     }
-    let offs = char_offsets_enc(b, str_enc(s));
-    Ok(if offs.len() >= 2 { b[..offs[offs.len() - 2]].to_vec() } else { vec![] })
+    let code = |i: usize| char_code_enc(&b[offs[i]..offs[i + 1]], enc);
+    let end = if n >= 2 && code(n - 1) == 10 && code(n - 2) == 13 { n - 2 } else { n - 1 };
+    Ok(b[..offs[end]].to_vec())
 });
 bang_pair!(s_reverse, s_reverse_b, |_, s, _| Ok(chars_vec(s).into_iter().rev().flatten().collect()));
 bang_pair!(s_squeeze, s_squeeze_b, |th, s, a| {
@@ -2445,6 +2557,9 @@ impl CharSet {
         let mut sets = Vec::new();
         for &v in a {
             let v = expect_str(th, v)?;
+            if !enc_valid(bytes(v), str_enc(v)) {
+                return Err(th.arg_error(format!("invalid byte sequence in {}", enc_info(str_enc(v)).name)));
+            }
             let r = parse_ranges(bytes(v));
             // CRuby tr_setup_table: a descending range is an error (count/delete/squeeze/strip selectors)
             if let Some(&(x, y)) = r.1.iter().find(|(x, y)| y < x) {
@@ -2735,8 +2850,10 @@ pub fn str_to_f(b: &[u8]) -> f64 {
     out.parse::<f64>().unwrap_or(0.0)
 }
 fn s_upto(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
+    check_args(th, a, 1, 2)?;
     need_block!(th, b, s, "upto", a);
     let e = expect_str(th, a[0])?;
+    enc_check(th, s, e)?;
     let excl = arg(a, 1).truthy();
     let eb = bytes(e).clone();
     let mut cur = bytes(s).clone();
@@ -2788,17 +2905,7 @@ fn s_partition(th: &mut Thread, s: Value, a: &[Value], _b: Value, right: bool) -
     let sep = if is_regexp(a[0]) { Value::NIL } else { expect_str(th, a[0])? };
     let found = if is_regexp(a[0]) {
         let m = if right {
-            let mut pos = src.len() as i64;
-            let mut r = None;
-            while pos >= 0 {
-                if let Some(m) = crate::regexp::re_match_at(th, a[0], s, pos as usize)? {
-                    r = Some(m);
-                    break;
-                }
-                pos -= 1;
-            }
-            set_last_match(th, r.unwrap_or(Value::NIL)); // compat11: rpartition(re) sets $~
-            r
+            crate::regexp::re_rsearch(th, a[0], s, src.len())?
         } else {
             re_search(th, a[0], s, 0, true)?
         };
@@ -2866,7 +2973,7 @@ fn s_ord(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     // compat11: a broken first character (US-ASCII / UTF-8) raises, as rb_enc_codepoint_len
     let e = str_enc(s);
     let cl = enc_char_len(e, b, 0);
-    if b[0] >= 0x80 && ((e == ENC_ASCII) || (e == ENC_UTF8 && cl == 1)) {
+    if b[0] >= 0x80 && (e == ENC_ASCII || matches!(mb_kind(e), MbKind::Utf8 | MbKind::Cesu8) && cl == 1) {
         return Err(th.arg_error(format!("invalid byte sequence in {}", enc_info(e).name)));
     }
     Ok(Value::fixnum(char_code_enc(&b[..cl], e) as i64))
@@ -3013,10 +3120,8 @@ fn s_unpack1(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R {
 }
 
 // ---- Encoding --------------------------------------------------------------------------
-/// One known encoding. The index is the string's encoding bits (0..2 are fixed by the
-/// runtime: UTF-8, ASCII-8BIT, US-ASCII). Character semantics exist for UTF-8 only;
-/// every other encoding is handled byte-wise, transcoding covers the Unicode family,
-/// US-ASCII, ASCII-8BIT and ISO-8859-1.
+/// A String stores its encoding index in its flags. Keep existing indices
+/// stable for cached code, even when the public registration order changes.
 pub struct EncInfo {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
@@ -3033,7 +3138,7 @@ const fn dummy(name: &'static str, aliases: &'static [&'static str], ascii: bool
     EncInfo { name, aliases, ascii, dummy: true }
 }
 pub static ENCODINGS: &[EncInfo] = &[
-    e("UTF-8", &["CP65001", "locale", "external", "filesystem"]),
+    e("UTF-8", &["CP65001"]),
     e("ASCII-8BIT", &["BINARY"]),
     e("US-ASCII", &["ASCII", "ANSI_X3.4-1968", "646"]),
     e("ISO-8859-1", &["ISO8859-1"]),
@@ -3064,9 +3169,9 @@ pub static ENCODINGS: &[EncInfo] = &[
     e("IBM437", &["CP437"]),
     e("IBM737", &["CP737"]),
     e("IBM775", &["CP775"]),
-    e("IBM850", &["CP850"]),
-    e("IBM852", &["CP852"]),
-    e("IBM855", &["CP855"]),
+    e("CP850", &["IBM850"]),
+    e("IBM852", &[]),
+    e("IBM855", &[]),
     e("IBM857", &["CP857"]),
     e("IBM860", &["CP860"]),
     e("IBM861", &["CP861"]),
@@ -3085,7 +3190,7 @@ pub static ENCODINGS: &[EncInfo] = &[
     e("Windows-31J", &["CP932", "csWindows31J", "SJIS", "PCK"]),
     e("EUC-KR", &["eucKR"]),
     e("EUC-TW", &["eucTW"]),
-    e("Big5", &["CP950"]),
+    e("Big5", &[]),
     e("GBK", &["CP936"]),
     e("GB18030", &[]),
     e("GB2312", &["EUC-CN", "eucCN"]),
@@ -3134,27 +3239,76 @@ pub static ENCODINGS: &[EncInfo] = &[
     e("stateless-ISO-2022-JP-KDDI", &[]),
     e("UTF8-SoftBank", &[]),
     e("SJIS-SoftBank", &[]),
+    e("CP852", &[]),
+    e("CP855", &[]),
+    e("CP950", &[]),
 ];
 pub fn enc_info(enc: u64) -> &'static EncInfo {
     ENCODINGS.get(enc as usize).unwrap_or(&ENCODINGS[1])
 }
 pub fn enc_index_by_name(name: &str) -> Option<u64> {
+    if name.eq_ignore_ascii_case("external") || name.eq_ignore_ascii_case("filesystem") {
+        return Some(DEF_EXT.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    if name.eq_ignore_ascii_case("locale") {
+        return Some(locale_encoding());
+    }
+    if name.eq_ignore_ascii_case("internal") {
+        let i = DEF_INT.load(std::sync::atomic::Ordering::Relaxed);
+        return (i != u64::MAX).then_some(i);
+    }
+    encoding_id(name)
+}
+fn encoding_id(name: &str) -> Option<u64> {
     ENCODINGS
         .iter()
         .position(|e| e.name.eq_ignore_ascii_case(name) || e.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
         .map(|i| i as u64)
 }
+/// Encoding.name_list follows CRuby's registration order, including aliases
+/// registered after their targets. Encoding.list and .aliases are subsets
+/// of that same sequence. Resolve to the VM's stable ids once.
+fn registration_order() -> &'static [(&'static str, u64)] {
+    const NAMES: &[&str] = &[
+        "ASCII-8BIT", "UTF-8", "US-ASCII", "UTF-16BE", "UTF-16LE", "UTF-32BE", "UTF-32LE", "UTF-16",
+        "UTF-32", "UTF8-MAC", "EUC-JP", "Windows-31J", "Big5", "Big5-HKSCS", "Big5-UAO", "CESU-8", "CP949",
+        "Emacs-Mule", "EUC-KR", "EUC-TW", "GB18030", "GBK", "ISO-8859-1", "ISO-8859-2", "ISO-8859-3",
+        "ISO-8859-4", "ISO-8859-5", "ISO-8859-6", "ISO-8859-7", "ISO-8859-8", "ISO-8859-9", "ISO-8859-10",
+        "ISO-8859-11", "ISO-8859-13", "ISO-8859-14", "ISO-8859-15", "ISO-8859-16", "KOI8-R", "KOI8-U",
+        "Shift_JIS", "Windows-1250", "Windows-1251", "Windows-1252", "Windows-1253", "Windows-1254",
+        "Windows-1257", "BINARY", "IBM437", "CP437", "IBM720", "CP720", "IBM737", "CP737", "IBM775",
+        "CP775", "CP850", "IBM850", "IBM852", "CP852", "IBM855", "CP855", "IBM857", "CP857", "IBM860",
+        "CP860", "IBM861", "CP861", "IBM862", "CP862", "IBM863", "CP863", "IBM864", "CP864", "IBM865",
+        "CP865", "IBM866", "CP866", "IBM869", "CP869", "Windows-1258", "CP1258", "GB1988", "macCentEuro",
+        "macCroatian", "macCyrillic", "macGreek", "macIceland", "macRoman", "macRomania", "macThai",
+        "macTurkish", "macUkraine", "CP950", "Big5-HKSCS:2008", "CP951", "IBM037", "ebcdic-cp-us",
+        "stateless-ISO-2022-JP", "eucJP", "eucJP-ms", "euc-jp-ms", "CP51932", "EUC-JIS-2004",
+        "EUC-JISX0213", "eucKR", "eucTW", "GB2312", "EUC-CN", "eucCN", "GB12345", "CP936", "ISO-2022-JP",
+        "ISO2022-JP", "ISO-2022-JP-2", "ISO2022-JP2", "CP50220", "CP50221", "ISO8859-1", "ISO8859-2",
+        "ISO8859-3", "ISO8859-4", "ISO8859-5", "ISO8859-6", "Windows-1256", "CP1256", "ISO8859-7",
+        "ISO8859-8", "Windows-1255", "CP1255", "ISO8859-9", "ISO8859-10", "ISO8859-11", "TIS-620",
+        "Windows-874", "CP874", "ISO8859-13", "ISO8859-14", "ISO8859-15", "ISO8859-16", "CP878",
+        "MacJapanese", "MacJapan", "ASCII", "ANSI_X3.4-1968", "646", "UTF-7", "CP65000", "CP65001",
+        "UTF-8-MAC", "UTF-8-HFS", "UCS-2BE", "UCS-4BE", "UCS-4LE", "CP932", "csWindows31J", "SJIS", "PCK",
+        "CP1250", "CP1251", "CP1252", "CP1253", "CP1254", "CP1257", "UTF8-DoCoMo", "SJIS-DoCoMo",
+        "UTF8-KDDI", "SJIS-KDDI", "ISO-2022-JP-KDDI", "stateless-ISO-2022-JP-KDDI", "UTF8-SoftBank",
+        "SJIS-SoftBank",
+    ];
+    static ORDER: std::sync::OnceLock<Vec<(&str, u64)>> = std::sync::OnceLock::new();
+    ORDER.get_or_init(|| NAMES.iter().map(|&n| (n, encoding_id(n).expect("registered encoding"))).collect())
+}
 /// Constant names CRuby defines for an encoding name ("Shift_JIS" -> Shift_JIS, SHIFT_JIS).
 fn enc_const_names(name: &str) -> Vec<String> {
-    let mut base: String = name.chars().map(|c| if c == '-' || c == '.' { '_' } else { c }).collect();
+    let mut base: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let mixed_case = base.starts_with(|c: char| c.is_ascii_uppercase()) || base.bytes().any(|c| c.is_ascii_uppercase());
     if base.starts_with(|c: char| c.is_ascii_lowercase()) {
         base = base[..1].to_ascii_uppercase() + &base[1..];
     }
     let mut out = vec![];
     if base.starts_with(|c: char| c.is_ascii_uppercase()) {
-        out.push(base.clone());
+        if mixed_case { out.push(base.clone()); }
         let up = base.to_ascii_uppercase();
-        if up != base {
+        if !mixed_case || up != base {
             out.push(up);
         }
     }
@@ -3181,7 +3335,14 @@ pub fn enc_from_value(th: &mut Thread, v: Value) -> R<u64> {
     if let Some(i) = enc_obj_index(v) {
         return Ok(i);
     }
-    let name = if is_string(v) { str_lossy(v) } else { let s = expect_str(th, v)?; str_lossy(s) };
+    let s = expect_str(th, v)?;
+    if !enc_info(str_enc(s)).ascii {
+        return Err(th.arg_error("invalid encoding name (non ASCII)"));
+    }
+    if str_bytes(s).contains(&0) {
+        return Err(th.arg_error("invalid encoding name (NUL byte)"));
+    }
+    let name = str_lossy(s);
     if name.eq_ignore_ascii_case("internal") {
         // compat11: the special name; BINARY when no default internal is set
         return Ok(match DEF_INT.load(std::sync::atomic::Ordering::Relaxed) { u64::MAX => ENC_BINARY, e => e });
@@ -3203,15 +3364,24 @@ fn s_force_encoding(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 /// String#to_sym / #intern: the symbol keeps a non-UTF-8 encoding; broken strings raise.
 pub fn str_to_sym(th: &mut Thread, s: Value) -> R {
     let (b, enc) = (bytes(s), str_enc(s));
-    if !b.is_ascii() && !enc_valid(b, enc) {
+    let ascii_compatible = enc_info(enc).ascii;
+    if (!ascii_compatible || !b.is_ascii()) && !enc_valid(b, enc) {
         let msg = format!("invalid symbol in encoding {} :{}", enc_info(enc).name, str_inspect(s));
         return Err(th.raise(vm().c.encoding_error, msg));
     }
-    Ok(intern_bytes_enc(b, enc))
+    Ok(if ascii_compatible { intern_bytes_enc(b, enc) } else { intern_encoded_symbol(b, enc) })
 }
 pub fn enc_valid(b: &[u8], enc: u64) -> bool {
     match enc_info(enc).name {
-        "UTF-8" | "UTF8-MAC" | "CESU-8" => std::str::from_utf8(b).is_ok(),
+        "UTF-8" | "UTF8-MAC" | "UTF8-DoCoMo" | "UTF8-KDDI" | "UTF8-SoftBank" => std::str::from_utf8(b).is_ok(),
+        "CESU-8" => {
+            let mut i = 0;
+            while i < b.len() {
+                let Ok((n, _)) = cesu_char(&b[i..]) else { return false };
+                i += n;
+            }
+            true
+        }
         "US-ASCII" => b.is_ascii(),
         "UTF-16LE" | "UTF-16BE" => decode_unicode(b, enc).is_ok(),
         "UTF-32LE" | "UTF-32BE" => decode_unicode(b, enc).is_ok(),
@@ -3238,26 +3408,32 @@ fn mb_struct_valid(k: MbKind, b: &[u8]) -> bool {
 fn s_valid_encoding(_th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     Ok(bool_v(enc_valid(bytes(s), str_enc(s))))
 }
-/// Decoded unit: a code point, or a run of bytes that is not valid in the source.
+/// Keep byte offsets on errors. Encoding::InvalidByteSequenceError exposes
+/// the exact bytes rejected and any following bytes inspected by the decoder.
 enum Unit {
     Cp(u32),
-    Bad(Vec<u8>),
+    Bad(std::ops::Range<usize>),
 }
 fn decode_unicode(b: &[u8], enc: u64) -> Result<Vec<Unit>, ()> {
     let v = decode_units(b, enc).ok_or(())?;
     if v.iter().any(|u| matches!(u, Unit::Bad(_))) { Err(()) } else { Ok(v) }
 }
-/// IBM437 (CP437) bytes 0x80..=0xFF (not a WHATWG codec; CRuby has the transcoder)
-const IBM437_HI: [u16; 128] = [
-    0xC7, 0xFC, 0xE9, 0xE2, 0xE4, 0xE0, 0xE5, 0xE7, 0xEA, 0xEB, 0xE8, 0xEF, 0xEE, 0xEC, 0xC4, 0xC5,
-    0xC9, 0xE6, 0xC6, 0xF4, 0xF6, 0xF2, 0xFB, 0xF9, 0xFF, 0xD6, 0xDC, 0xA2, 0xA3, 0xA5, 0x20A7, 0x192,
-    0xE1, 0xED, 0xF3, 0xFA, 0xF1, 0xD1, 0xAA, 0xBA, 0xBF, 0x2310, 0xAC, 0xBD, 0xBC, 0xA1, 0xAB, 0xBB,
-    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
-    0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F, 0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
-    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B, 0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
-    0x3B1, 0xDF, 0x393, 0x3C0, 0x3A3, 0x3C3, 0xB5, 0x3C4, 0x3A6, 0x398, 0x3A9, 0x3B4, 0x221E, 0x3C6, 0x3B5, 0x2229,
-    0x2261, 0xB1, 0x2265, 0x2264, 0x2320, 0x2321, 0xF7, 0x2248, 0xB0, 0x2219, 0xB7, 0x221A, 0x207F, 0xB2, 0x25A0, 0xA0,
-];
+#[path = "string/codepage.rs"]
+mod codepage;
+
+/// The WHATWG labels for ISO-8859-9 and ISO-8859-11 select Windows
+/// supersets. Other Windows code pages map unassigned bytes to C1
+/// controls in web content. Ruby reports those bytes as undefined.
+fn byte_override(name: &str, byte: u8, cp: u32) -> Option<u32> {
+    match name {
+        "ISO-8859-9" | "ISO-8859-11" if (0x80..=0x9f).contains(&byte) => Some(byte as u32),
+        "TIS-620" if (0x80..=0xa0).contains(&byte) => None,
+        "KOI8-U" if byte == 0xae => Some(0x255d),
+        "KOI8-U" if byte == 0xbe => Some(0x256c),
+        n if n.starts_with("Windows-") && matches!(cp, 0x80..=0x9f) => None,
+        _ => Some(cp),
+    }
+}
 /// encoding_rs (WHATWG) codec for a Ruby encoding without a hand-written transcoder:
 /// the CJK multibyte families and the ISO-8859 / Windows / KOI8 / IBM single-byte tables.
 /// Labels the WHATWG standard maps to a *different* codec (US-ASCII, ISO-8859-1 ->
@@ -3277,7 +3453,6 @@ fn whatwg_enc(enc: u64) -> Option<&'static encoding_rs::Encoding> {
         "CP949" | "EUC-KR" => "euc-kr",
         "CP936" | "GBK" | "GB2312" => "gbk",
         "CP950" | "CP951" | "Big5" | "Big5-HKSCS" | "Big5-UAO" => "big5",
-        "macRoman" => "macintosh",
         "IBM866" | "CP866" => "ibm866",
         "TIS-620" | "Windows-874" => "windows-874",
         n => n,
@@ -3293,23 +3468,57 @@ fn whatwg_enc(enc: u64) -> Option<&'static encoding_rs::Encoding> {
 fn decode_units(b: &[u8], enc: u64) -> Option<Vec<Unit>> {
     let mut out = vec![];
     match enc_info(enc).name {
-        "UTF-8" | "UTF8-MAC" | "CESU-8" => {
-            for ch in b.utf8_chunks() {
-                out.extend(ch.valid().chars().map(|c| Unit::Cp(c as u32)));
-                if !ch.invalid().is_empty() {
-                    out.push(Unit::Bad(ch.invalid().to_vec()));
+        "stateless-ISO-2022-JP" => {
+            let mut i = 0;
+            while i < b.len() {
+                if b[i].is_ascii() {
+                    out.push(Unit::Cp(b[i] as u32));
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                i += 1;
+                if matches!(b[start], 0x90 | 0x92) {
+                    while i - start < 3 && matches!(b.get(i), Some(0xa1..=0xfe)) { i += 1; }
+                }
+                if i == start + 3 {
+                    let euc = &b[start + 1..i];
+                    if let Some(decoded) = encoding_rs::EUC_JP.decode_without_bom_handling_and_without_replacement(euc) {
+                        out.extend(decoded.chars().map(|c| Unit::Cp(c as u32)));
+                        continue;
+                    }
+                }
+                out.push(Unit::Bad(start..i));
+            }
+        }
+        "CESU-8" => {
+            let mut i = 0;
+            while i < b.len() {
+                match cesu_char(&b[i..]) {
+                    Ok((len, cp)) => { out.push(Unit::Cp(cp)); i += len; }
+                    Err(len) => { out.push(Unit::Bad(i..i+len)); i += len; }
                 }
             }
         }
-        "US-ASCII" | "ASCII-8BIT" => out.extend(b.iter().map(|&c| if c < 0x80 { Unit::Cp(c as u32) } else { Unit::Bad(vec![c]) })),
+        "UTF-8" | "UTF8-MAC" => {
+            let mut offset = 0;
+            for ch in b.utf8_chunks() {
+                out.extend(ch.valid().chars().map(|c| Unit::Cp(c as u32)));
+                offset += ch.valid().len();
+                if !ch.invalid().is_empty() {
+                    out.push(Unit::Bad(offset..offset + ch.invalid().len()));
+                    offset += ch.invalid().len();
+                }
+            }
+        }
+        "US-ASCII" | "ASCII-8BIT" => out.extend(b.iter().enumerate().map(|(i, &c)| if c < 0x80 { Unit::Cp(c as u32) } else { Unit::Bad(i..i + 1) })),
         "ISO-8859-1" => out.extend(b.iter().map(|&c| Unit::Cp(c as u32))),
-        "IBM437" => out.extend(b.iter().map(|&c| Unit::Cp(if c < 0x80 { c as u32 } else { IBM437_HI[c as usize - 0x80] as u32 }))),
         n @ ("UTF-16LE" | "UTF-16BE") => {
             let le = n.ends_with("LE");
             let mut i = 0;
             while i < b.len() {
                 if i + 2 > b.len() {
-                    out.push(Unit::Bad(b[i..].to_vec()));
+                    out.push(Unit::Bad(i..b.len()));
                     break;
                 }
                 let u = |j: usize| if le { u16::from_le_bytes([b[j], b[j + 1]]) } else { u16::from_be_bytes([b[j], b[j + 1]]) } as u32;
@@ -3320,9 +3529,13 @@ fn decode_units(b: &[u8], enc: u64) -> Option<Vec<Unit>> {
                         i += 4;
                         continue;
                     }
-                    out.push(Unit::Bad(b[i..i + 2].to_vec()));
+                    if i + 4 > b.len() {
+                        out.push(Unit::Bad(i..b.len()));
+                        break;
+                    }
+                    out.push(Unit::Bad(i..i + 2));
                 } else if (0xDC00..0xE000).contains(&w) {
-                    out.push(Unit::Bad(b[i..i + 2].to_vec()));
+                    out.push(Unit::Bad(i..i + 2));
                 } else {
                     out.push(Unit::Cp(w));
                 }
@@ -3331,25 +3544,44 @@ fn decode_units(b: &[u8], enc: u64) -> Option<Vec<Unit>> {
         }
         n @ ("UTF-32LE" | "UTF-32BE") => {
             let le = n.ends_with("LE");
-            for c in b.chunks(4) {
+            for (j, c) in b.chunks(4).enumerate() {
+                let i = j * 4;
                 if c.len() < 4 {
-                    out.push(Unit::Bad(c.to_vec()));
+                    out.push(Unit::Bad(i..b.len()));
                     break;
                 }
                 let w = if le { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) } else { u32::from_be_bytes([c[0], c[1], c[2], c[3]]) };
-                out.push(if w > 0x10FFFF || (0xD800..0xE000).contains(&w) { Unit::Bad(c.to_vec()) } else { Unit::Cp(w) });
+                out.push(if w > 0x10FFFF || (0xD800..0xE000).contains(&w) { Unit::Bad(i..i + 4) } else { Unit::Cp(w) });
             }
         }
         _ => {
+            let name = enc_info(enc).name;
+            if let Some(page) = codepage::page(name) {
+                let base = 256 - page.len();
+                out.extend(b.iter().enumerate().map(|(i, &c)| {
+                    let cp = if (c as usize) < base { c as u16 } else { page[c as usize - base] };
+                    if cp == u16::MAX { Unit::Bad(i..i + 1) } else { Unit::Cp(cp as u32) }
+                }));
+                return Some(out);
+            }
             let e = whatwg_enc(enc)?;
             let k = mb_kind(enc);
             let mut i = 0;
             while i < b.len() {
                 let n = kind_char_len(k, b, i);
+                if n == 1 && k == MbKind::EucJp && b[i] == 0x8f && matches!(b.get(i + 1), Some(0xa1..=0xfe)) {
+                    out.push(Unit::Bad(i..i + 2));
+                    i += 2;
+                    continue;
+                }
                 let ch = &b[i..i + n];
                 match e.decode_without_bom_handling_and_without_replacement(ch) {
-                    Some(s) if s.chars().count() == 1 => out.push(Unit::Cp(s.chars().next().unwrap() as u32)),
-                    _ => out.push(Unit::Bad(ch.to_vec())),
+                    Some(s) if s.chars().count() == 1 => {
+                        let cp = s.chars().next().unwrap() as u32;
+                        let mapped = if k == MbKind::Single { byte_override(name, b[i], cp) } else { Some(cp) };
+                        out.push(mapped.map(Unit::Cp).unwrap_or_else(|| Unit::Bad(i..i+n)));
+                    }
+                    _ => out.push(Unit::Bad(i..i + n)),
                 }
                 i += n;
             }
@@ -3360,6 +3592,24 @@ fn decode_units(b: &[u8], enc: u64) -> Option<Vec<Unit>> {
 /// Some(None): encoder exists but the code point is undefined in it.
 fn encode_cp(cp: u32, enc: u64, out: &mut Vec<u8>) -> Option<bool> {
     match enc_info(enc).name {
+        "stateless-ISO-2022-JP" => {
+            if cp < 0x80 {
+                out.push(cp as u8);
+            } else {
+                let c = char::from_u32(cp)?;
+                let mut tmp = [0; 4];
+                let (euc, _, unmappable) = encoding_rs::EUC_JP.encode(c.encode_utf8(&mut tmp));
+                if unmappable || !matches!(&euc[..], [0xa1..=0xfe, 0xa1..=0xfe]) { return Some(false); }
+                out.push(0x92);
+                out.extend_from_slice(&euc);
+            }
+        }
+        "CESU-8" if (0x10000..=0x10ffff).contains(&cp) => {
+            let v = cp - 0x10000;
+            for unit in [0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff)] {
+                out.extend_from_slice(&[0xed, 0x80 | ((unit >> 6) & 0x3f) as u8, 0x80 | (unit & 0x3f) as u8]);
+            }
+        }
         "UTF-8" | "UTF8-MAC" | "CESU-8" => {
             let c = char::from_u32(cp)?;
             let mut buf = [0u8; 4];
@@ -3383,16 +3633,6 @@ fn encode_cp(cp: u32, enc: u64, out: &mut Vec<u8>) -> Option<bool> {
             }
             out.push(cp as u8);
         }
-        "IBM437" => {
-            if cp < 0x80 {
-                out.push(cp as u8);
-            } else {
-                match IBM437_HI.iter().position(|&u| u as u32 == cp) {
-                    Some(k) => out.push(0x80 + k as u8),
-                    None => return Some(false),
-                }
-            }
-        }
         n @ ("UTF-16LE" | "UTF-16BE") => {
             let c = char::from_u32(cp)?;
             let mut buf = [0u16; 2];
@@ -3402,6 +3642,30 @@ fn encode_cp(cp: u32, enc: u64, out: &mut Vec<u8>) -> Option<bool> {
         }
         n @ ("UTF-32LE" | "UTF-32BE") => out.extend_from_slice(&if n.ends_with("LE") { cp.to_le_bytes() } else { cp.to_be_bytes() }),
         _ => {
+            let name = enc_info(enc).name;
+            if let Some(page) = codepage::page(name) {
+                let base = 256 - page.len();
+                if (cp as usize) < base {
+                    out.push(cp as u8);
+                } else if cp < u16::MAX as u32 {
+                    let Some(i) = page.iter().position(|&n| n as u32 == cp) else { return Some(false) };
+                    out.push((base + i) as u8);
+                } else {
+                    return Some(false);
+                }
+                return Some(true);
+            }
+            match name {
+                "ISO-8859-9" | "ISO-8859-11" if matches!(cp, 0x80..=0x9f) => {
+                    out.push(cp as u8);
+                    return Some(true);
+                }
+                "KOI8-U" if cp == 0x255d || cp == 0x256c => {
+                    out.push(if cp == 0x255d { 0xae } else { 0xbe });
+                    return Some(true);
+                }
+                _ => {}
+            }
             let e = whatwg_enc(enc)?;
             // WHATWG's Shift_JIS / EUC-JP encoders fold U+00A5 YEN SIGN and U+203E OVERLINE
             // onto 0x5C / 0x7E; CRuby's tables have no mapping for them (nokogiri html5
@@ -3415,7 +3679,7 @@ fn encode_cp(cp: u32, enc: u64, out: &mut Vec<u8>) -> Option<bool> {
             if unmappable {
                 // WHATWG's EUC-JP encoder has no JIS X 0212 (0x8F lead); CRuby's EUC-JP does
                 // ("é" -> 8F AB B1): reverse table built once from the decoder
-                if e == encoding_rs::EUC_JP && matches!(enc_info(enc).name, "EUC-JP" | "eucJP-ms" | "EUC-JIS-2004") && !NO_0212.with(|c| c.get()) {
+                if e == encoding_rs::EUC_JP && matches!(enc_info(enc).name, "EUC-JP" | "eucJP-ms" | "EUC-JIS-2004") {
                     if let Some(b3) = jis0212_rev().get(&cp) {
                         out.extend_from_slice(b3);
                         return Some(true);
@@ -3423,14 +3687,13 @@ fn encode_cp(cp: u32, enc: u64, out: &mut Vec<u8>) -> Option<bool> {
                 }
                 return Some(false);
             }
+            if r.len() == 1 && mb_kind(enc) == MbKind::Single && byte_override(name, r[0], cp) != Some(cp) {
+                return Some(false);
+            }
             out.extend_from_slice(&r);
         }
     }
     Some(true)
-}
-thread_local! {
-    /// set while EUC-JP is only the intermediate step to ISO-2022-JP (no JIS X 0212 there)
-    static NO_0212: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// code point -> EUC-JP bytes 8F xx yy for the JIS X 0212 rows (decoded with encoding_rs)
 fn jis0212_rev() -> &'static std::collections::HashMap<u32, [u8; 3]> {
@@ -3457,20 +3720,98 @@ fn has_encoder(enc: u64) -> bool {
 fn enc_err_class(name: &str) -> Value {
     const_get_own(vm().c.encoding, intern(name)).unwrap_or(vm().c.encoding_error)
 }
-fn hex_bytes(b: &[u8]) -> String {
-    b.iter().map(|c| format!("\\x{:02X}", c)).collect()
+fn error_encoding(err: Value, field: &str) -> Value {
+    let name = ivar_get(err, intern(field));
+    if is_string(name) {
+        return enc_index_by_name(&str_lossy(name)).map_or(Value::NIL, enc_object);
+    }
+    Value::NIL
+}
+// CRuby records the transcoder table name in the exception. The Encoding
+// object itself retains its registered spelling, e.g. Windows-1252.
+fn transcoder_name(id: u64) -> std::borrow::Cow<'static, str> {
+    let name = enc_info(id).name;
+    if name.starts_with("Windows-125") || name.starts_with("mac") {
+        name.to_ascii_uppercase().into()
+    } else {
+        name.into()
+    }
+}
+fn transcode_error(kind: &str, msg: &str, src: u64, dst: u64) -> Value {
+    let err = root(exc_new(enc_err_class(kind), msg));
+    ivar_set_raw(err, intern("@source_encoding_name"), str_from_vec(transcoder_name(src).as_bytes().to_vec(), ENC_BINARY));
+    ivar_set_raw(err, intern("@destination_encoding_name"), str_from_vec(transcoder_name(dst).as_bytes().to_vec(), ENC_BINARY));
+    err
+}
+/// Errors identify the converter step that failed. Most non-Unicode pairs
+/// decode to UTF-8 before encoding to the requested destination.
+fn direct_converter(src: u64, dst: u64) -> bool {
+    src == ENC_UTF8 || dst == ENC_UTF8 || matches!((enc_info(src).name, enc_info(dst).name),
+        ("EUC-JP", "Shift_JIS" | "Windows-31J") | ("Shift_JIS" | "Windows-31J", "EUC-JP"))
+}
+fn invalid_bytes(th: &mut Thread, src: u64, dst: u64, bytes: &[u8], again: &[u8], incomplete: bool) -> Exc {
+    let _g = root_scope();
+    let dumped = str_inspect_bytes(bytes, ENC_BINARY);
+    let name = enc_info(src).name;
+    let msg = if incomplete {
+        format!("incomplete {dumped} on {name}")
+    } else if !again.is_empty() {
+        format!("{dumped} followed by {} on {name}", str_inspect_bytes(again, ENC_BINARY))
+    } else {
+        format!("{dumped} on {name}")
+    };
+    let err = transcode_error("InvalidByteSequenceError", &msg, src, dst);
+    ivar_set_raw(err, intern("@incomplete_input"), bool_v(incomplete));
+    ivar_set_raw(err, intern("@error_bytes"), str_from_vec(bytes.to_vec(), ENC_BINARY));
+    if !again.is_empty() {
+        ivar_set_raw(err, intern("@readagain_bytes"), str_from_vec(again.to_vec(), ENC_BINARY));
+    }
+    raise_value(th, err)
+}
+fn invalid_unit(th: &mut Thread, src: u64, dst: u64, bad: &[u8], rest: &[u8]) -> Exc {
+    // A lead byte (or high surrogate) followed by an invalid continuation
+    // leaves that continuation for the next read. With no continuation the
+    // converter reports incomplete input instead.
+    let n = match mb_kind(src) {
+        MbKind::Utf8 if matches!(bad[0], 0xc2..=0xf4) => 1,
+        MbKind::Cesu8 if matches!(bad[0], 0xc2..=0xef) => 1,
+        MbKind::Utf16Le | MbKind::Utf16Be if bad.len() != 2 => 2,
+        MbKind::Utf16Le if matches!(bad[1], 0xd8..=0xdb) => 2,
+        MbKind::Utf16Be if matches!(bad[0], 0xd8..=0xdb) => 1,
+        MbKind::Utf32Le | MbKind::Utf32Be if bad.len() < 4 => 4,
+        MbKind::EucJp if (bad.len() == 1 && matches!(bad[0], 0x8e | 0xa1..=0xfe)) || (bad.len() < 3 && bad[0] == 0x8f) => 1,
+        MbKind::Sjis if bad.len() == 1 && matches!(bad[0], 0x81..=0x9f | 0xe0..=0xfc) => 1,
+        MbKind::EmacsMule if bad.len() < 3 && matches!(bad[0], 0x90 | 0x92) => 1,
+        MbKind::Euc2 | MbKind::Gbk | MbKind::Gb18030 | MbKind::Big5 if bad.len() == 1 && matches!(bad[0], 0x81..=0xfe) => 1,
+        _ => 0,
+    };
+    let to = if enc_info(src).name == "stateless-ISO-2022-JP" { encoding_id("EUC-JP").unwrap() }
+        else if direct_converter(src, dst) { dst } else { ENC_UTF8 };
+    invalid_bytes(th, src, to, bad, &rest[..rest.len().min(n)], n > 0 && rest.is_empty())
+}
+fn undefined_char(th: &mut Thread, msg: &str, src: u64, dst: u64, bytes: Vec<u8>) -> Exc {
+    let _g = root_scope();
+    let err = transcode_error("UndefinedConversionError", msg, src, dst);
+    ivar_set_raw(err, intern("@error_char"), str_from_vec(bytes, src));
+    raise_value(th, err)
 }
 /// Transcode `b` from `src` to `dst` (CRuby String#encode semantics for the supported
 /// encodings): errors or replacements per the invalid:/undef:/replace:/xml:/newline options.
-fn transcode(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>) -> R<Vec<u8>> {
+pub(crate) fn transcode(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>) -> R<Vec<u8>> {
+    transcode_step(th, b, src, dst, kw, dst)
+}
+fn transcode_step(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>, requested: u64) -> R<Vec<u8>> {
     // the BOM'd dummies (CRuby's UTF-16 / UTF-32 transcoders): big-endian with a BOM out,
     // either byte order by BOM in
     let (sn, dn) = (enc_info(src).name, enc_info(dst).name);
     if src != dst && (dn == "UTF-16" || dn == "UTF-32") {
         let (be, bom): (&str, &[u8]) = if dn == "UTF-16" { ("UTF-16BE", b"\xFE\xFF") } else { ("UTF-32BE", b"\x00\x00\xFE\xFF") };
         let e = enc_index_by_name(be).unwrap_or(dst);
-        let mut out = bom.to_vec();
-        out.extend(transcode(th, b, src, e, kw)?);
+        let bytes = transcode(th, b, src, e, kw)?;
+        if bytes.is_empty() { return Ok(bytes); }
+        let mut out = Vec::with_capacity(bom.len() + bytes.len());
+        out.extend_from_slice(bom);
+        out.extend_from_slice(&bytes);
         return Ok(out);
     }
     if src != dst && (sn == "UTF-16" || sn == "UTF-32") {
@@ -3481,77 +3822,83 @@ fn transcode(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>) -
             ("UTF-32", [0xFF, 0xFE, 0, 0, r @ ..]) => ("UTF-32LE", r),
             _ if b.is_empty() => return Ok(vec![]),
             _ => {
-                let n = if sn == "UTF-16" { 2 } else { 4 }.min(b.len());
-                return Err(th.raise(enc_err_class("InvalidByteSequenceError"), format!("\"{}\" on {}", hex_bytes(&b[..n]), sn)));
+                let n = if sn == "UTF-16" { 2 } else { 4 };
+                return Err(invalid_bytes(th, src, ENC_UTF8, &b[..n.min(b.len())], &[], b.len() < n));
             }
         };
         let e = enc_index_by_name(name).unwrap_or(src);
         return transcode(th, rest, e, dst, kw);
     }
-    // ISO-2022-JP (stateful, a dummy): through EUC-JP, JIS X 0208 = EUC bytes & 0x7F
+    // ISO-2022-JP uses only the JIS X 0208 portion of EUC-JP. Keep
+    // shift state local to this request, even if a fallback runs Ruby.
     if src != dst && (sn == "ISO-2022-JP" || dn == "ISO-2022-JP") {
-        if let Some(euc) = enc_index_by_name("EUC-JP") {
-            if dn == "ISO-2022-JP" {
-                // JIS X 0212 has no ISO-2022-JP form: the EUC-JP step must not produce it
-                let e = if src == euc {
-                    b.to_vec()
-                } else {
-                    NO_0212.with(|c| c.set(true));
-                    let r = transcode(th, b, src, euc, kw);
-                    NO_0212.with(|c| c.set(false));
-                    r?
-                };
-                let mut out = Vec::with_capacity(e.len() + 6);
-                let mut jis = false;
-                let mut i = 0;
-                while i < e.len() {
-                    let c = e[i];
-                    if c < 0x80 {
-                        if jis {
-                            out.extend_from_slice(b"\x1b(B");
-                            jis = false;
-                        }
-                        out.push(c);
-                        i += 1;
-                    } else if (0xA1..=0xFE).contains(&c) && i + 1 < e.len() {
-                        if !jis {
-                            out.extend_from_slice(b"\x1b$B");
-                            jis = true;
-                        }
-                        out.push(c & 0x7F);
-                        out.push(e[i + 1] & 0x7F);
-                        i += 2;
-                    } else {
-                        return Err(th.raise(enc_err_class("UndefinedConversionError"), format!("\"{}\" from EUC-JP to ISO-2022-JP", hex_bytes(&e[i..(i + 2).min(e.len())]))));
-                    }
-                }
-                if jis {
-                    out.extend_from_slice(b"\x1b(B");
-                }
-                return Ok(out);
-            }
-            let mut e = Vec::with_capacity(b.len());
+        let plain = encoding_id("stateless-ISO-2022-JP").unwrap();
+        if sn == "ISO-2022-JP" {
+            let invalid = kw_get(th, kw, "invalid")? == Some(intern("replace"));
+            let mut data = Vec::with_capacity(b.len());
             let mut jis = false;
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == 0x1b && i + 2 < b.len() {
-                    match (b[i + 1], b[i + 2]) {
-                        (b'$', b'B') | (b'$', b'@') => jis = true,
-                        (b'(', b'B') | (b'(', b'J') => jis = false,
-                        _ => return Err(th.raise(enc_err_class("InvalidByteSequenceError"), format!("\"{}\" on ISO-2022-JP", hex_bytes(&b[i..i + 3])))),
+            let mut rest = b;
+            while let Some(&c) = rest.first() {
+                let mut invalid_len = 0;
+                let mut more = false;
+                if c == 0x1b {
+                    match rest {
+                        [_, b'$', b'B'|b'@', ..] => jis = true,
+                        [_, b'(', b'B'|b'J', ..] => jis = false,
+                        [_, b'$'|b'(', ..] => { invalid_len = 2; more = true; }
+                        _ => { invalid_len = 1; more = true; }
                     }
-                    i += 3;
-                } else if jis && i + 1 < b.len() {
-                    e.push(b[i] | 0x80);
-                    e.push(b[i + 1] | 0x80);
-                    i += 2;
+                    if invalid_len == 0 { rest = &rest[3..]; continue; }
+                } else if jis && (0x21..=0x7e).contains(&c) {
+                    if let Some(&d @ 0x21..=0x7e) = rest.get(1) {
+                        data.extend_from_slice(&[0x92, c | 0x80, d | 0x80]);
+                        rest = &rest[2..];
+                        continue;
+                    }
+                    invalid_len = 1;
+                    more = true;
+                } else if !jis && c.is_ascii() && !matches!(c, 0x0e | 0x0f) {
+                    data.push(c);
+                    rest = &rest[1..];
+                    continue;
                 } else {
-                    e.push(b[i]);
-                    i += 1;
+                    invalid_len = 1;
                 }
+                if !invalid {
+                    let again = if more && rest.len() > invalid_len { &rest[invalid_len..invalid_len + 1] } else { &[] };
+                    return Err(invalid_bytes(th, src, plain, &rest[..invalid_len], again, more && again.is_empty()));
+                }
+                // An invalid stateless byte lets the next stage apply the
+                // requested replacement in the final destination encoding.
+                data.push(0xff);
+                rest = &rest[invalid_len..];
             }
-            return if dst == euc { Ok(e) } else { transcode(th, &e, euc, dst, kw) };
+            return transcode(th, &data, plain, dst, kw);
         }
+        let data = transcode_step(th, b, src, plain, kw, dst)?;
+        let mut out = Vec::with_capacity(data.len());
+        let mut jis = false;
+        let mut rest = data.as_slice();
+        while let Some(&c) = rest.first() {
+            let pair = matches!(rest, [0x90|0x92, 0xa1..=0xfe, 0xa1..=0xfe, ..]);
+            if !pair && !c.is_ascii() {
+                let n = rest.iter().skip(1).take(2).take_while(|&&b| (0xa1..=0xfe).contains(&b)).count() + 1;
+                return Err(invalid_unit(th, plain, dst, &rest[..n], &rest[n..]));
+            }
+            if pair != jis {
+                out.extend_from_slice(if pair { b"\x1b$B" } else { b"\x1b(B" });
+                jis = pair;
+            }
+            if pair {
+                out.extend_from_slice(&[rest[1] & 0x7f, rest[2] & 0x7f]);
+                rest = &rest[3..];
+            } else {
+                out.push(c);
+                rest = &rest[1..];
+            }
+        }
+        if jis { out.extend_from_slice(b"\x1b(B"); }
+        return Ok(out);
     }
     let opt =|th: &mut Thread, k: &str| -> R<Value> { Ok(kw_get(th, kw, k)?.unwrap_or(Value::NIL)) };
     let inv_rep = opt(th, "invalid")? == intern("replace");
@@ -3563,7 +3910,7 @@ fn transcode(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>) -
     let cr = opt(th, "cr_newline")?.truthy();
     let lf = opt(th, "lf_newline")?.truthy();
     let repl_v = opt(th, "replace")?;
-    let unicode_dst = enc_info(dst).name.starts_with("UTF");
+    let unicode_dst = dn.starts_with("UTF-") || dn == "CESU-8";
     let repl: Vec<u8> = if !repl_v.is_nil() {
         let r = expect_str(th, repl_v)?;
         let rb = bytes(r).clone();
@@ -3575,7 +3922,7 @@ fn transcode(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>) -
     };
     let sname = enc_info(src).name;
     let dname = enc_info(dst).name;
-    let no_conv = src == dst || (src == ENC_BINARY && false);
+    let no_conv = src == dst;
     let units = if no_conv && xml.is_nil() && !univ && !crlf && !cr && !lf {
         // same encoding: CRuby only scrubs when invalid: :replace is given
         if !inv_rep {
@@ -3627,31 +3974,33 @@ fn transcode(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>) -
         encode_cp(b'"' as u32, dst, &mut out);
     }
     let mut prev_cr = false;
-    for (idx, u) in units.iter().enumerate() {
+    for u in &units {
         let cp = match u {
-            Unit::Bad(bad) => {
+            Unit::Bad(range) => {
+                let bad = &b[range.clone()];
+                if src == ENC_BINARY || (src != ENC_ASCII && mb_kind(src) == MbKind::Single && !enc_info(src).dummy) {
+                    if src == dst {
+                        out.extend_from_slice(bad);
+                    } else if undef_rep {
+                        out.extend_from_slice(&repl);
+                    } else {
+                        let dumped = str_inspect_bytes(bad, ENC_BINARY);
+                        let sname = transcoder_name(src);
+                        let dname = transcoder_name(dst);
+                        let msg = if dst == ENC_UTF8 {
+                            format!("{dumped} from {sname} to UTF-8")
+                        } else {
+                            format!("{dumped} to UTF-8 in conversion from {sname} to UTF-8 to {dname}")
+                        };
+                        return Err(undefined_char(th, &msg, src, ENC_UTF8, bad.to_vec()));
+                    }
+                    continue;
+                }
                 if inv_rep {
                     out.extend_from_slice(&repl);
                     continue;
                 }
-                let follow = match units.get(idx + 1) {
-                    Some(Unit::Cp(c)) if sname == "UTF-8" && (0xC2..=0xF4).contains(&bad[0]) => {
-                        let mut f = vec![];
-                        encode_cp(*c, src, &mut f);
-                        let fs = String::from_utf8_lossy(&f).to_string();
-                        format!(" followed by \"{}\"", if *c < 0x80 && *c >= 0x20 { fs } else { hex_bytes(&f) })
-                    }
-                    _ => String::new(),
-                };
-                let msg = if bad.len() == 1 && (sname == "US-ASCII" || sname == "ASCII-8BIT") && dname != "US-ASCII" {
-                    if sname == "ASCII-8BIT" {
-                        return Err(th.raise(enc_err_class("UndefinedConversionError"), format!("\"{}\" from ASCII-8BIT to {}", hex_bytes(bad), dname)));
-                    }
-                    format!("\"{}\" on {}", hex_bytes(bad), sname)
-                } else {
-                    format!("\"{}\"{} on {}", hex_bytes(bad), follow, sname)
-                };
-                return Err(th.raise(enc_err_class("InvalidByteSequenceError"), msg));
+                return Err(invalid_unit(th, src, dst, bad, &b[range.end..]));
             }
             Unit::Cp(c) => *c,
         };
@@ -3734,14 +4083,44 @@ fn transcode(th: &mut Thread, b: &[u8], src: u64, dst: u64, kw: Option<Value>) -
             out.extend_from_slice(&repl);
             continue;
         }
-        let what = if sname == "UTF-8" {
-            format!("U+{:04X} from UTF-8 to {}", cp, dname)
+        let from = if direct_converter(src, dst) { src } else { ENC_UTF8 };
+        let mut failed = vec![];
+        encode_cp(cp, from, &mut failed);
+        let what = if from == ENC_UTF8 { format!("U+{cp:04X}") } else { str_inspect_bytes(&failed, ENC_BINARY) };
+        let sname = transcoder_name(src);
+        let dname = transcoder_name(dst);
+        let mut to = dst;
+        let msg = if dn == "stateless-ISO-2022-JP" {
+            let euc = encoding_id("EUC-JP").unwrap();
+            let mut encoded = vec![];
+            let mut route = sname.to_string();
+            if src != euc {
+                if !direct_converter(src, euc) { route.push_str(" to UTF-8"); }
+                route.push_str(" to EUC-JP");
+            }
+            route.push_str(" to stateless-ISO-2022-JP");
+            if dst != requested { route.push_str(" to ISO-2022-JP"); }
+            if encode_cp(cp, euc, &mut encoded) == Some(true) {
+                let what = str_inspect_bytes(&encoded, ENC_BINARY);
+                let msg = if src == euc && requested == dst {
+                    format!("{what} from EUC-JP to {dname}")
+                } else {
+                    format!("{what} to {dname} in conversion from {route}")
+                };
+                return Err(undefined_char(th, &msg, euc, dst, encoded));
+            }
+            to = euc;
+            format!("{what} to EUC-JP in conversion from {route}")
+        } else if dn == "IBM037" {
+            to = encoding_id("ISO-8859-1").unwrap();
+            let via = if src == ENC_UTF8 { "" } else { " to UTF-8" };
+            format!("{what} to ISO-8859-1 in conversion from {sname}{via} to ISO-8859-1 to {dname}")
+        } else if src == from {
+            format!("{what} from {sname} to {dname}")
         } else {
-            let mut u8b = vec![];
-            encode_cp(cp, ENC_UTF8, &mut u8b);
-            format!("U+{:04X} to {} in conversion from {} to UTF-8 to {}", cp, dname, sname, dname)
+            format!("{what} to {dname} in conversion from {sname} to UTF-8 to {dname}")
         };
-        return Err(th.raise(enc_err_class("UndefinedConversionError"), what));
+        return Err(undefined_char(th, &msg, from, to, failed));
     }
     if xml == intern("attr") {
         encode_cp(b'"' as u32, dst, &mut out);
@@ -3787,6 +4166,33 @@ fn encode_args(th: &mut Thread, s: Value, a: &[Value]) -> R<(u64, u64, Option<Va
 pub static DEF_INT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 /// Encoding.default_external.
 pub static DEF_EXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(ENC_UTF8);
+// Record the codeset at startup, before Ruby code can mutate ENV. Use an
+// isolated locale so this lookup does not change libc's process-wide locale.
+fn locale_charmap() -> &'static str {
+    static MAP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let locale = libc::newlocale(libc::LC_CTYPE_MASK, c"".as_ptr(), std::ptr::null_mut());
+            if !locale.is_null() {
+                let ptr = libc::nl_langinfo_l(libc::CODESET, locale);
+                let name = if ptr.is_null() { String::new() } else { std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+                libc::freelocale(locale);
+                if !name.is_empty() { return name; }
+            }
+            return "ANSI_X3.4-1968".to_string();
+        }
+        #[cfg(not(target_os = "linux"))]
+        "UTF-8".to_string()
+    })
+}
+pub(crate) fn locale_encoding() -> u64 {
+    encoding_id(locale_charmap()).unwrap_or(ENC_BINARY)
+}
+const SPECIAL_ALIASES: [&str; 4] = ["locale", "external", "filesystem", "internal"];
+fn encoding_name(name: &str) -> Value {
+    fstring(name.as_bytes(), ENC_ASCII)
+}
 fn s_encode(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let (dst, src, kw) = encode_args(th, s, a)?;
     let b = bytes(s).clone();
@@ -3808,12 +4214,13 @@ fn s_encode_bang(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(s)
 }
 fn scrub_bytes(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R<Option<Vec<u8>>> {
-    let ascii = str_enc(s) == ENC_ASCII;
+    let enc = str_enc(s);
+    let ascii = enc == ENC_ASCII;
     // compat11: the legacy multibyte families (Shift_JIS, EUC, Emacs-Mule) per character too
-    let mk = mb_kind(str_enc(s));
-    let legacy = !ascii && matches!(mk, MbKind::Sjis | MbKind::EucJp | MbKind::Euc2 | MbKind::EmacsMule);
-    if legacy {
-        if enc_valid(bytes(s), str_enc(s)) {
+    let mk = mb_kind(enc);
+    let legacy = matches!(mk, MbKind::Sjis | MbKind::EucJp | MbKind::Euc2 | MbKind::EmacsMule | MbKind::Gbk | MbKind::Big5 | MbKind::Gb18030);
+    if legacy || wide_unicode(enc) || mk == MbKind::Cesu8 {
+        if enc_valid(bytes(s), enc) {
             return Ok(None);
         }
     } else if !(utf8(s) || ascii) || bytes(s).is_ascii() || (!ascii && std::str::from_utf8(bytes(s)).is_ok()) {
@@ -3822,14 +4229,37 @@ fn scrub_bytes(th: &mut Thread, s: Value, a: &[Value], b: Value) -> R<Option<Vec
     let repl: Option<Vec<u8>> = match a.first() {
         Some(&v) if !v.is_nil() => {
             let r = expect_str(th, v)?;
-            if utf8(r) && std::str::from_utf8(bytes(r)).is_err() {
+            if !enc_valid(bytes(r), str_enc(r)) {
                 let i = inspect_str(th, r)?;
                 return Err(th.arg_error(format!("replacement must be valid byte sequence '{}'", i.trim_matches('"'))));
             }
+            enc_check(th, s, r)?;
             Some(bytes(r).clone())
         }
         _ => None,
     };
+    if wide_unicode(enc) || mk == MbKind::Cesu8 {
+        let mut out = Vec::with_capacity(bytes(s).len());
+        let src = bytes(s).clone();
+        for unit in decode_units(&src, enc).unwrap_or_default() {
+            match unit {
+                Unit::Cp(cp) => { encode_cp(cp, enc, &mut out); }
+                Unit::Bad(bad) => {
+                    if let Some(repl) = &repl {
+                        out.extend_from_slice(repl);
+                    } else if b.truthy() {
+                        let result = yield1(th, b, str_from_vec(src[bad].to_vec(), ENC_BINARY))?;
+                        let result = expect_str(th, result)?;
+                        enc_check(th, s, result)?;
+                        out.extend_from_slice(bytes(result));
+                    } else {
+                        encode_cp(0xfffd, enc, &mut out);
+                    }
+                }
+            }
+        }
+        return Ok(Some(out));
+    }
     if legacy {
         let src = bytes(s).clone();
         let mut out = Vec::new();
@@ -3991,7 +4421,10 @@ fn s_bytesplice(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 }
 
 pub fn init() {
+    DEF_EXT.store(locale_encoding(), std::sync::atomic::Ordering::Relaxed);
     let _ = STR_CONCAT_IMPL.set(interp_concat);
+    let _ = STR_TO_SYM_IMPL.set(str_to_sym);
+    let _ = ENCODING_INDEX.set(enc_index_by_name);
     let c = &vm().c;
     let st = c.string;
     include_module(main_thread(), st, c.comparable).ok();
@@ -4110,7 +4543,6 @@ pub fn init() {
         ("to_i", -1, s_to_i),
         ("to_f", 0, |th, s, _, _| { let ei = enc_info(str_enc(s)); if !ei.ascii { return Err(th.raise(compat_error_class(), format!("ASCII incompatible encoding: {}", ei.name))); } Ok(float_new(str_to_f(bytes(s)))) }),
         ("to_sym", 0, |th, s, _, _| str_to_sym(th, s)),
-        ("intern", 0, |th, s, _, _| str_to_sym(th, s)),
         ("to_r", 0, |th, s, _, _| {
             // lenient: the longest prefix that reads as a rational ("0.6.4" -> 3/5), else 0
             let p = rational_prefix(&rstr(s).s.clone());
@@ -4142,7 +4574,7 @@ pub fn init() {
         ("force_encoding", 1, s_force_encoding),
         ("valid_encoding?", 0, s_valid_encoding),
         // (never for an ASCII-incompatible encoding such as UTF-16/32, even when empty)
-        ("ascii_only?", 0, |_, s, _, _| Ok(bool_v(bytes(s).is_ascii() && !matches!(mb_kind(str_enc(s)), MbKind::Utf16Le | MbKind::Utf16Be | MbKind::Utf32Le | MbKind::Utf32Be)))),
+        ("ascii_only?", 0, |_, s, _, _| Ok(bool_v(enc_info(str_enc(s)).ascii && bytes(s).is_ascii()))),
         ("b", 0, |_, s, _, _| Ok(str_from_vec(bytes(s).clone(), ENC_BINARY))),
         ("encode", -1, s_encode),
         ("encode!", -1, s_encode_bang),
@@ -4165,19 +4597,18 @@ pub fn init() {
     ] {
         def(st, n, ar, f);
     }
+    def_alias(st, "intern", "to_sym");
     // Encoding objects
     let ec = c.encoding;
     undef_method(singleton_class_of(ec).unwrap(), sym::NEW);
     for (i, info) in ENCODINGS.iter().enumerate() {
         let o = new_object(ec);
-        ivar_set_raw(o, intern("@name"), freeze(str_from(info.name)));
+        ivar_set_raw(o, intern("@name"), encoding_name(info.name));
         ivar_set_raw(o, intern("@index"), Value::fixnum(i as i64));
         freeze(o);
         let mut names = enc_const_names(info.name);
         for a in info.aliases {
-            if !["locale", "external", "filesystem"].contains(a) {
-                names.extend(enc_const_names(a));
-            }
+            names.extend(enc_const_names(a));
         }
         for n in names {
             if const_get_own(ec, intern(&n)).is_none() {
@@ -4186,54 +4617,109 @@ pub fn init() {
         }
     }
     define_class_under(ec, "CompatibilityError", c.encoding_error);
-    define_class_under(ec, "UndefinedConversionError", c.encoding_error);
-    define_class_under(ec, "InvalidByteSequenceError", c.encoding_error);
+    let undefined = define_class_under(ec, "UndefinedConversionError", c.encoding_error);
+    let invalid = define_class_under(ec, "InvalidByteSequenceError", c.encoding_error);
+    for err in [undefined, invalid] {
+        def(err, "source_encoding_name", 0, |_, s, _, _| Ok(ivar_get(s, intern("@source_encoding_name"))));
+        def(err, "destination_encoding_name", 0, |_, s, _, _| Ok(ivar_get(s, intern("@destination_encoding_name"))));
+        def(err, "source_encoding", 0, |_, s, _, _| Ok(error_encoding(s, "@source_encoding_name")));
+        def(err, "destination_encoding", 0, |_, s, _, _| Ok(error_encoding(s, "@destination_encoding_name")));
+    }
+    def(undefined, "error_char", 0, |_, s, _, _| Ok(ivar_get(s, intern("@error_char"))));
+    def(invalid, "error_bytes", 0, |_, s, _, _| Ok(ivar_get(s, intern("@error_bytes"))));
+    def(invalid, "readagain_bytes", 0, |_, s, _, _| Ok(ivar_get(s, intern("@readagain_bytes"))));
+    def(invalid, "incomplete_input?", 0, |_, s, _, _| Ok(ivar_get(s, intern("@incomplete_input"))));
     define_class_under(ec, "ConverterNotFoundError", c.encoding_error);
-    def(ec, "to_s", 0, |_, s, _, _| Ok(ivar_get(s, intern("@name"))));
+    def_private(singleton_class_of(ec).unwrap(), "__converter_available?", 1, |th, _, a, _| {
+        let id = enc_from_value(th, a[0])?;
+        Ok(bool_v(matches!(enc_info(id).name, "ISO-2022-JP" | "UTF-16" | "UTF-32") || has_encoder(id)))
+    });
     def(ec, "name", 0, |_, s, _, _| Ok(ivar_get(s, intern("@name"))));
+    def_alias(ec, "to_s", "name");
+    def(ec, "_dump", -1, |th, s, a, _| {
+        check_args(th, a, 0, 1)?;
+        Ok(ivar_get(s, intern("@name")))
+    });
+    // enc_load itself returns the payload. Marshal's compatibility loader
+    // then looks up its canonical Encoding (encoding.c: enc_m_loader).
+    def_s(ec, "_load", 1, |_, _, a, _| Ok(a[0]));
     def(ec, "inspect", 0, |_, s, _, _| {
         let i = ei(s);
-        Ok(str_from(if i.name == "ASCII-8BIT" { "#<Encoding:BINARY (ASCII-8BIT)>".to_string() } else if i.dummy { format!("#<Encoding:{} (dummy)>", i.name) } else { format!("#<Encoding:{}>", i.name) }))
+        let name = if i.name == "ASCII-8BIT" { "BINARY (ASCII-8BIT)" } else { i.name };
+        let extra = if i.dummy { " (dummy)" } else { "" };
+        Ok(str_from_vec(format!("#<Encoding:{name}{extra}>").into_bytes(), ENC_ASCII))
     });
     def(ec, "ascii_compatible?", 0, |_, s, _, _| Ok(bool_v(ei(s).ascii)));
     def(ec, "dummy?", 0, |_, s, _, _| Ok(bool_v(ei(s).dummy)));
     def(ec, "names", 0, |_, s, _, _| {
         let i = ei(s);
-        Ok(ary_collect(std::iter::once(i.name).chain(i.aliases.iter().copied()).map(str_from)))
+        let dynamic = SPECIAL_ALIASES.into_iter().filter(|a| enc_index_by_name(a) == enc_obj_index(s));
+        Ok(ary_collect(std::iter::once(i.name).chain(i.aliases.iter().copied()).chain(dynamic).map(encoding_name)))
     });
-    def(ec, "replicate", 1, |th, _, _, _| Err(th.raise(vm().c.no_method_error, "Encoding#replicate was removed")));
-    def_s(ec, "list", 0, |_, _, _, _| Ok(ary_collect((0..ENCODINGS.len() as u64).map(enc_object))));
-    def_s(ec, "name_list", 0, |_, _, _, _| Ok(ary_collect(ENCODINGS.iter().flat_map(|e| std::iter::once(e.name).chain(e.aliases.iter().copied())).map(str_from))));
-    def_s(ec, "aliases", 0, |th, _, _, _| { let h = hash_new(); for e in ENCODINGS { for a in e.aliases { hash_set(th, h, str_from(*a), str_from(e.name))?; } } Ok(h) });
-    def_s(ec, "locale_charmap", 0, |_, _, _, _| Ok(str_from("UTF-8")));
+    def_s(ec, "list", 0, |_, _, _, _| {
+        let canonical = registration_order().iter().filter_map(|&(name, id)| {
+            (name == enc_info(id).name).then(|| enc_object(id))
+        });
+        Ok(ary_collect(canonical))
+    });
+    def_s(ec, "name_list", 0, |_, _, _, _| {
+        let names = registration_order().iter().map(|&(name, _)| name);
+        Ok(ary_collect(names.chain(SPECIAL_ALIASES).map(encoding_name)))
+    });
+    def_s(ec, "aliases", 0, |th, _, _, _| {
+        let _g = root_scope();
+        let h = root(hash_new());
+        for &(name, id) in registration_order() {
+            let target = enc_info(id).name;
+            if name != target {
+                hash_set(th, h, encoding_name(name), encoding_name(target))?;
+            }
+        }
+        for alias in SPECIAL_ALIASES {
+            if let Some(id) = enc_index_by_name(alias) {
+                hash_set(th, h, encoding_name(alias), encoding_name(enc_info(id).name))?;
+            }
+        }
+        Ok(h)
+    });
+    def_s(ec, "locale_charmap", 0, |_, _, _, _| Ok(str_from_vec(locale_charmap().as_bytes().to_vec(), ENC_ASCII)));
     def_s(ec, "compatible?", 2, |th, _, a, _| {
-        let mut re_encs = [None, None];
+        if is_string(a[0]) && is_string(a[1]) {
+            return Ok(str_compat(a[0], a[1]).map_or(Value::NIL, enc_object));
+        }
+        let mut object_encs = [None, None];
         for k in 0..2 {
             if is_regexp(a[k]) {
                 let e = call_str(th, a[k], "encoding", &[])?;
-                re_encs[k] = enc_obj_index(e);
+                object_encs[k] = enc_obj_index(e);
+            } else if is_kind(a[k], Kind::Io) && is_a(a[k], vm().c.io) {
+                let mut e = call_str(th, a[k], "internal_encoding", &[])?;
+                if e.is_nil() { e = call_str(th, a[k], "external_encoding", &[])?; }
+                object_encs[k] = enc_obj_index(e);
             }
         }
-        let enc_of = |k: usize| -> Option<u64> { let v = a[k]; if is_string(v) { Some(str_enc(v)) } else if let Some(i) = enc_obj_index(v) { Some(i) } else if v.is_static_sym() || is_kind(v, Kind::Symbol) { Some(ENC_ASCII) } else { re_encs[k] } };
+        let enc_of = |k: usize| -> Option<u64> {
+            let v = a[k];
+            if is_string(v) { Some(str_enc(v)) }
+            else if v.is_static_sym() || is_kind(v, Kind::Symbol) { Some(symbol_encoding(v)) }
+            else { enc_obj_index(v).or(object_encs[k]) }
+        };
         let (x, y) = match (enc_of(0), enc_of(1)) { (Some(x), Some(y)) => (x, y), _ => return Ok(Value::NIL) };
         if x == y { return Ok(enc_object(x)); }
         let (s0, s1) = (is_string(a[0]), is_string(a[1]));
         if s1 && str_bytes(a[1]).is_empty() { return Ok(enc_object(x)); }
-        if s0 && s1 && str_bytes(a[0]).is_empty() { return Ok(enc_object(if enc_info(x).ascii && str_bytes(a[1]).is_ascii() { x } else { y })); }
         if !enc_info(x).ascii || !enc_info(y).ascii { return Ok(Value::NIL); }
         if !s1 && y == ENC_ASCII { return Ok(enc_object(x)); }
         if !s0 && x == ENC_ASCII { return Ok(enc_object(y)); }
         let ascii = |v: Value| is_string(v) && str_bytes(v).is_ascii();
-        if !s0 { return Ok(if s1 && ascii(a[1]) { enc_object(x) } else { Value::NIL }); }
+        if !s0 { return Ok(if s1 && ascii(a[1]) { enc_object(y) } else { Value::NIL }); }
         if ascii(a[1]) { return Ok(enc_object(x)); }
         if ascii(a[0]) { return Ok(enc_object(y)); }
         Ok(Value::NIL)
     });
     // the stdlib unicode_normalize tables check it (CRuby 4.0: Unicode 17)
     const_set(ec, intern("UNICODE_VERSION"), freeze(str_from_vec(b"17.0.0".to_vec(), ENC_ASCII)));
-    // recorded (reported back, used by Integer#chr); the IO layer still assumes UTF-8
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    let _: &AtomicU64 = &DEF_EXT;
+    use std::sync::atomic::Ordering::Relaxed;
     def_s(ec, "default_external", 0, |_, _, _, _| Ok(enc_object(DEF_EXT.load(Relaxed))));
     def_s(ec, "default_internal", 0, |_, _, _, _| Ok(match DEF_INT.load(Relaxed) { u64::MAX => Value::NIL, e => enc_object(e) }));
     def_s(ec, "default_external=", 1, |th, _, a, _| {
@@ -4250,20 +4736,12 @@ pub fn init() {
         Ok(a[0])
     });
     def_s(ec, "find", 1, |th, _, a, _| {
-        if enc_obj_index(a[0]).is_none() {
-            let s = if is_string(a[0]) { a[0] } else { expect_str(th, a[0])? };
-            if !enc_info(str_enc(s)).ascii {
-                return Err(th.arg_error("invalid encoding name (non ASCII)"));
-            }
-            // the special aliases (CRuby enc_find_index / rb_locale_charmap)
-            match str_lossy(s).to_ascii_lowercase().as_str() {
-                "external" | "filesystem" => return Ok(enc_object(DEF_EXT.load(Relaxed))),
-                "locale" => return Ok(enc_object(ENC_UTF8)),
-                "internal" => return Ok(match DEF_INT.load(Relaxed) { u64::MAX => Value::NIL, e => enc_object(e) }),
-                _ => {}
-            }
+        if enc_obj_index(a[0]).is_some() { return Ok(a[0]); }
+        let s = expect_str(th, a[0])?;
+        if enc_info(str_enc(s)).ascii && str_bytes(s).eq_ignore_ascii_case(b"internal") && DEF_INT.load(Relaxed) == u64::MAX {
+            return Ok(Value::NIL);
         }
-        let e = enc_from_value(th, a[0])?;
+        let e = enc_from_value(th, s)?;
         Ok(enc_object(e))
     });
 }

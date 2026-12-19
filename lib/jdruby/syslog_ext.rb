@@ -98,14 +98,13 @@ module Syslog
     self
   end
 
-  def reopen(*args, &block)
-    close
-    open(*args, &block)
-  end
-
   def open!(*args, &block)
     close
     open(*args, &block)
+  end
+  alias reopen open!
+  class << self
+    alias reopen open!
   end
 
   def opened? = @opened
@@ -116,8 +115,10 @@ module Syslog
 
   def mask=(m)
     raise RuntimeError, "must open syslog before setting log mask" unless @opened
-    @mask = Integer(m)
-    JDSyslog.setlogmask(@mask)
+    value = Integer.try_convert(m) || raise(TypeError, "no implicit conversion of #{m.class} into Integer")
+    raise RangeError, "integer out of range for int" unless (-2**31...2**31).cover?(value)
+    JDSyslog.setlogmask(value)
+    @mask = value
     m
   end
 

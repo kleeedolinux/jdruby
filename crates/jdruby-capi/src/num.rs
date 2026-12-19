@@ -49,10 +49,14 @@ pub unsafe extern "C" fn rb_num2ull(v: Value) -> c_ulonglong {
     rb_num2ulong(v)
 }
 #[no_mangle]
+pub unsafe extern "C" fn rb_out_of_int(i: isize) -> ! {
+    range(format!("integer {i} too {} to convert to 'int'", if i < 0 { "small" } else { "big" }))
+}
+#[no_mangle]
 pub unsafe extern "C" fn rb_num2int(v: Value) -> c_long {
     let i = rb_num2long(v);
     if i < i32::MIN as c_long || i > i32::MAX as c_long {
-        range(format!("integer {i} too {} to convert to 'int'", if i < 0 { "small" } else { "big" }));
+        rb_out_of_int(i as isize);
     }
     i
 }
@@ -408,31 +412,24 @@ pub unsafe extern "C" fn rb_num_zerodiv() -> ! {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_num_coerce_bin(a: Value, b: Value, op: ID) -> Value {
-    let pair = ok(call(th(), b, intern("coerce"), &[a]));
-    let x = ary_ref(pair)[0];
-    let y = ary_ref(pair)[1];
-    ok(call(th(), x, id2sym(op), &[y]))
+    ok(numeric_coerce(th(), a, b, id2sym(op), false))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_num_coerce_cmp(a: Value, b: Value, op: ID) -> Value {
-    match call(th(), b, intern("coerce"), &[a]) {
-        Ok(pair) if is_array(pair) => ok(call(th(), ary_ref(pair)[0], id2sym(op), &[ary_ref(pair)[1]])),
-        _ => {
-            th().clear_pending();
-            Value::NIL
-        }
-    }
+    ok(numeric_coerce(th(), a, b, id2sym(op), true))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_num_coerce_relop(a: Value, b: Value, op: ID) -> Value {
-    rb_num_coerce_bin(a, b, op)
+    let v = rb_num_coerce_cmp(a, b, op);
+    if v.is_nil() {
+        return ok(Err(comparison_error(th(), a, b)));
+    }
+    v
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_cmpint(v: Value, a: Value, b: Value) -> c_int {
     if v.is_nil() {
-        let ia = ok(inspect_str(th(), a));
-        let _ = ia;
-        raise(vm().c.argument_error, &format!("comparison of {} with {} failed", class_name(class_of(a)), ok(inspect_str(th(), b))));
+        return ok(Err(comparison_error(th(), a, b)));
     }
     if v.is_fixnum() {
         return v.as_fixnum().signum() as c_int;

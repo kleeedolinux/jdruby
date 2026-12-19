@@ -6,6 +6,7 @@
 pub mod util;
 pub mod zlib;
 pub mod array;
+pub mod cgi;
 pub mod complex;
 pub mod conc;
 pub mod digest;
@@ -27,6 +28,7 @@ pub mod weakmap;
 pub mod tls;
 pub mod module;
 pub mod numeric;
+mod objspace;
 pub mod openssl;
 pub mod pack;
 pub mod proc_;
@@ -68,11 +70,13 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
     io::init();
     stringio::init();
     misc::init(&args);
+    objspace::init();
     time::init();
     process::init();
     strscan::init();
     zlib::init();
     socket::init();
+    cgi::init();
     digest::init();
     psych::init();
     openssl::init();
@@ -84,10 +88,14 @@ pub fn init(args: Vec<String>) -> &'static mut Thread {
     finish_boot();
     th
 }
-/// Sets `$0` / `$PROGRAM_NAME`.
+/// The initial script name is also Process.argv0. Only a later assignment
+/// from Ruby changes the operating system title.
 pub fn set_program_name(name: &str) {
-    let th = main_thread();
-    let _ = gvar_set(th, intern("$0"), str_from(name));
+    let prog = freeze(str_from(name));
+    ivar_set_raw(vm().c.process, intern("__argv0"), prog);
+    if let Some(var) = vm().globals.get_mut(&intern("$0").0) {
+        var.val = prog;
+    }
 }
 
 #[cfg(test)]

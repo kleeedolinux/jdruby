@@ -154,7 +154,7 @@ fn rat_binop(th: &mut Thread, a: Value, b: Value, op: char) -> R {
     let (an, ad) = rat_of(a).unwrap();
     let (bn, bd) = match rat_of(b) {
         Some(x) => x,
-        None => return coerce_bin(th, a, b, intern(&op.to_string()), "Rational"),
+        None => return coerce_bin(th, a, b, intern(&op.to_string())),
     };
     Ok(match op {
         '+' => rat_make(an * &bd + bn * &ad, ad * bd),
@@ -178,37 +178,15 @@ fn rat_cmp(a: Value, b: Value) -> Option<std::cmp::Ordering> {
 }
 
 // ---- coercion -------------------------------------------------------------------------
-fn coerce_desc(v: Value) -> String {
-    match v {
-        Value::NIL => "nil".into(),
-        Value::TRUE => "true".into(),
-        Value::FALSE => "false".into(),
-        _ => class_name(obj_class(v)),
-    }
-}
-pub fn coerce_bin(th: &mut Thread, a: Value, b: Value, name: Value, cls: &str) -> R {
-    if b.is_heap() && !is_string(b) {
-        if let Some(pair) = call_opt(th, b, sym::COERCE, &[a])? {
-            if is_array(pair) && ary(pair).len() == 2 {
-                let (x, y) = (ary(pair)[0], ary(pair)[1]);
-                return call(th, x, name, &[y]);
-            }
-            return Err(th.type_error("coerce must return [x, y]"));
-        }
-    }
-    Err(th.type_error(format!("{} can't be coerced into {}", coerce_desc(b), cls)))
+pub fn coerce_bin(th: &mut Thread, a: Value, b: Value, name: Value) -> R {
+    numeric_coerce(th, a, b, name, false)
 }
 fn coerce_cmp(th: &mut Thread, a: Value, b: Value, name: Value) -> R {
-    if b.is_heap() && !is_string(b) {
-        if let Some(pair) = call_opt(th, b, sym::COERCE, &[a])? {
-            if is_array(pair) && ary(pair).len() == 2 {
-                let (x, y) = (ary(pair)[0], ary(pair)[1]);
-                return call(th, x, name, &[y]);
-            }
-        }
+    let result = numeric_coerce(th, a, b, name, true)?;
+    if result.is_nil() {
+        return Err(comparison_error(th, a, b));
     }
-    let d = cmp_desc(th, b)?;
-    Err(th.arg_error(format!("comparison of {} with {} failed", class_name(obj_class(a)), d)))
+    Ok(result)
 }
 
 // ---- Integer ---------------------------------------------------------------------------
@@ -233,7 +211,7 @@ fn int_arith(th: &mut Thread, a: Value, b: Value, op: IntOp, name: Value) -> R {
         };
         return rat_binop(th, ra, b, c);
     }
-    coerce_bin(th, a, b, name, "Integer")
+    coerce_bin(th, a, b, name)
 }
 fn i_add(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     int_arith(th, s, a[0], IntOp::Add, sym::PLUS)
@@ -273,7 +251,7 @@ fn i_pow(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         return i_pow(th, s, &[f], Value::NIL);
     }
     if !is_integer(e) {
-        return coerce_bin(th, s, e, sym::POW, "Integer");
+        return coerce_bin(th, s, e, sym::POW);
     }
     if int_is_neg(e) {
         let d = i_pow(th, s, &[big_abs(e)], Value::NIL)?;
@@ -432,7 +410,7 @@ fn bitop(th: &mut Thread, s: Value, b: Value, op: char) -> R {
         if is_float(b) {
             return Err(th.type_error("can't convert Float into Integer for bitwise arithmetic"));
         }
-        return coerce_bin(th, s, b, intern(&op.to_string()), "Integer");
+        return coerce_bin(th, s, b, intern(&op.to_string()));
     }
     if s.is_fixnum() && b.is_fixnum() {
         let (x, y) = (s.as_fixnum(), b.as_fixnum());
@@ -990,7 +968,7 @@ fn i_fdiv(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
         let y = expect_f64(th, b)?;
         return Ok(float_new(int_to_f64(s) / y));
     }
-    coerce_bin(th, s, b, intern("fdiv"), "Integer")
+    coerce_bin(th, s, b, intern("fdiv"))
 }
 fn i_ceildiv(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     let y = expect_integer(th, a[0])?;
@@ -1002,6 +980,10 @@ fn i_ceildiv(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
 
 fn rat_round(th: &mut Thread, s: Value, a: &[Value], mode: char) -> R {
     let (a, kw) = kwargs(th, a);
+    check_args(th, &a, 0, 1)?;
+    if a.first().is_some_and(|&v| !is_integer(v)) {
+        return Err(th.type_error("not an integer"));
+    }
     let half = match kw_get(th, kw, "half")? {
         Some(v) if !v.is_nil() => {
             let n = if v.is_static_sym() { sym_str(v).to_string() } else { str_lossy(v) };
@@ -1177,7 +1159,7 @@ fn f_arith(th: &mut Thread, s: Value, b: Value, op: IntOp, name: Value) -> R {
             if typed::<Rat>(b).is_some() {
                 return Ok(float_new(float_binop(op, x, rat_to_f(b))));
             }
-            coerce_bin(th, s, b, name, "Float")
+            coerce_bin(th, s, b, name)
         }
     }
 }
@@ -1516,7 +1498,7 @@ fn math_f(th: &mut Thread, v: Value) -> R<f64> {
 }
 fn math_domain(th: &mut Thread, name: &str) -> Exc {
     let c = const_get_own(vm().c.math, intern("DomainError")).unwrap_or(vm().c.argument_error);
-    th.raise(c, format!("Numerical argument is out of domain - \"{}\"", name))
+    th.raise(c, format!("Numerical argument is out of domain - {}", name))
 }
 /// Math functions CRuby has beyond misc.rs's set (math.c).
 fn init_math() {
@@ -1664,7 +1646,7 @@ pub fn init() {
     def(num, "round", -1, |th, s, a, _| { let f = float_new(expect_f64(th, s)?); call_str(th, f, "round", a) });
     def(num, "truncate", -1, |th, s, a, _| { let f = float_new(expect_f64(th, s)?); call_str(th, f, "truncate", a) });
     def(num, "div", 1, |th, s, a, _| {
-        if num_eq(th, a[0], Value::fixnum(0))? {
+        if call(th, a[0], sym::EQ, &[Value::fixnum(0)])?.truthy() {
             return Err(th.raise(vm().c.zero_division_error, "divided by 0"));
         }
         let q = call(th, s, sym::DIV, &[a[0]])?;
@@ -1730,7 +1712,7 @@ pub fn init() {
     });
     def(num, "numerator", 0, |th, s, _, _| { let r = call_str(th, s, "to_r", &[])?; call_str(th, r, "numerator", &[]) });
     def(num, "denominator", 0, |th, s, _, _| { let r = call_str(th, s, "to_r", &[])?; call_str(th, r, "denominator", &[]) });
-    def(num, "magnitude", 0, |th, s, _, _| call_str(th, s, "abs", &[]));
+    def_alias(num, "magnitude", "abs");
     // Integer
     undef_method(singleton_class_of(int).unwrap(), sym::NEW);
     undef_method(singleton_class_of(flt).unwrap(), sym::NEW);
@@ -1751,7 +1733,7 @@ pub fn init() {
             return call_str(th, q, "floor", &[]);
         }
         if !is_integer(a[0]) && a[0].is_heap() {
-            return coerce_bin(th, s, a[0], intern("div"), "Integer");
+            return coerce_bin(th, s, a[0], intern("div"));
         }
         int_arith(th, s, a[0], IntOp::Div, sym::DIV)
     });
@@ -1775,7 +1757,7 @@ pub fn init() {
     def(int, ">", 1, |th, s, a, _| i_cmp_op(th, s, a[0], sym::GT, |o| o.is_gt()));
     def(int, ">=", 1, |th, s, a, _| i_cmp_op(th, s, a[0], sym::GE, |o| o.is_ge()));
     def(int, "abs", 0, |_, s, _, _| Ok(big_abs(s)));
-    def(int, "magnitude", 0, |_, s, _, _| Ok(big_abs(s)));
+    def_alias(int, "magnitude", "abs");
     def(int, "to_s", -1, i_to_s);
     def(int, "inspect", -1, i_to_s);
     def(int, "to_i", 0, |_, s, _, _| Ok(s));
@@ -1791,7 +1773,7 @@ pub fn init() {
     def(int, "upto", 1, i_upto);
     def(int, "downto", 1, i_downto);
     def(int, "succ", 0, |th, s, _, _| int_binop(th, IntOp::Add, s, Value::fixnum(1)));
-    def(int, "next", 0, |th, s, _, _| int_binop(th, IntOp::Add, s, Value::fixnum(1)));
+    def_alias(int, "next", "succ");
     def(int, "pred", 0, |th, s, _, _| int_binop(th, IntOp::Sub, s, Value::fixnum(1)));
     def(int, "even?", 0, |_, s, _, _| Ok(bool_v(if s.is_fixnum() { s.as_fixnum() & 1 == 0 } else { big_of(s).is_even() })));
     def(int, "odd?", 0, |_, s, _, _| Ok(bool_v(if s.is_fixnum() { s.as_fixnum() & 1 == 1 } else { big_of(s).is_odd() })));
@@ -1875,7 +1857,7 @@ pub fn init() {
     def(flt, "inspect", 0, f_to_s);
     def(flt, "to_f", 0, |_, s, _, _| Ok(s));
     def(flt, "to_i", 0, |th, s, _, _| float_to_int_checked(th, float_val(s)));
-    def(flt, "to_int", 0, |th, s, _, _| float_to_int_checked(th, float_val(s)));
+    def_alias(flt, "to_int", "to_i");
     def(flt, "to_r", 0, |th, s, _, _| {
         let f = float_val(s);
         if !f.is_finite() {
@@ -1926,11 +1908,15 @@ pub fn init() {
     undef_method(singleton_class_of(rat).unwrap(), sym::NEW);
     def(rat, "numerator", 0, |_, s, _, _| Ok(int_from_big(typed::<Rat>(s).unwrap().num())));
     def(rat, "denominator", 0, |_, s, _, _| Ok(int_from_big(typed::<Rat>(s).unwrap().den())));
+    def_private(rat, "marshal_dump", 0, |_, s, _, _| {
+        let r = typed::<Rat>(s).unwrap();
+        Ok(ary_new(vec![r.n, r.d]))
+    });
     def(rat, "+", 1, |th, s, a, _| rat_binop(th, s, a[0], '+'));
     def(rat, "-", 1, |th, s, a, _| rat_binop(th, s, a[0], '-'));
     def(rat, "*", 1, |th, s, a, _| rat_binop(th, s, a[0], '*'));
     def(rat, "/", 1, |th, s, a, _| rat_binop(th, s, a[0], '/'));
-    def(rat, "quo", 1, |th, s, a, _| rat_binop(th, s, a[0], '/'));
+    alias_method(main_thread(), rat, intern("quo"), intern("/")).ok();
     // rational.c nurat_expt
     def(rat, "**", 1, |th, s, a, _| {
         let r = typed::<Rat>(s).unwrap();
@@ -1960,7 +1946,7 @@ pub fn init() {
             } else if let Some(x) = typed::<Rat>(o) {
                 Some(x.num().is_negative())
             } else {
-                return coerce_bin(th, s, o, intern("**"), "Rational");
+                return coerce_bin(th, s, o, intern("**"));
             };
             if r.num().is_zero() && neg == Some(true) {
                 return Err(th.raise(vm().c.zero_division_error, "divided by 0"));
@@ -1985,7 +1971,13 @@ pub fn init() {
         }
     });
     def(rat, "-@", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(rat_make(-r.num(), r.den())) });
-    def(rat, "==", 1, n_eq);
+    def(rat, "==", 1, |th, s, a, _| {
+        let other = a[0];
+        if is_integer(other) || is_float(other) || typed::<Rat>(other).is_some() {
+            return Ok(bool_v(rat_cmp(s, other).is_some_and(|ord| ord.is_eq())));
+        }
+        Ok(bool_v(call(th, other, sym::EQ, &[s])?.truthy()))
+    });
     def(rat, "<=>", 1, |th, s, a, _| {
         let b = a[0];
         if let Some(o) = rat_cmp(s, b) {
@@ -2016,16 +2008,32 @@ pub fn init() {
     def(rat, "negative?", 0, |_, s, _, _| Ok(bool_v(typed::<Rat>(s).unwrap().num().is_negative())));
     def(rat, "positive?", 0, |_, s, _, _| Ok(bool_v(typed::<Rat>(s).unwrap().num().is_positive())));
     def(rat, "abs", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(rat_make(r.num().abs(), r.den())) });
+    alias_method(main_thread(), rat, intern("magnitude"), intern("abs")).ok();
     def(rat, "to_s", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(str_from(format!("{}/{}", r.num(), r.den()))) });
     def(rat, "inspect", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(str_from(format!("({}/{})", r.num(), r.den()))) });
     def(rat, "hash", 0, |_, s, _, _| { let r = typed::<Rat>(s).unwrap(); Ok(Value::fixnum((jdruby_runtime::fx::hash_bytes(format!("{}/{}", r.num(), r.den()).as_bytes()) >> 2) as i64)) });
     def(rat, "eql?", 1, |_, s, a, _| Ok(bool_v(typed::<Rat>(a[0]).is_some() && rat_cmp(s, a[0]).is_some_and(|o| o.is_eq()))));
     def(rat, "coerce", 1, |th, s, a, _| {
-        if is_integer(a[0]) {
-            return Ok(ary_new(vec![rat_make(big_of(a[0]), BigInt::one()), s]));
+        let mut x = a[0];
+        if let Some(c) = typed::<crate::complex::Cpx>(x) {
+            if !is_float(c.im) && rb_eq(th, c.im, Value::fixnum(0))? {
+                x = c.re;
+                if is_float(x) {
+                    x = to_rational(th, x)?;
+                }
+            } else {
+                return Ok(ary_new(vec![x, crate::complex::cpx_new(s, Value::fixnum(0))]));
+            }
         }
-        let f = expect_f64(th, a[0])?;
-        Ok(ary_new(vec![float_new(f), float_new(rat_to_f(s))]))
+        if is_integer(x) {
+            Ok(ary_new(vec![rat_make(big_of(x), BigInt::one()), s]))
+        } else if typed::<Rat>(x).is_some() {
+            Ok(ary_new(vec![x, s]))
+        } else if is_float(x) {
+            Ok(ary_new(vec![x, float_new(rat_to_f(s))]))
+        } else {
+            Err(th.type_error(format!("{} can't be coerced into Rational", class_name(obj_class(x)))))
+        }
     });
     def_mf(c.kernel, "Rational", -1, |th, _, a, _| {
         let (a, kw) = kwargs(th, a);

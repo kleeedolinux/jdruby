@@ -21,7 +21,7 @@ impl Read for FdIo {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         loop {
             let want = if self.1 > 0 { self.1 } else { 5 - self.2 }.min(b.len());
-            let n = unsafe { libc::read(self.0, b.as_mut_ptr() as *mut _, want) };
+            let n = unsafe { libc::recv(self.0, b.as_mut_ptr() as *mut _, want, libc::MSG_DONTWAIT) };
             if n >= 0 {
                 let n = n as usize;
                 if self.1 > 0 {
@@ -53,10 +53,6 @@ impl Write for FdIo {
             }
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                crate::sys::wait_fd_sched(self.0, libc::POLLOUT, -1);
                 continue;
             }
             return Err(e);
@@ -120,9 +116,24 @@ impl rustls::client::danger::ServerCertVerifier for OsslVerify {
 struct Tls {
     conn: rustls::Connection,
     io: FdIo,
+    socket: Value,
+    generation: crate::io::ownership::Watch,
     eof: bool,
+    closed: bool,
 }
-impl Payload for Tls {}
+impl Payload for Tls {
+    fn trace(&mut self, visitor: &mut jdruby_gc::Visitor) {
+        visitor.visit_slot(&mut self.socket);
+    }
+}
+impl Tls {
+    fn detached(&self) -> bool {
+        match crate::io::io(self.socket) {
+            Some(io) => io.descriptor_changed(self.io.0, &self.generation),
+            None => self.generation.revoked(),
+        }
+    }
+}
 
 fn ssl_error(th: &mut Thread, msg: String) -> Exc {
     let o = define_module("OpenSSL");
@@ -133,11 +144,32 @@ fn ssl_error(th: &mut Thread, msg: String) -> Exc {
 fn tls(th: &mut Thread, v: Value) -> R<&'static mut Tls> {
     typed::<Tls>(v).ok_or_else(|| th.type_error("not a TLS handle"))
 }
+fn open_tls(th: &mut Thread, v: Value) -> R<&'static mut Tls> {
+    let t = tls(th, v)?;
+    if t.closed || t.detached() {
+        return Err(th.raise(vm().c.io_error, "closed stream"));
+    }
+    Ok(t)
+}
+
+// Resolve the IO after evaluating all SSLContext arguments. A callback
+// building the chain or loading the key can close and replace an earlier fd.
+fn socket_fd(th: &mut Thread, v: Value) -> R<i32> {
+    let fd = if crate::io::io(v).is_some() {
+        crate::io::io_of(th, v)?.fd
+    } else {
+        let fd = if is_integer(v) { v } else { call(th, v, intern("fileno"), &[])? };
+        crate::io::io_int(th, fd)?
+    };
+    if fd < 0 { return Err(th.raise(vm().c.io_error, "closed stream")); }
+    Ok(fd)
+}
 
 fn der_list(th: &mut Thread, v: Value) -> R<Vec<Vec<u8>>> {
     if v.is_nil() {
         return Ok(vec![]);
     }
+    if !is_array(v) { return Err(th.type_error("expected an Array of DER Strings")); }
     let mut out = vec![];
     for x in ary_ref(v).iter() {
         if !is_string(*x) {
@@ -178,13 +210,16 @@ fn der_list_ints(th: &mut Thread, v: Value) -> R<(i64, i64)> {
     if a.len() != 2 {
         return Err(th.arg_error("protocol range must be [min, max]".to_string()));
     }
+    let _g = root_scope();
+    root_all(&a);
     Ok((expect_int(th, a[0])?, expect_int(th, a[1])?))
 }
-/// JDTLS.new(fd, hostname, verify, roots(Array of DER | nil), alpn(Array | nil)) -> handle
+/// JDTLS.new(io, hostname, verify, roots(Array of DER | nil), alpn(Array | nil)) -> handle
 /// roots nil: the Mozilla roots of webpki-roots
 fn t_new(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     check_args(th, a, 5, 8)?;
-    let fd = expect_int(th, a[0])? as i32;
+    let fd = socket_fd(th, a[0])?;
+    let generation = crate::io::ownership::Watch::for_fd(fd);
     let host = if a[1].is_nil() { "localhost".to_string() } else { expect_string(th, a[1])? };
     let verify = a[2].truthy();
     let extra = der_list(th, a[3])?;
@@ -221,12 +256,13 @@ fn t_new(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     cfg.alpn_protocols = alpn;
     let name = ServerName::try_from(host.clone()).map_err(|e| ssl_error(th, format!("invalid hostname {}: {}", host, e)))?;
     let conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(|e| ssl_error(th, e.to_string()))?;
-    Ok(typed_new(vm().c.object, Kind::Struct, Box::new(Tls { conn: conn.into(), io: FdIo::new(fd), eof: false })))
+    Ok(typed_new(vm().c.object, Kind::Struct, Box::new(Tls { conn: conn.into(), io: FdIo::new(fd), socket: a[0], generation, eof: false, closed: false })))
 }
-/// JDTLS.server(fd, chain(Array of DER), key(PKCS#8 DER), alpn(Array | nil)) -> handle
+/// JDTLS.server(io, chain(Array of DER), key(PKCS#8 DER), alpn(Array | nil)) -> handle
 fn t_server(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     check_args(th, a, 4, 5)?;
-    let fd = expect_int(th, a[0])? as i32;
+    let fd = socket_fd(th, a[0])?;
+    let generation = crate::io::ownership::Watch::for_fd(fd);
     let chain: Vec<_> = der_list(th, a[1])?.into_iter().map(rustls::pki_types::CertificateDer::from).collect();
     if chain.is_empty() {
         return Err(ssl_error(th, "SSL_CTX_use_certificate: no certificate set".into()));
@@ -246,66 +282,101 @@ fn t_server(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
         .map_err(|e| ssl_error(th, format!("SSL_CTX_use_PrivateKey: {}", e)))?;
     cfg.alpn_protocols = alpn;
     let conn = rustls::ServerConnection::new(Arc::new(cfg)).map_err(|e| ssl_error(th, e.to_string()))?;
-    Ok(typed_new(vm().c.object, Kind::Struct, Box::new(Tls { conn: conn.into(), io: FdIo::new(fd), eof: false })))
+    Ok(typed_new(vm().c.object, Kind::Struct, Box::new(Tls { conn: conn.into(), io: FdIo::new(fd), socket: a[0], generation, eof: false, closed: false })))
 }
 /// JDTLS.peer_certs(h) -> Array of DER | nil
 fn t_peer_certs(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let t = tls(th, a[0])?;
     Ok(match t.conn.peer_certificates() {
         Some(cs) => {
-            let v: Vec<Value> = cs.iter().map(|c| str_from_vec(c.as_ref().to_vec(), ENC_BINARY)).collect();
+            let _g = root_scope();
+            let v: Vec<Value> = cs.iter().map(|c| root(str_from_vec(c.as_ref().to_vec(), ENC_BINARY))).collect();
             ary_from_slice(&v)
         }
         None => Value::NIL,
     })
 }
-/// pumps TLS records once in the direction the connection wants; Ok(false) = would block
-fn pump(th: &mut Thread, t: &mut Tls, block: bool) -> R<bool> {
-    if t.conn.wants_write() {
-        while t.conn.wants_write() {
-            t.conn.write_tls(&mut t.io).map_err(|e| ssl_error(th, format!("SSL_write: {}", e)))?;
+/// Let the scheduler run only after write_tls has released its internal
+/// output slices. A wait can run arbitrary Ruby including a close, reopen
+/// or another operation on this SSLSocket. Reacquire the handle on retry.
+fn flush_tls(th: &mut Thread, h: Value, block: bool, closing: bool) -> R<bool> {
+    loop {
+        let t = if closing {
+            let t = tls(th, h)?;
+            if t.detached() { return Ok(false); }
+            t
+        } else {
+            open_tls(th, h)?
+        };
+        if !t.conn.wants_write() { return Ok(true); }
+        let fd = t.io.0;
+        match t.conn.write_tls(&mut t.io) {
+            Ok(0) if closing => return Ok(false),
+            Ok(0) => return Err(ssl_error(th, "SSL_write: write returned zero".into())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !block { return Ok(false); }
+                if crate::sys::wait_fd_th(th, fd, libc::POLLOUT, -1)? == 0 {
+                    return Err(ssl_error(th, "SSL_write: write would block".into()));
+                }
+            }
+            Err(_) if closing => return Ok(false),
+            Err(e) => return Err(ssl_error(th, format!("SSL_write: {}", e))),
         }
-        return Ok(true);
+    }
+}
+
+/// Read part of a TLS record or indicate which readiness event is needed next.
+fn pump(th: &mut Thread, h: Value, block: bool) -> R<Option<Value>> {
+    let t = open_tls(th, h)?;
+    if t.conn.wants_write() {
+        return Ok(if flush_tls(th, h, block, false)? { None } else { Some(intern("wait_writable")) });
     }
     if t.conn.wants_read() {
-        if block {
-            crate::sys::wait_fd_th(th, t.io.0, libc::POLLIN, -1)?;
-        } else if crate::sys::wait_fd(t.io.0, libc::POLLIN, 0) == 0 {
-            return Ok(false);
+        let fd = t.io.0;
+        if crate::sys::wait_fd_th(th, fd, libc::POLLIN, if block { -1 } else { 0 })? == 0 {
+            if block { return Err(ssl_error(th, "SSL_read: read would block".into())); }
+            return Ok(Some(intern("wait_readable")));
         }
-        let n = t.conn.read_tls(&mut t.io).map_err(|e| ssl_error(th, format!("SSL_read: {}", e)))?;
-        if n == 0 {
-            t.eof = true;
+        let t = open_tls(th, h)?;
+        if t.eof || !t.conn.wants_read() { return Ok(None); }
+        match t.conn.read_tls(&mut t.io) {
+            Ok(0) => t.eof = true,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok((!block).then(|| intern("wait_readable")));
+            }
+            Err(e) => return Err(ssl_error(th, format!("SSL_read: {}", e))),
         }
         t.conn.process_new_packets().map_err(|e| ssl_error(th, format!("SSL_connect returned=1 errno=0 state=error: {}", e)))?;
-        return Ok(true);
     }
-    Ok(true)
+    Ok(None)
 }
-/// JDTLS.handshake(h, nonblock) -> true | :wait_readable
+/// JDTLS.handshake(h, nonblock) -> true | :wait_readable | :wait_writable
 fn t_handshake(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-    let t = tls(th, a[0])?;
     let nb = a[1].truthy();
-    while t.conn.is_handshaking() {
-        if t.eof {
+    loop {
+        let t = open_tls(th, a[0])?;
+        if !t.conn.is_handshaking() { break; }
+        if t.eof || !(t.conn.wants_read() || t.conn.wants_write()) {
             return Err(ssl_error(th, "SSL_connect SYSCALL returned=5 errno=0 peeraddr=? state=error: unexpected eof while reading".into()));
         }
-        if !pump(th, t, !nb)? {
-            return Ok(intern("wait_readable"));
-        }
+        if let Some(event) = pump(th, a[0], !nb)? { return Ok(event); }
     }
-    while t.conn.wants_write() {
-        t.conn.write_tls(&mut t.io).map_err(|e| ssl_error(th, e.to_string()))?;
-    }
+    if !flush_tls(th, a[0], !nb, false)? { return Ok(intern("wait_writable")); }
     Ok(Value::TRUE)
 }
-/// JDTLS.read(h, maxlen, nonblock) -> String | :wait_readable | nil (EOF)
+/// JDTLS.read(h, maxlen, nonblock) -> String | :wait_readable | :wait_writable | nil (EOF)
 fn t_read(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
-    let t = tls(th, a[0])?;
-    let n = expect_int(th, a[1])?.max(0) as usize;
+    let n = expect_int(th, a[1])?;
+    if n < 0 { return Err(th.arg_error("negative string size (or size too big)")); }
     let nb = a[2].truthy();
-    let mut buf = vec![0u8; n.max(1)];
+    // Only one available slice is returned, regardless of the requested
+    // upper bound. Avoid allocation proportional to untrusted read sizes.
+    let mut buf = vec![0u8; n.min(65536) as usize];
     loop {
+        let t = open_tls(th, a[0])?;
+        if n == 0 { return Ok(str_from_vec(buf, ENC_BINARY)); }
         match t.conn.reader().read(&mut buf) {
             Ok(0) => return Ok(Value::NIL),
             Ok(k) => {
@@ -316,78 +387,47 @@ fn t_read(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Value::NIL),
             Err(e) => return Err(ssl_error(th, e.to_string())),
         }
-        if t.eof {
-            return Ok(Value::NIL);
-        }
-        if !pump(th, t, !nb)? {
-            return Ok(intern("wait_readable"));
-        }
+        if t.eof { return Ok(Value::NIL); }
+        if let Some(event) = pump(th, a[0], !nb)? { return Ok(event); }
     }
 }
-/// JDTLS.write(h, data) -> bytes written
-/// Writes of `write_nonblock`: EAGAIN is returned (no scheduler wait).
-struct FdIoNb(i32);
-impl Write for FdIoNb {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        loop {
-            let n = unsafe { libc::send(self.0, b.as_ptr() as *const _, b.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-/// JDTLS.write(h, data, nonblock = false) -> bytes written | :wait_writable (nonblock:
-/// TLS records still unsent from before: the data is not taken). compat5: a blocking
-/// send(2) on a full socket stopped every green thread (nio4r selectable specs).
+/// A nonblocking write must drain previous TLS records before accepting
+/// new data. Once consumed, the plaintext count is returned even if
+/// encrypted output remains queued inside rustls.
 fn t_write(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     check_args(th, a, 2, 3)?;
-    let t = tls(th, a[0])?;
-    if a.get(2).is_some_and(|v| v.truthy()) {
-        let fd = t.io.0;
-        let mut nb = FdIoNb(fd);
-        let flush = |t: &mut Tls, nb: &mut FdIoNb| -> Result<bool, std::io::Error> {
-            while t.conn.wants_write() {
-                match t.conn.write_tls(nb) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(true)
-        };
-        if !flush(t, &mut nb).map_err(|e| ssl_error(th, format!("SSL_write: {}", e)))? {
-            return Ok(intern("wait_writable"));
-        }
-        let d = str_bytes(a[1]).to_vec();
-        let n = t.conn.writer().write(&d).map_err(|e| ssl_error(th, e.to_string()))?;
-        flush(t, &mut nb).map_err(|e| ssl_error(th, format!("SSL_write: {}", e)))?;
-        return Ok(usz(n));
+    let data = expect_str(th, a[1])?;
+    let d = str_bytes(data).to_vec();
+    let nb = a.get(2).is_some_and(|v| v.truthy());
+    if !flush_tls(th, a[0], !nb, false)? { return Ok(intern("wait_writable")); }
+    let mut written = 0;
+    while written < d.len() {
+        let t = open_tls(th, a[0])?;
+        let n = t.conn.writer().write(&d[written..]).map_err(|e| ssl_error(th, e.to_string()))?;
+        if n == 0 { return Err(ssl_error(th, "SSL_write: write returned zero".into())); }
+        written += n;
+        flush_tls(th, a[0], !nb, false)?;
+        if nb { break; }
     }
-    let d = str_bytes(a[1]).to_vec();
-    t.conn.writer().write_all(&d).map_err(|e| ssl_error(th, e.to_string()))?;
-    while t.conn.wants_write() {
-        t.conn.write_tls(&mut t.io).map_err(|e| ssl_error(th, format!("SSL_write: {}", e)))?;
-    }
-    Ok(usz(d.len()))
+    Ok(usz(written))
 }
 fn t_close(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let t = tls(th, a[0])?;
-    t.conn.send_close_notify();
-    while t.conn.wants_write() {
-        if t.conn.write_tls(&mut t.io).is_err() {
-            break;
+    if t.closed { return Ok(Value::NIL); }
+    t.closed = true;
+    if !t.detached() && !t.conn.is_handshaking() {
+        // Finish previously accepted application data. Do not suspend
+        // another thread solely to write a best-effort close_notify.
+        if flush_tls(th, a[0], true, true)? {
+            tls(th, a[0])?.conn.send_close_notify();
+            flush_tls(th, a[0], false, true)?;
         }
     }
     Ok(Value::NIL)
+}
+fn t_attached(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
+    let t = tls(th, a[0])?;
+    Ok(bool_v(a[1] == t.socket && !t.detached()))
 }
 fn t_info(th: &mut Thread, _s: Value, a: &[Value], _b: Value) -> R {
     let t = tls(th, a[0])?;
@@ -410,6 +450,7 @@ pub fn define(_th: &mut Thread) -> R<()> {
     def_s(m, "read", 3, t_read);
     def_s(m, "write", -1, t_write);
     def_s(m, "close", 1, t_close);
+    def_s(m, "attached?", 2, t_attached);
     def_s(m, "info", 1, t_info);
     Ok(())
 }

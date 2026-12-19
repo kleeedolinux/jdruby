@@ -78,8 +78,8 @@ pub unsafe extern "C" fn jd_rt_fstr_site(th: *mut crate::ThreadHead, ptr: *const
 /// reused (cg23). Every tier masks it off before `jd_rt_regexp_new`.
 pub const RE_STATIC: u64 = 1 << 30;
 
-/// (hash of source bytes + site, encoding, options | site << 32) -> [(source bytes, Regexp)]
-type ReLits = HashMap<(u64, u64, u64), Vec<(Box<[u8]>, Value)>>;
+/// (module file reference, encoding, options | site << 32) -> [(source bytes, Regexp)]
+type ReLits = HashMap<(usize, u64, u64), Vec<(Box<[u8]>, Value)>>;
 static RE_LITS: Mutex<Option<ReLits>> = Mutex::new(None);
 
 /// GC roots: the cached literal Regexps live for the whole process.
@@ -93,29 +93,79 @@ unsafe fn re_lit_roots(v: &mut jdruby_gc::Visitor) {
     }
 }
 
-/// Build constant regexp literals once per site (default ON since cg25;
-/// `JDRUBY_RE_CACHE=0`: a new Regexp at every evaluation, the old behaviour).
+/// Cache the resolved literal directly at its instruction. Disabling this
+/// fast path still requires Ruby's one object per literal identity.
 pub fn re_cache() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var("JDRUBY_RE_CACHE").as_deref() != Ok("0"))
 }
 
+// One permanent StrRef per module, shared by promoted code through the
+// interpreter's original FuncMeta. Repeated eval/load of identical text
+// with the same filename creates distinct modules and literals.
+unsafe fn regexp_module(th: *mut crate::ThreadHead) -> usize {
+    th.as_ref().and_then(|t| t.frame.as_ref())
+        .and_then(|frame| frame.meta.as_ref()).map_or(0, |meta| meta.file as usize)
+}
+
+/// CRuby vm_once_dispatch: claim the site *before* any part of the
+/// interpolation can run Ruby. Fibers on the same thread may re-enter,
+/// but only the outer call can publish the result. A waiter owns nothing
+/// until it observes an empty site, so interrupting it needs no cleanup.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_regexp_once_enter(th: *mut crate::ThreadHead, site: u64) -> Value {
+    let key = (regexp_module(th), site);
+    loop {
+        if let Some(&re) = crate::vm().regexp_once.get(&key) {
+            return re;
+        }
+        let current = crate::sched_current();
+        match crate::vm().regexp_owners.get(&key).copied() {
+            None => {
+                crate::vm().regexp_owners.insert(key, current);
+                return Value::NIL;
+            }
+            Some(owner) if owner == current => return Value::FALSE,
+            Some(_) => {
+                // Do not borrow the table across a switch. Another waiter
+                // can also take over after a failure before we are resumed.
+                let mut ready = || !crate::vm().regexp_owners.contains_key(&key);
+                if crate::sched_wait(crate::Thread::from_head(th), &mut ready, None).is_err() {
+                    return Value::UNDEF;
+                }
+            }
+        }
+    }
+}
+
+/// No Ruby calls, allocations in the Ruby heap or changes to the pending
+/// exit. This also runs from exception handlers and inline ensure paths.
+#[no_mangle]
+pub unsafe extern "C" fn jd_rt_regexp_once_finish(th: *mut crate::ThreadHead, site: u64, state: Value, value: Value) {
+    if state.is_nil() {
+        let key = (regexp_module(th), site);
+        crate::vm().regexp_owners.remove(&key);
+        if value.truthy() {
+            crate::vm().regexp_once.insert(key, value);
+        }
+    }
+}
+
 /// A regexp literal (`opts` with `RE_STATIC`): the frozen Regexp built on
 /// its first evaluation, pinned for the life of the process. `opts` bits
 /// 32..63 are the literal's site (byte offset in its file, `Inst::Regexp`
-/// `site`): the key is (site, source bytes, encoding, options), so one site
+/// `site`). The key includes the module, site, source, encoding and options, so one site
 /// gives the same object in every tier and two sites give distinct objects
-/// (`/a/.equal?(/a/)` is false, as in CRuby; only two identical literals at
-/// the same byte offset of two files share one). Callers keep the result in
+/// (`/a/.equal?(/a/)` is false, as in CRuby). Callers may keep the result in
 /// a per-site slot (interpreter `Op::ReLit`, compiled code `@..fs` slots), so
-/// this lookup runs once per site and tier. Without `RE_STATIC`,
-/// `Regexp.new` as before.
+/// this lookup runs once per site and tier. Without `RE_STATIC`, build a
+/// fresh literal. The surrounding /o instructions own any caching.
 #[no_mangle]
 pub unsafe extern "C" fn jd_rt_regexp_lit(th: *mut crate::ThreadHead, src: Value, opts: u64) -> Value {
     let site = opts >> 32;
     let opts = opts & 0xffff_ffff;
     let o = opts & !RE_STATIC;
-    if opts & RE_STATIC == 0 || !re_cache() || !crate::obj::is_string(src) {
+    if opts & RE_STATIC == 0 || !crate::obj::is_string(src) {
         let v = crate::entry::jd_rt_regexp_new(th, src, o);
         // every regexp literal is frozen (CRuby 3+), interpolated ones too
         if v != Value::UNDEF && !v.is_nil() {
@@ -124,14 +174,8 @@ pub unsafe extern "C" fn jd_rt_regexp_lit(th: *mut crate::ThreadHead, src: Value
         return v;
     }
     let b: &[u8] = crate::obj::str_bytes(src);
-    let h = {
-        use std::hash::{Hash, Hasher};
-        let mut s = std::collections::hash_map::DefaultHasher::new();
-        b.hash(&mut s);
-        site.hash(&mut s);
-        s.finish()
-    };
-    let key = (h, crate::obj::str_enc(src), o | (site << 32));
+    let module = regexp_module(th);
+    let key = (module, crate::obj::str_enc(src), o | (site << 32));
     if let Some(l) = RE_LITS.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
         if let Some((_, v)) = l.iter().find(|(k, _)| &k[..] == b) {
             return *v;
@@ -144,7 +188,12 @@ pub unsafe extern "C" fn jd_rt_regexp_lit(th: *mut crate::ThreadHead, src: Value
         jdruby_gc::pin_permanent(v);
         static ROOT: std::sync::Once = std::sync::Once::new();
         ROOT.call_once(|| jdruby_gc::add_root_provider(re_lit_roots));
-        RE_LITS.lock().unwrap().get_or_insert_with(HashMap::new).entry(key).or_default().push((bytes, v));
+        let mut table = RE_LITS.lock().unwrap();
+        let literals = table.get_or_insert_with(HashMap::new).entry(key).or_default();
+        if let Some((_, existing)) = literals.iter().find(|(key, _)| key == &bytes) {
+            return *existing;
+        }
+        literals.push((bytes, v));
     }
     v
 }
@@ -352,6 +401,25 @@ pub fn prepended(c: Value, m: Value) {
     let vm = vm();
     if vm.booted {
         vm.redef |= bits;
+        op_redefined(bits);
+    }
+}
+
+/// A module can acquire an operator *after* it was prepended. Invalidate
+/// the same fast paths as a prepend of an already populated module.
+pub fn module_operator_changed(module: Value, name: Value) {
+    use crate::*;
+    let c = &vm().c;
+    let mut bits = 0;
+    for cls in [c.integer, c.float, c.array, c.hash, c.string, c.symbol, c.basic_object] {
+        let bit = op_bit(cls, name);
+        if bit != 0 && ancestors(cls).iter().take_while(|&&a| a != cls).any(|&a| a == module) {
+            op_state(bit, name, None, true);
+            bits |= bit;
+        }
+    }
+    if bits != 0 {
+        vm().redef |= bits;
         op_redefined(bits);
     }
 }

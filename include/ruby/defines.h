@@ -74,6 +74,9 @@
 #define RBIMPL_UNREACHABLE() __builtin_unreachable()
 #define RBIMPL_UNREACHABLE_RETURN(v) __builtin_unreachable()
 #define RBIMPL_ASSERT_OR_ASSUME(x) ((void)0)
+#ifndef ASSUME
+# define ASSUME(cond) ((void)(cond))
+#endif
 #define RBIMPL_SYMBOL_EXPORT_BEGIN()
 #define RBIMPL_SYMBOL_EXPORT_END()
 #define RUBY_ASSERT(x) ((void)0)

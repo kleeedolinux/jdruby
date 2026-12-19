@@ -260,6 +260,9 @@ pub struct Jit {
     resolve: Box<Resolver>,
     /// Print optimised LLVM IR of each module to stderr.
     pub dump_llvm: bool,
+    /// The driver registers pre-optimisation HIR for each owned unit,
+    /// including its lazy subtrees, before running the generated code.
+    pub trace_eager: bool,
     /// Record `(address, name)` of every compiled function (profiler).
     pub record_syms: bool,
     pub syms: Vec<(usize, String)>,
@@ -306,6 +309,7 @@ impl Jit {
             opt,
             resolve,
             dump_llvm: false,
+            trace_eager: false,
             record_syms: false,
             syms: vec![],
             programs: vec![],
@@ -363,13 +367,14 @@ impl Jit {
     /// Like `prepare_at`; big programs get lazily compiled methods
     /// (`emit::lazy_roots`), so the JIT keeps the program.
     pub fn prepare_owned(&mut self, p: Program, opt: u32) -> Result<Prepared, String> {
-        if emit::lazy_roots(&p).is_empty() {
-            return self.prepare_at(&p, opt);
-        }
         let n = self.n;
-        let opts = EmitOpts { prefix: format!("jd{n}_"), lazy: Some(n), ..Default::default() };
+        let lazy = (!emit::lazy_roots(&p).is_empty()).then_some(n);
+        let opts = EmitOpts { prefix: format!("jd{n}_"), lazy, trace_eager: self.trace_eager, ..Default::default() };
         self.n += 1;
         let r = self.prepare_opts(&p, opt, &opts);
+        if lazy.is_none() {
+            return r;
+        }
         while self.programs.len() <= n as usize {
             self.programs.push(None);
         }
@@ -393,7 +398,7 @@ impl Jit {
         let sub = emit::subtree(&p, fi);
         let addrs: Vec<(usize, u64)> =
             sub.iter().enumerate().map(|(i, &k)| (k, unsafe { *metas.add(i) })).collect();
-        let opts = EmitOpts { prefix: format!("jd{}_", self.n), only: Some((fi, addrs)), ..Default::default() };
+        let opts = EmitOpts { prefix: format!("jd{}_", self.n), only: Some((fi, addrs)), trace_eager: self.trace_eager, ..Default::default() };
         self.n += 1;
         let pr = self.prepare_opts(&p, opt, &opts);
         self.programs[n] = Some((p, opt));
@@ -727,13 +732,22 @@ pub struct Prepared {
 impl Prepared {
     /// Runs the module's symbol init. The runtime must be initialised.
     pub fn finish(self) -> Compiled {
+        unsafe { self.finish_eval(std::ptr::null()) }
+    }
+
+    /// Also link an eval root to the lexical scope used to compile it.
+    ///
+    /// # Safety
+    /// `parent` must be null or valid metadata for the lifetime of this
+    /// module. It must describe the environment passed to its entry.
+    pub unsafe fn finish_eval(self, parent: *const FuncMeta) -> Compiled {
         unsafe {
             let init: unsafe extern "C" fn() -> *const FuncMeta = std::mem::transmute(self.init);
             let meta = init();
             let eval_env = if self.eval_env == 0 {
                 std::ptr::null_mut()
             } else {
-                std::mem::transmute::<usize, unsafe extern "C" fn() -> *mut u64>(self.eval_env)()
+                std::mem::transmute::<usize, unsafe extern "C" fn(*const FuncMeta) -> *mut u64>(self.eval_env)(parent)
             };
             Compiled { entry: std::mem::transmute::<usize, JdFn>(self.entry), meta, eval_env }
         }

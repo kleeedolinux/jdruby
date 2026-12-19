@@ -4,9 +4,9 @@ A new implementation of the Ruby language, written in Rust. It targets Ruby 4.0,
 runs real gems and C extensions, compiles hot code to native code, and has its
 own low-pause garbage collector (JDGC).
 
-> **Status: early, not released.** It boots Rails and passes most of the core
-> language spec, but it is not finished. The numbers below say where it is
-> ahead and where it is behind. Site: [jdruby-lang.org](https://jdruby-lang.org).
+> **Pre-release.** JDRuby runs Rails on Linux x86-64. See the
+> [compatibility report](tests/rubyspec-status.md), [GC measurements](docs/jdgc.md)
+> and [project site](https://jdruby-lang.org).
 
 ## What makes it different
 
@@ -20,9 +20,9 @@ own low-pause garbage collector (JDGC).
   Compiled code assumes nobody redefined `Integer#+` or reopened a class; when
   someone does, execution drops back to the interpreter at the exact point, so
   monkey patching stays correct.
-- **JDGC.** An Immix-style mark-region collector with bump allocation,
-  generations, and incremental marking in slices of about 0.3 ms that are
-  interleaved with the program instead of stopping it for a whole collection.
+- **JDGC.** A generational Immix-style collector with thread-local bump
+  allocation, incremental marking and background sweeping. The default
+  budget for a marking slice is 40 µs. Actual pauses can be longer.
 - **Allocation removal.** Objects that provably never leave a method are
   replaced by plain local values; objects that must exist are allocated inline
   with a pointer bump.
@@ -33,17 +33,44 @@ own low-pause garbage collector (JDGC).
 
 ## Where it stands
 
-On 2026-12-17, the Rails 8.1 development server handled **73.0 requests/s**
-with a profile-guided build, up from 68.2 with the previous release build.
-CRuby 4.0.9 with YJIT handled 65.4. These are medians of three runs with six
-local clients. Peak server RSS was 233–248 MiB with PGO and 197–199 MiB with
-YJIT. The result depends on the workload and build. See the
-[individual runs and build commands](docs/adr/0008-request-cpu-outside-the-collector.md#rails-server-build-2026-12-17).
+### Rails and JDGC
 
-Measured on 2026-12-15 on one shared 32-vCPU x86-64 Linux machine. These are
-our own benchmarks (`bench/`), run with `tools/bench.py --runs 5`: wall time of
-the whole process including start-up, best of five, output checked against
-CRuby. They are not a promise about your application.
+On December 18, 2026, a profile-guided JDRuby build served **72.8 requests/s**
+in a Rails 8.1 development app on Linux x86-64. The previous PGO build
+(`197edf6`) served 74.4 and CRuby 4.0.9 with YJIT served 67.8. Six local clients
+sent four GETs per POST. These are medians of three runs per build.
+
+Between JDRuby builds, peak server RSS went from 241 to 220 MiB. The p99
+for HTTP requests went from 202.65 to 208.24 ms. JDGC pause p99 over the
+server process went from 701 to 494 µs, including startup and heap walks.
+
+In the separate allocation test, JDGC pause p99 measured 68 µs at
+`LIVE_MB=500` and 68 µs at `LIVE_MB=2000`. See the [per-run results,
+Go comparison and reproduction steps](docs/jdgc.md#measurements-on-december-18-2026)
+for iteration latency, memory use and the cost of sweeping during allocation.
+
+### Ruby 4.0 compatibility
+
+On December 18, 2026, JDRuby passed **32,867 examples** across 3,689
+selected ruby/spec files on Linux x86-64. The [compatibility report](tests/rubyspec-status.md)
+also gives the historical score of 32,624 out of 32,624. It caps each file
+at the number of passing examples on the reference CRuby. Both selections
+reached 100% within that scope.
+
+The differential tests also matched CRuby 4.0.9 on 363 language files and
+253 standard library files in all three execution tiers, with and without
+GC stress and verification.
+
+The generated Rails 8.1 app installed its gems, ran generators, passed 19
+tests with 43 assertions and served requests. [Gem and application test
+suites](tests/gems-status.md) still have gaps. [Ractors](docs/ractors.md)
+share a VM thread and `GC.compact` keeps objects in place.
+
+### Earlier microbenchmarks
+
+On December 15, 2026, we ran `tools/bench.py --runs 5` on a shared
+32-vCPU x86-64 Linux machine. The table reports the best wall time of
+five runs, including startup. The runner checked the output against CRuby.
 
 | Benchmark | JDRuby | CRuby 4.0.9 + YJIT | Ratio | Peak memory (JDRuby / CRuby) |
 |---|---|---|---|---|
@@ -63,26 +90,9 @@ CRuby. They are not a promise about your application.
 | fib | 0.053 s | 0.062 s | 0.85x | 80 / 15 MB |
 | string_build | 0.247 s | 0.255 s | 0.97x | 168 / 64 MB |
 
-What the table also shows: **memory use is higher than CRuby's**, by a wide
-margin on small programs. Part of that is the LLVM library being loaded for
-the first hot method (a process that never compiles stays near 18 MB); the
-rest is GC heap sizing, which is being worked on.
-
-Other measurements, same day:
-
-- **GC pauses:** p99 around 0.33 ms on our latency benchmark with 0.5, 2 and
-  4 GB of live heap. Individual pauses above 0.5 ms still occur on some
-  programs.
-- **Compatibility:** about 96.6% of the core `ruby/spec` set we track
-  (17,753 of 18,374 examples) and 75.8% of the wider set that includes the
-  standard library. `tests/lang` (184 differential tests against CRuby)
-  passes in every tier.
-- **Rails 8.1:** `rails new`, `bundle install`, generators, `bin/rails test`
-  and a server answering requests work end to end. Rails' own test suites
-  still have several hundred failures, a large share of them from tools
-  missing on the test machine; the breakdown is in `tests/gems-status.md`.
-- **Not done yet:** a Windows or macOS build, aarch64 JIT, a release, an
-  installer. See "Roadmap".
+JDRuby used more memory than CRuby on these small programs. Loading LLVM
+for the first hot method and reserving space for new objects both contribute
+to the difference.
 
 ## Layout
 
@@ -112,10 +122,9 @@ brand/             logo, colours, typography
 
 ## Building
 
-Linux x86-64 is the only platform built and tested so far.
-
-Requirements: Rust 1.85 or newer, LLVM 18 (development files and the shared
-library), a C compiler for building C extensions.
+The full runtime has been built and tested on Linux x86-64. It requires
+Rust 1.85 or newer, LLVM 18 (development files and the shared library)
+and a C compiler for building C extensions.
 
 ```sh
 export LLVM_SYS_181_PREFIX=/usr/lib/llvm-18
@@ -143,6 +152,8 @@ Useful switches:
 | `JDRUBY_TIER=0` / `1` / `2` | interpreter only / tiered (default) / compile eagerly |
 | `JDRUBY_BASELINE=0` | turn the baseline JIT off |
 | `JDRUBY_GC_STATS=1` | print collector statistics and pause percentiles at exit |
+| `JDRUBY_GC_SLICE_US=40` | target incremental marking work per slice, in microseconds |
+| `JDRUBY_GC_SLICE_KB=0` | schedule the next slice on the next allocation slow path |
 | `JDRUBY_MEM_STATS=1` | print a memory breakdown at exit |
 | `JDRUBY_GC_STRESS=1`, `JDRUBY_GC_VERIFY=1`, `JDRUBY_GC_CHECK=1` | collector stress and self-checking modes |
 | `JDRUBY_GC_MEMLIMIT=256m` | soft RSS target for the nursery controller, subject to the live set and non-GC memory |
@@ -193,11 +204,8 @@ use it).
 
 ## Roadmap
 
-- Ahead-of-time compilation to a single self-contained executable
-  (`jdruby build`), in the spirit of Rust and Go binaries. A driver exists;
-  making the result independent of an installed JDRuby and of LLVM is in
-  progress.
-- Lower memory use: heap sizing, promotion policy, a smaller object header.
+- Broader support for gems and dynamic loading in `jdruby build`.
+- Lower memory use through heap sizing, promotion policy and smaller headers.
 - Further validation of concurrent marking in JDGC.
 - The rest of `ruby/spec` and of the Rails test suites.
 - Optional static typing syntax that leaves ordinary Ruby untouched.

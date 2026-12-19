@@ -32,6 +32,9 @@ pub const FL_STACK: u64 = 1 << 23;
 /// object only with `jdruby_gc::fl_set` / `fl_clear` / `set_kind_bits` (they
 /// never rewrite the GC byte, bits 8..16, which concurrent markers set).
 pub const GC_AGE_BITS: u64 = 3 << 24;
+/// Ractor.send(move: true) invalidated this reference. The collector
+/// still traces and frees it according to its original layout.
+pub const FL_MOVED: u64 = 1 << 29;
 pub const FL_KIND_SHIFT: u32 = 32;
 
 /// Built-in layouts. The runtime owns the struct behind each kind; JDGC only

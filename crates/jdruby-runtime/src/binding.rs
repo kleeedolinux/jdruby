@@ -13,7 +13,7 @@ pub struct Bind {
     pub self_: Value,
     /// Innermost env (or nil).
     pub env: Value,
-    /// Meta of the function owning `env` (null if unknown).
+    /// Innermost lexical function, possibly without its own env.
     pub meta: *const FuncMeta,
     /// Lexical scope for def/constants (nil = the eval caller's).
     pub cref: Value,
@@ -22,11 +22,20 @@ pub struct Bind {
     /// Block of the method lexically enclosing the creating frame (target of
     /// `yield` in code evaluated on this binding; nil = none).
     pub blk: Value,
+    /// Lexical targets of super and return in an eval on this binding.
+    pub method: Value,
+    pub lambda: Value,
+    /// The binding belongs to a Proc isolated from its lexical method.
+    /// A method without locals has no environment to carry this bit.
+    pub isolated_yield: bool,
     /// yj8: frame holding $~/$_ for code evaluated on this binding (CRuby:
     /// the svar of the binding's local EP): the lexical method frame of the
     /// creator (null = none). Not traced; may be dead: checked against the
     /// live frame chain before use (`binding_svar_home`).
     pub svar: *mut Frame,
+    /// Captured at the top level itself, not inside a block whose home
+    /// happens to be the main frame.
+    pub top_level_return: bool,
 }
 impl Payload for Bind {
     fn trace(&mut self, v: &mut Visitor) {
@@ -34,9 +43,11 @@ impl Payload for Bind {
         v.visit_slot(&mut self.env);
         v.visit_slot(&mut self.cref);
         v.visit_slot(&mut self.blk);
+        v.visit_slot(&mut self.method);
+        v.visit_slot(&mut self.lambda);
     }
     fn clone_payload(&self) -> Option<Box<dyn Payload>> {
-        Some(Box::new(Bind { self_: self.self_, env: self.env, meta: self.meta, cref: self.cref, metas: self.metas.clone(), blk: self.blk, svar: self.svar }))
+        Some(Box::new(Bind { self_: self.self_, env: self.env, meta: self.meta, cref: self.cref, metas: self.metas.clone(), blk: self.blk, method: self.method, lambda: self.lambda, isolated_yield: self.isolated_yield, svar: self.svar, top_level_return: self.top_level_return }))
     }
 }
 /// Block that `yield` inside code evaluated on binding `b` targets (nil if
@@ -67,22 +78,35 @@ fn metas_for(env: Value, meta: *const FuncMeta) -> Vec<*const FuncMeta> {
 /// New Binding for `self_`, innermost `env` owned by the function `meta`.
 pub fn binding_new(self_: Value, env: Value, meta: *const FuncMeta, cref: Value) -> Value {
     let metas = metas_for(env, meta);
-    typed_new(vm().c.binding, Kind::Binding, Box::new(Bind { self_, env, meta, cref, metas, blk: Value::NIL, svar: std::ptr::null_mut() }))
+    let top_level_return = !meta.is_null() && unsafe { (*meta).kind } == FuncKind::Top;
+    typed_new(vm().c.binding, Kind::Binding, Box::new(Bind { self_, env, meta, cref, metas, blk: Value::NIL, method: Value::NIL, lambda: Value::NIL, isolated_yield: false, svar: std::ptr::null_mut(), top_level_return }))
 }
 /// Binding of frame `fr` (null = top level of the main object).
 pub fn binding_of_frame(fr: *mut Frame) -> Value {
     if fr.is_null() {
         return binding_new(vm().main_obj, Value::NIL, std::ptr::null(), Value::NIL);
     }
-    let (s, env, meta) = unsafe { ((*fr).self_, (*fr).env, (*fr).meta) };
-    // yj7: a block frame without own Env: the binding starts at the
-    // block's captured Env (was nil: outer locals invisible)
-    let env = if !env.is_heap() && crate::call::is_block_frame(unsafe { &*fr }) { rproc(unsafe { (*fr).data }).env } else { env };
+    let (s, env, meta, data) = unsafe { ((*fr).self_, (*fr).env, (*fr).meta, (*fr).data) };
+    // Blocks and eval roots without locals start at the same outer env
+    // that was passed to this particular activation.
+    let captured = !meta.is_null() && matches!(unsafe { (*meta).kind }, FuncKind::Block | FuncKind::Lambda | FuncKind::Eval);
+    let env = if !env.is_heap() && captured && is_proc(data) { rproc(data).env } else { env };
     // yj7: a Binding never points at a frame Env
     let env = crate::call::env_escape(env);
     let blk = crate::call::block_escape(crate::call::frame_block(fr));
     let b = binding_new(s, env, meta, cref_of(fr));
     binding_payload(b).unwrap().svar = svar_home_of(fr);
+    let method = frame_me(fr);
+    let lambda = if is_proc(data) {
+        binding_payload(b).unwrap().isolated_yield = rproc(data).isolated_yield;
+        if rproc(data).lambda { block_escape(data) } else { rproc(data).home_lambda }
+    } else {
+        Value::NIL
+    };
+    binding_payload(b).unwrap().method = method;
+    binding_payload(b).unwrap().lambda = lambda;
+    wb(b, method);
+    wb(b, lambda);
     if blk.is_heap() {
         // b is fresh (young): a plain store needs no barrier beyond wb
         binding_payload(b).unwrap().blk = blk;
@@ -101,7 +125,7 @@ pub fn svar_home_of(fr: *mut Frame) -> *mut Frame {
     if !f.meta.is_null() && is_proc(f.data) {
         let k = unsafe { (*f.meta).kind };
         let p = rproc(f.data);
-        if matches!(k, FuncKind::Block) || (matches!(k, FuncKind::Eval) && p.home != p.creator && !p.home.is_null()) {
+        if matches!(k, FuncKind::Block | FuncKind::Lambda) || (matches!(k, FuncKind::Eval) && p.home != p.creator && !p.home.is_null()) {
             return p.home;
         }
     }
@@ -113,10 +137,22 @@ pub fn svar_home_of(fr: *mut Frame) -> *mut Frame {
 /// Off with `JDRUBY_BINDING_SVAR=0`.
 pub fn binding_svar_home(th: &Thread, binding: Value, data: Value) {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var("JDRUBY_BINDING_SVAR").as_deref() == Ok("0")) || !is_proc(data) {
+    if !is_proc(data) {
         return;
     }
     let Some(b) = binding_payload(binding) else { return };
+    rproc(data).home_me = b.method;
+    rproc(data).home_lambda = b.lambda;
+    rproc(data).outer_blk = b.blk;
+    rproc(data).isolated_yield = b.isolated_yield;
+    rproc(data).extra = binding;
+    wb(data, b.method);
+    wb(data, b.lambda);
+    wb(data, b.blk);
+    wb(data, binding);
+    if *OFF.get_or_init(|| std::env::var("JDRUBY_BINDING_SVAR").as_deref() == Ok("0")) {
+        return;
+    }
     let h = b.svar;
     if h.is_null() || h == rproc(data).home {
         return;
@@ -132,6 +168,19 @@ pub fn binding_svar_home(th: &Thread, binding: Value, data: Value) {
 }
 pub fn binding_payload(b: Value) -> Option<&'static mut Bind> {
     if is_kind(b, Kind::Binding) { typed::<Bind>(b) } else { None }
+}
+
+/// Detach the active eval's binding on both normal and exceptional exits.
+/// Bare super and return consult it only while the eval frame is live.
+/// Escaping Procs keep the frame's data for identity plus their own env.
+/// Keeping the Binding too would pin locals introduced by future evals.
+pub fn binding_finish_eval(data: Value, binding: Value, env: Value, meta: *const FuncMeta) {
+    if !binding.is_nil() {
+        rproc(data).extra = Value::NIL;
+        if env.is_heap() {
+            binding_adopt(binding, env, meta);
+        }
+    }
 }
 
 fn env_len(e: Value) -> usize {
@@ -160,11 +209,27 @@ fn names_of(m: *const FuncMeta, len: usize) -> Vec<Value> {
 /// chain, OUTERMOST first, innermost = the binding's env; each entry lists
 /// the slot names in slot order ("" for unnamed slots).
 pub fn binding_info(b: Value) -> Option<(Value, Value, Vec<Vec<String>>)> {
+    binding_eval_info(b).map(|(env, cref, scopes, _)| (env, cref, scopes))
+}
+// Isolated outer environments retain names and slot positions for
+// statically compiled accesses. Binding must not expose them. Eval needs
+// their names to distinguish forbidden accesses from method calls.
+const ENV_ISOLATED: u64 = 1 << 34;
+pub fn isolate_env_chain(mut env: Value) {
+    while env.is_heap() {
+        debug_assert!(is_kind(env, Kind::Env) && hdr(env).flags & FL_STACK == 0);
+        set_kbits(env, kbits(env) | (ENV_ISOLATED >> FL_KIND_SHIFT));
+        env = unsafe { (*(env.as_ptr() as *const EnvHead)).parent };
+    }
+}
+pub fn binding_eval_info(b: Value) -> Option<(Value, Value, Vec<Vec<String>>, usize)> {
     let p = binding_payload(b)?;
     let mut scopes = Vec::new();
     let mut e = p.env;
+    let mut isolated = 0;
     let mut i = 0;
     while e.is_heap() {
+        isolated += (hdr(e).flags & ENV_ISOLATED != 0) as usize;
         let m = p.metas.get(i).copied().unwrap_or(std::ptr::null());
         let names = names_of(m, env_len(e));
         scopes.push(names.iter().map(|&n| if n.is_static_sym() { sym_str(n).to_string() } else { String::new() }).collect());
@@ -172,8 +237,74 @@ pub fn binding_info(b: Value) -> Option<(Value, Value, Vec<Vec<String>>)> {
         i += 1;
     }
     scopes.reverse();
-    Some((p.env, p.cref, scopes))
+    Some((p.env, p.cref, scopes, isolated))
 }
+
+/// An observed JIT activation has an interpreter FuncMeta with the same
+/// lexical scope. The executable and its traced counterpart must agree on
+/// later captures by eval, even when a Proc predates the TracePoint.
+pub fn binding_trace_alias(observed: *const FuncMeta, compiled: *const FuncMeta) {
+    vm().eval_aliases.insert(observed as usize, compiled as usize);
+}
+fn eval_key(meta: *const FuncMeta) -> usize {
+    let key = meta as usize;
+    vm().eval_aliases.get(&key).copied().unwrap_or(key)
+}
+
+/// Compile-time assignments and outer-variable references belong to the
+/// lexical function, including when eval runs on an isolated environment.
+pub fn binding_eval_accesses(binding: Value, accesses: &[Option<(usize, usize, bool)>]) {
+    if accesses.is_empty() {
+        return;
+    }
+    let Some(p) = binding_payload(binding) else { return };
+    for &access in accesses {
+        let Some((depth, slot, write)) = access else {
+            // Yield captures the enclosing method's implicit block even
+            // when the method has no named locals or heap environment.
+            let mut function = p.meta;
+            while let Some(f) = unsafe { function.as_ref() } {
+                match f.kind {
+                    FuncKind::Block | FuncKind::Lambda => {
+                        let key = eval_key(function);
+                        let names = vm().eval_captures.entry(key).or_default();
+                        remember_outer(names, "yield", false);
+                    }
+                    FuncKind::Eval => {}
+                    _ => break,
+                }
+                function = f.parent;
+            }
+            continue;
+        };
+        let Some(&meta) = p.metas.get(depth) else { continue };
+        let Some(owner) = (unsafe { meta.as_ref() }) else { continue };
+        if slot >= owner.env_slots as usize || owner.env_names.is_null() {
+            continue;
+        }
+        if write {
+            let key = eval_key(meta);
+            let count = vm().eval_writes.entry((key, slot)).or_default();
+            *count = (*count + 1).min(2);
+        }
+        // A Proc with no local env can still use eval on the env of
+        // its creator. Start at the executing function, not metas[0].
+        let mut function = p.meta;
+        while !function.is_null() && function != meta {
+            let f = unsafe { &*function };
+            if matches!(f.kind, FuncKind::Block | FuncKind::Lambda) {
+                let symbol = Value(unsafe { *owner.env_names.add(slot) });
+                if symbol.is_static_sym() {
+                    let key = eval_key(function);
+                    let names = vm().eval_captures.entry(key).or_default();
+                    remember_outer(names, sym_str(symbol), write);
+                }
+            }
+            function = f.parent;
+        }
+    }
+}
+
 /// Scopes of a function's lexical chain (outermost first), from
 /// `FuncMeta.parent`; one entry per env-owning function.
 pub fn binding_scopes(meta: *const FuncMeta) -> Vec<Vec<String>> {
@@ -181,7 +312,9 @@ pub fn binding_scopes(meta: *const FuncMeta) -> Vec<Vec<String>> {
     let mut m = meta;
     while !m.is_null() {
         let mm = unsafe { &*m };
-        out.push(names_of(m, mm.env_slots as usize).iter().map(|&n| if n.is_static_sym() { sym_str(n).to_string() } else { String::new() }).collect());
+        if mm.env_slots != 0 {
+            out.push(names_of(m, mm.env_slots as usize).iter().map(|&n| if n.is_static_sym() { sym_str(n).to_string() } else { String::new() }).collect());
+        }
         m = mm.parent;
     }
     out.reverse();
@@ -199,26 +332,110 @@ pub fn binding_adopt(b: Value, env: Value, meta: *const FuncMeta) {
         }
     }
 }
-/// Address of local `name` (a Symbol) visible from the binding, innermost first.
-pub fn binding_local_slot(b: Value, name: Value) -> Option<*mut Value> {
+/// The innermost declaration owns both the value and its assignment
+/// state. A shadowing block parameter has a distinct FuncMeta and slot.
+fn binding_slot(b: Value, name: Value) -> Option<(*mut Value, *const FuncMeta, usize)> {
     let p = binding_payload(b)?;
     let mut e = p.env;
     let mut i = 0;
-    while e.is_heap() {
+    while e.is_heap() && hdr(e).flags & ENV_ISOLATED == 0 {
         let m = p.metas.get(i).copied().unwrap_or(std::ptr::null());
         if let Some(k) = names_of(m, env_len(e)).iter().position(|&n| n == name) {
-            return Some(env_slot(e, k));
+            return Some((env_slot(e, k), m, k));
         }
         e = unsafe { (*(e.as_ptr() as *const EnvHead)).parent };
         i += 1;
     }
     None
 }
+
+/// Address of local `name` (a Symbol) visible from the binding, innermost first.
+pub fn binding_local_slot(b: Value, name: Value) -> Option<*mut Value> {
+    binding_slot(b, name).map(|entry| entry.0)
+}
+
+/// A closure created by eval was lowered without the assignment history
+/// of its binding's locals. Consult the owner and include later eval writes.
+pub fn binding_capture(b: Value, name: Value, mut assignments: u8) -> Option<(Value, u8)> {
+    let (ptr, meta, slot) = binding_slot(b, name)?;
+    let m = unsafe { meta.as_ref() }?;
+    if m.flags & FUNC_ENV_WRITES != 0 {
+        // Both back ends emit the same number of words for the owner's
+        // env_slots. binding_slot already checked the name at this slot.
+        let mut table = unsafe { m.env_names.add(m.env_slots as usize) };
+        if m.flags & FUNC_OUTER_VARS != 0 {
+            table = unsafe { table.add(1 + *table as usize) };
+        }
+        let word = unsafe { *table.add(slot / ENV_WRITES_PER_WORD) };
+        assignments = decode_env_write(word, slot);
+    }
+    if !vm().eval_writes.is_empty() {
+        let key = eval_key(meta);
+        let extra = vm().eval_writes.get(&(key, slot)).copied().unwrap_or(0);
+        assignments = assignments.saturating_add(extra);
+    }
+    let value = unsafe { *ptr };
+    Some((if value.is_undef() { Value::NIL } else { value }, assignments))
+}
+
 pub fn binding_local_get(b: Value, name: Value) -> Option<Value> {
     binding_local_slot(b, name).map(|p| {
         let v = unsafe { *p };
         if v.is_undef() { Value::NIL } else { v }
     })
+}
+
+/// A bare super in eval has no enclosing method AST. Forward the current
+/// values of its binding's parameters in declaration order, as the lowerer
+/// does for a statically enclosed super.
+pub fn eval_super(th: &mut Thread, fr: *mut Frame, binding: Value, me: Value, blk: Value, flags: u64) -> R {
+    let Some(meta) = (unsafe { rme(me).meta().as_ref() }) else {
+        return super_call(th, fr, &[], blk, flags);
+    };
+    let ps = &meta.params;
+    let param = |i: usize| {
+        let name = if !meta.param_names.is_null() {
+            Value(unsafe { *meta.param_names.add(i) })
+        } else if i < meta.env_slots as usize && !meta.env_names.is_null() {
+            Value(unsafe { *meta.env_names.add(i) })
+        } else {
+            return Value::NIL;
+        };
+        binding_local_get(binding, name).unwrap_or(Value::NIL)
+    };
+    let mut pos: Vec<Value> = (0..(ps.req + ps.opt) as usize).map(param).collect();
+    if ps.rest_slot >= 0 {
+        let rest = param(ps.rest_slot as usize);
+        if is_array(rest) {
+            pos.extend_from_slice(ary_ref(rest));
+        } else if !rest.is_nil() {
+            pos.push(rest);
+        }
+    }
+    let post = (ps.req + ps.opt) as usize + (ps.rest_slot >= 0) as usize;
+    pos.extend((post..post + ps.post as usize).map(param));
+    let _g = root_scope();
+    let mut flags = flags & !CALL_ZSUPER;
+    if ps.kw_count > 0 || ps.kwrest_slot >= 0 {
+        let kw = root(hash_new());
+        for i in 0..ps.kw_count as usize {
+            let name = Value(unsafe { *ps.kw_names.add(i) });
+            hash_set(th, kw, name, binding_local_get(binding, name).unwrap_or(Value::NIL))?;
+        }
+        if ps.kwrest_slot >= 0 {
+            let rest = param(ps.kwrest_slot as usize);
+            if is_hash(rest) {
+                for (name, val) in hash_pairs(rest) {
+                    hash_set(th, kw, name, val)?;
+                }
+            }
+        }
+        if hash_len(kw) != 0 {
+            pos.push(kw);
+            flags |= CALL_KWARGS;
+        }
+    }
+    super_call(th, fr, &pos, blk, flags)
 }
 /// Sets a local; a name not visible yet gets a new 1-slot env adopted by the
 /// binding (visible to later `local_variable_get` and evals).
@@ -234,23 +451,50 @@ pub fn binding_local_set(b: Value, name: Value, v: Value) {
         let _ = v;
         return;
     }
+    binding_add_locals(b, &[(name, v)]);
+}
+
+/// Introduce one lexical scope. Reuse the metadata for later activations
+/// of the same method, particularly for bindings captured by TracePoint.
+pub fn binding_add_locals(b: Value, locals: &[(Value, Value)]) {
+    if locals.is_empty() {
+        return;
+    }
+    thread_local! {
+        static METAS: std::cell::RefCell<std::collections::HashMap<(usize, Vec<u64>), *const FuncMeta>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
     let p = binding_payload(b).unwrap();
-    let env = unsafe { jd_rt_env_new(std::ptr::null_mut(), p.env, 1) };
-    unsafe { *env_slot(env, 0) = v };
-    wb(env, v);
-    let names: &'static [u64] = Box::leak(vec![name.0].into_boxed_slice());
-    let m: &'static FuncMeta = Box::leak(Box::new(FuncMeta {
-        name: StrRef { ptr: std::ptr::null(), len: 0 },
-        file: std::ptr::null(),
-        line: 0,
-        kind: FuncKind::Eval,
-        params: unsafe { std::mem::zeroed() },
-        env_slots: 1,
-        env_names: names.as_ptr(),
-        flags: FUNC_FULL_ENV,
-        param_names: std::ptr::null(),
-        parent: p.meta,
-    }));
+    let env = unsafe { jd_rt_env_new(std::ptr::null_mut(), p.env, locals.len() as _) };
+    for (i, &(_, v)) in locals.iter().enumerate() {
+        unsafe { *env_slot(env, i) = v };
+        wb(env, v);
+    }
+    let names: Vec<_> = locals.iter().map(|(name, _)| name.0).collect();
+    let m = METAS.with(|tab| {
+        let mut tab = tab.borrow_mut();
+        let key = (p.meta as usize, names);
+        if let Some(&meta) = tab.get(&key) {
+            return meta;
+        }
+        // FuncMeta and its symbol array have the same lifetime as ordinary
+        // compiled metadata. Dynamic evals retain the parent pointer.
+        let slots = Box::leak(key.1.clone().into_boxed_slice());
+        let meta = Box::into_raw(Box::new(FuncMeta {
+            name: StrRef { ptr: std::ptr::null(), len: 0 },
+            file: std::ptr::null(),
+            line: 0,
+            kind: FuncKind::Eval,
+            params: unsafe { std::mem::zeroed() },
+            env_slots: slots.len() as u32,
+            env_names: slots.as_ptr(),
+            flags: FUNC_FULL_ENV,
+            param_names: std::ptr::null(),
+            parent: p.meta,
+        })) as *const FuncMeta;
+        tab.insert(key, meta);
+        meta
+    });
     binding_adopt(b, env, m);
 }
 /// Names of all locals visible from the binding (innermost first, unique).
@@ -259,7 +503,7 @@ pub fn binding_local_names(b: Value) -> Vec<Value> {
     let Some(p) = binding_payload(b) else { return out };
     let mut e = p.env;
     let mut i = 0;
-    while e.is_heap() {
+    while e.is_heap() && hdr(e).flags & ENV_ISOLATED == 0 {
         let m = p.metas.get(i).copied().unwrap_or(std::ptr::null());
         for n in names_of(m, env_len(e)) {
             if n.is_static_sym() && !out.contains(&n) {
@@ -275,49 +519,43 @@ pub fn binding_local_names(b: Value) -> Vec<Value> {
     out
 }
 
-/// compat9: outer locals a block/lambda uses (lowering's `Program::outer_names`), keyed by the
-/// function's meta; registered by the interpreter when a module (or a lazy body) loads.
-/// A second key by source shape: tier-2 code has its own copy of each meta (codegen emit.rs),
-/// so a Proc made there is found by (file, line, name, kind, env size, req, opt).
-type OuterTabs = (std::collections::HashMap<usize, Box<[String]>>, std::collections::HashMap<String, Box<[String]>>);
-static OUTER_NAMES: std::sync::Mutex<Option<OuterTabs>> = std::sync::Mutex::new(None);
-fn outer_sig(meta: *const FuncMeta) -> String {
-    let m = unsafe { &*meta };
-    let name: &[u8] = if m.name.ptr.is_null() || m.name.len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(m.name.ptr, m.name.len) } };
-    outer_sig_of(&meta_file(meta), m.line, &String::from_utf8_lossy(name), m.kind as u8, m.env_slots, m.params.req, m.params.opt)
-}
-pub fn outer_sig_of(file: &str, line: u32, name: &str, kind: u8, env: u32, req: u32, opt: u32) -> String {
-    format!("{file}:{line}:{name}:{kind}:{env}:{req}:{opt}")
-}
-/// For code compiled ahead of the interpreter (the main script at tiers 1/2): by shape only.
-pub fn outer_names_set_sig(sig: String, names: &[String]) {
-    let mut g = OUTER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(Default::default).1.insert(sig, names.into());
-}
-pub fn outer_names_set(meta: *const FuncMeta, names: &[String]) {
-    let sig = outer_sig(meta);
-    let mut g = OUTER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    let t = g.get_or_insert_with(Default::default);
-    t.0.insert(meta as usize, names.into());
-    t.1.insert(sig, names.into());
-}
-/// Names for `meta` (empty: none recorded, e.g. a body compiled ahead of time).
+/// (name, written by this closure, assignments in owner), matching Program::outer_names.
+pub type OuterVariable = (String, bool, u8);
+
+/// Visible captures of this particular block, including later eval accesses.
 pub fn proc_outer_names(meta: *const FuncMeta) -> Vec<String> {
-    if meta.is_null() {
-        return vec![];
-    }
-    {
-        let g = OUTER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
-        match g.as_ref() {
-            None => return vec![],
-            Some(t) => {
-                if let Some(v) = t.0.get(&(meta as usize)) {
-                    return v.to_vec();
-                }
-            }
+    proc_outer_variables(meta).into_iter().map(|(name, _, _)| name).collect()
+}
+pub fn proc_outer_variables(meta: *const FuncMeta) -> Vec<OuterVariable> {
+    let mut names = static_outer_variables(meta);
+    let key = eval_key(meta);
+    if let Some(extra) = vm().eval_captures.get(&key) {
+        for (name, write, _) in extra {
+            remember_outer(&mut names, name, *write);
         }
     }
-    let sig = outer_sig(meta);
-    let g = OUTER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().and_then(|t| t.1.get(&sig)).map(|v| v.to_vec()).unwrap_or_default()
+    names
+}
+fn remember_outer(names: &mut Vec<OuterVariable>, name: &str, write: bool) {
+    if let Some((_, written, _)) = names.iter_mut().find(|(n, _, _)| n == name) {
+        *written |= write;
+    } else {
+        names.push((name.to_string(), write, 1));
+    }
+}
+fn static_outer_variables(meta: *const FuncMeta) -> Vec<OuterVariable> {
+    let Some(m) = (unsafe { meta.as_ref() }) else { return vec![] };
+    if m.flags & FUNC_OUTER_VARS == 0 {
+        return vec![];
+    }
+    // Both the interpreter and LLVM populate this suffix before calling
+    // any function. It has the same lifetime as the immutable FuncMeta.
+    let captures = unsafe {
+        let count = m.env_names.add(m.env_slots as usize);
+        std::slice::from_raw_parts(count.add(1), *count as usize)
+    };
+    captures.iter().map(|&word| {
+        let (symbol, write, assignments) = decode_outer_var(word);
+        (sym_str(symbol).to_owned(), write, assignments)
+    }).collect()
 }

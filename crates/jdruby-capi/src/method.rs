@@ -6,7 +6,7 @@
 //! pointer as a Fixnum. `invoke` pushes a frame with `data = me`, which is
 //! how the trampoline finds the function (and how `rb_block_given_p`,
 //! `rb_call_super` and `rb_yield` find the block / method).
-use crate::jmp::{catch, ok, throw, PROTECTED};
+use crate::jmp::{catch, ok, throw};
 use crate::*;
 use jdruby_runtime::*;
 use std::ffi::{c_char, c_int, c_long, c_void};
@@ -122,8 +122,30 @@ fn tramp_for(arity: c_int) -> RFn {
     }
 }
 
+pub(crate) fn not_implemented_message(th: &Thread) -> String {
+    let frame = th.head.frame;
+    let me = if frame.is_null() { Value::NIL } else { unsafe { (*frame).data } };
+    let name = if is_internal(me, INT_ME) { sym_str(rme(me).orig_name) } else { "" };
+    format!("{name}() function is unimplemented on this machine")
+}
+
+fn not_implemented(th: &mut Thread, _: Value, _: &[Value], _: Value) -> R {
+    Err(th.raise(vm().c.not_implemented_error, not_implemented_message(th)))
+}
+
 pub fn define(klass: Value, name: &str, func: *const c_void, argc: c_int, visi: Visi) -> Value {
     let rfn = tramp_for(argc);
+    // The marker has an extra parameter and must never be called via the
+    // arity-specific C trampoline. CRuby installs a variadic method instead.
+    if func == crate::object::rb_f_notimplement as *const c_void {
+        let s = intern(name);
+        let me = me_new(klass, s, MeKind::Builtin, visi);
+        rme(me).rfn = Some(not_implemented);
+        rme(me).arity = -1;
+        rme(me).extra = Value::UNDEF;
+        add_method(klass, s, me);
+        return me;
+    }
     let me = def_visi(klass, name, if argc < 0 { -1 } else { argc }, rfn, visi);
     rme(me).extra = Value::fixnum(func as i64);
     me
@@ -570,7 +592,10 @@ fn take_pending_state() -> c_int {
     } else {
         TAG_RAISE
     };
-    unsafe { PROTECTED = p };
+    // Exceptions are already rooted in the current Fiber's errinfo.
+    // Internal return/break/throw tokens must survive a GC too, without
+    // exposing them as Ruby's $! or retaining another Fiber's value.
+    coro_replace_protected_tag(if is_exception(p) { Value::NIL } else { p });
     t.head.pending = Value::NIL;
     st
 }
@@ -600,10 +625,11 @@ pub unsafe extern "C" fn rb_protect(func: *const c_void, arg: Value, state: *mut
 #[no_mangle]
 pub unsafe extern "C" fn rb_jump_tag(state: c_int) -> ! {
     let t = th();
-    let p = std::mem::replace(&mut PROTECTED, Value::NIL);
-    if p.is_nil() || p.is_undef() {
-        let e = if state == TAG_RAISE && is_exception(t.errinfo) { t.errinfo } else { exc_new(vm().c.runtime_error, "unknown jump tag") };
-        let _ = raise_value(t, e);
+    let p = coro_replace_protected_tag(Value::NIL);
+    if state == TAG_RAISE && is_exception(t.errinfo) {
+        t.head.pending = t.errinfo;
+    } else if p.is_nil() || p.is_undef() {
+        let _ = raise_value(t, exc_new(vm().c.runtime_error, "unknown jump tag"));
     } else {
         t.head.pending = p;
     }
@@ -611,8 +637,7 @@ pub unsafe extern "C" fn rb_jump_tag(state: c_int) -> ! {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_errinfo() -> Value {
-    let t = th();
-    if is_exception(PROTECTED) { PROTECTED } else { t.errinfo }
+    th().errinfo
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_set_errinfo(e: Value) {
@@ -620,7 +645,7 @@ pub unsafe extern "C" fn rb_set_errinfo(e: Value) {
         crate::jmp::raise(vm().c.type_error, "assigning non-exception to $!");
     }
     th().errinfo = e;
-    PROTECTED = e;
+    coro_replace_protected_tag(Value::NIL);
 }
 #[no_mangle]
 pub unsafe extern "C" fn rb_ensure(b: *const c_void, d1: Value, e: *const c_void, d2: Value) -> Value {

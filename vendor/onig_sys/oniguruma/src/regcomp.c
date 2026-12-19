@@ -3860,9 +3860,19 @@ set_empty_repeat_node_trav(Node* node, Node* empty, ParseEnv* env)
 
       r = 0;
       if (en->type == BAG_MEMORY) {
-        if (ND_IS_BACKREF(node)) {
-          if (IS_NOT_NULL(empty))
+        if (IS_NOT_NULL(empty)) {
+          if (ND_IS_BACKREF(node))
             PARSEENV_MEMENV(env)[en->m.regnum].empty_repeat_node = empty;
+          /* JDRuby, CRuby 4.0 (language/regexp/empty_checks_spec.rb).
+             Ruby exposes captures even without a backref. An empty
+             iteration can set another group before the loop exits. */
+          if (env->syntax == ONIG_SYNTAX_RUBY) {
+            MEM_STATUS_ON(env->backtrack_mem, en->m.regnum);
+            MEM_STATUS_ON(env->backrefed_mem, en->m.regnum);
+            MEM_STATUS_LIMIT_ON(QUANT_(empty)->empty_status_mem, en->m.regnum);
+            ND_STATUS_ADD(empty, EMPTY_STATUS_CHECK);
+            ND_STATUS_ADD(node, EMPTY_STATUS_CHECK);
+          }
         }
       }
       else if (en->type == BAG_IF_ELSE) {
@@ -7457,11 +7467,15 @@ static int parse_and_tune(regex_t* reg, const UChar* pattern,
     goto err_unset;
   }
 
-  if (scan_env->backref_num != 0) {
-    set_parent_node_trav(root, NULL_NODE);
+  if (scan_env->backref_num != 0 ||
+      (reg->syntax == ONIG_SYNTAX_RUBY && reg->num_mem != 0)) {
     r = set_empty_repeat_node_trav(root, NULL_NODE, scan_env);
     if (r != 0) goto err_unset;
-    set_empty_status_check_trav(root, scan_env);
+
+    if (scan_env->backref_num != 0) {
+      set_parent_node_trav(root, NULL_NODE);
+      set_empty_status_check_trav(root, scan_env);
+    }
   }
 
   *rroot = root;

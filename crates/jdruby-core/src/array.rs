@@ -119,11 +119,11 @@ pub fn ary_inspect(th: &mut Thread, s: Value) -> R {
             if i > 0 {
                 out.extend_from_slice(b", ");
             }
-            out.extend_from_slice(&inspect_bytes(th, v)?);
+            append_inspect(th, &mut out, v)?;
             i += 1;
         }
         out.push(b']');
-        Ok(str_from_vec(out, ENC_UTF8))
+        Ok(str_from_vec(out, inspect_encoding()))
     })();
     INSPECTING.with(|x| x.borrow_mut().pop());
     r
@@ -608,7 +608,7 @@ fn a_eql(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
     Ok(bool_v(is_array(a[0]) && key_eql(th, s, a[0])?))
 }
 fn a_hash(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
-    let h = key_hash(th, s, false)?;
+    let h = array_hash(th, s)?;
     Ok(Value::fixnum((h >> 2) as i64))
 }
 fn a_cmp(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
@@ -923,16 +923,15 @@ fn join_into(th: &mut Thread, s: Value, sep: Value, out: &mut Vec<u8>, enc: &mut
     r
 }
 fn a_join(th: &mut Thread, s: Value, a: &[Value], _b: Value) -> R {
+    let default = a.first().map_or(true, |v| v.is_nil());
+    let g = if default { gvar_raw("$,") } else { Value::NIL };
+    if !g.is_nil() {
+        crate::kernel::warn_at_caller(th, "$, is set to non-nil value", false)?;
+    }
     if len(s) == 0 {
         return Ok(str_from_vec(Vec::new(), ENC_ASCII));
     }
-    let sep = match a.first() {
-        Some(v) if !v.is_nil() => expect_str(th, *v)?,
-        _ => {
-            let g = gvar_raw("$,");
-            if is_string(g) { g } else { Value::NIL }
-        }
-    };
+    let sep = if default { g } else { expect_str(th, a[0])? };
     let mut out = Vec::new();
     let mut enc = None;
     join_into(th, s, sep, &mut out, &mut enc)?;
@@ -995,7 +994,7 @@ fn a_sort_bang(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
 fn a_sort_by_bang(th: &mut Thread, s: Value, _a: &[Value], b: Value) -> R {
     need_block!(th, b, s, "sort_by!", &[]);
     modify(th, s)?;
-    let r = crate::enumerable::sort_by_vec(th, ary(s).clone(), b)?;
+    let r = crate::enumerable::sort_by_vec(th, s, b)?;
     ary_replace(s, r);
     Ok(s)
 }
@@ -1011,60 +1010,10 @@ fn a_compact_bang(th: &mut Thread, s: Value, _a: &[Value], _b: Value) -> R {
     ary(s).retain(|x| !x.is_nil());
     Ok(if len(s) == n { Value::NIL } else { s })
 }
-/// rb_check_array_type with CRuby's rb_check_funcall rules: a redefined respond_to? is
-/// asked first; without a to_ary method a user method_missing is tried (NoMethodError from
-/// it = no conversion) (compat7: core/array/flatten_spec).
-fn check_ary_funcall(th: &mut Thread, x: Value) -> R<Option<Value>> {
-    let k = class_of(x);
-    let rt = intern("respond_to?");
-    let my_rt = find_method(k, rt);
-    if my_rt.is_some() && my_rt != find_method(vm().c.object, rt) && !call(th, x, rt, &[sym::TO_ARY, Value::TRUE])?.truthy() {
-        return Ok(None);
-    }
-    if find_method(k, sym::TO_ARY).is_some() {
-        return check_ary(th, x);
-    }
-    let rtm = intern("respond_to_missing?");
-    let my_rtm = find_method(k, rtm);
-    let conv = |th: &mut Thread, a: Value| -> R<Option<Value>> {
-        if is_array(a) {
-            Ok(Some(a))
-        } else if a.is_nil() {
-            Ok(None)
-        } else {
-            let c = class_name(obj_class(x));
-            Err(th.type_error(format!("can't convert {} to Array ({}#to_ary gives {})", c, c, class_name(obj_class(a)))))
-        }
-    };
-    if my_rtm.is_some() && my_rtm != find_method(vm().c.object, rtm) {
-        // respond_to_missing? decides; when true the call goes through (errors propagate)
-        if !call(th, x, rtm, &[sym::TO_ARY, Value::TRUE])?.truthy() {
-            return Ok(None);
-        }
-        let a = call(th, x, sym::TO_ARY, &[])?;
-        return conv(th, a);
-    }
-    let mm = intern("method_missing");
-    let my_mm = find_method(k, mm);
-    if my_mm.is_none() || my_mm == find_method(vm().c.basic_object, mm) {
-        return Ok(None);
-    }
-    match call(th, x, mm, &[sym::TO_ARY]) {
-        Ok(a) => conv(th, a),
-        Err(e) => {
-            let p = th.head.pending;
-            if is_exception(p) && call_str(th, p, "is_a?", &[vm().c.no_method_error])?.truthy() {
-                th.clear_pending();
-                return Ok(None);
-            }
-            Err(e)
-        }
-    }
-}
 fn flatten_into(th: &mut Thread, v: &[Value], depth: i64, out: &mut Vec<Value>, stack: &mut Vec<u64>) -> R<bool> {
     let mut changed = false;
     for &x in v {
-        let sub = if depth != 0 { if is_array(x) { Some(x) } else if x.is_heap() { check_ary_funcall(th, x)? } else { None } } else { None };
+        let sub = if depth != 0 { check_ary(th, x)? } else { None };
         match sub {
             Some(a) => {
                 if stack.contains(&a.0) {

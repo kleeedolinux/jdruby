@@ -4,7 +4,7 @@ bb0:
   %0 = def :f fn1
   ret %0
 
-fn1 Method "f" line=1 parent=fn0 catches_return nregs=14
+fn1 Method "f" line=1 parent=fn0 catches_return nregs=16
 bb0:
   poll
   line 2
@@ -19,35 +19,43 @@ bb1:
   br %4, bb2, bb3
 bb2:
   line 4
+  %5 = gvar :$!
   jump bb5
 bb3:
+  position 10
   ret %3
-bb4:
-  %11 = pendingsave
-  %12 = self
-  %13 = send %12.g() [fcall,vcall]
-  pendingrestore %11
+bb4: handler=bb10
+  %12 = pendingsave
+  line 7
+  %13 = self
+  %14 = send %13.g() [fcall,vcall]
+  pendingrestore %12
   propagate
 bb5: handler=bb4
   line 5
-  %5 = nil
+  %6 = nil
   jump bb6
 bb6:
   line 7
-  %6 = self
-  %7 = send %6.g() [fcall,vcall]
-  %3 = %5
+  %7 = self
+  %8 = send %7.g() [fcall,vcall]
+  %3 = %6
   jump bb3
 bb7: handler=bb4
-  %8 = nil
+  %9 = nil
   jump bb8
 bb8:
-  %9 = self
-  %10 = send %9.g() [fcall,vcall]
+  %10 = self
+  %11 = send %10.g() [fcall,vcall]
   jump bb9
 bb9:
   poll
   jump bb1
+bb10:
+  %15 = pendingsave
+  errinfo = %5
+  pendingrestore %15
+  propagate
 
 fn2 Block "block in f" line=2 parent=fn1 nregs=2
 bb0:
